@@ -6,18 +6,18 @@
   },
   "metadata": {
     "description": "Expert guidance, coaching, and personalized training inside Claude Code.",
-    "version": "0.15.23"
+    "version": "0.15.24"
   },
   "plugins": [
     {
       "name": "buildpartner",
       "source": {
         "source": "archive",
-        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/v0.15.23/buildpartner-0.15.23.zip",
-        "sha256": "a587b3e75fd87860c912a20b2d7b3338b67ba2adebb0be17106b6265f450a24e"
+        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/v0.15.24/buildpartner-0.15.24.zip",
+        "sha256": "74cc51c6459c2a9003314c84aca1331ac8d57919dcea62678b0eb43397fd9f3e"
       },
       "description": "Your AI build partner. Expert guidance, coaching, and personalized training inside Claude Code.",
-      "version": "0.15.23",
+      "version": "0.15.24",
       "category": "productivity",
       "tags": [
         "coaching",
@@ -30,11 +30,11 @@
       "name": "buildpartner-team",
       "source": {
         "source": "archive",
-        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/v0.15.23/buildpartner-team-0.15.23.zip",
-        "sha256": "b15a7ffda4e0ba5865850169c5abe7b19a773a70c8a28bf02878f9007596b34d"
+        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/v0.15.24/buildpartner-team-0.15.24.zip",
+        "sha256": "166dd41393d362e295b35bbb54ab7d6703cbb312fd97e822cec5939875f2c3d0"
       },
       "description": "BuildPartner.ai team plan: ask your company's founder and leadership directly inside Claude Code.",
-      "version": "0.15.23",
+      "version": "0.15.24",
       "category": "productivity",
       "tags": [
         "team",
