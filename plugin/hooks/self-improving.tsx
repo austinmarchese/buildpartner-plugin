@@ -26,6 +26,8 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 import { accept, decide, dismiss as dismissNudgeState, expertDialFrom, expertDialFromStore, gateNote, gateStep, mayShow, newState, nudgeEventBody, readGate, readPlanExtras } from './mod-nudges'
+import { SECURITY_WARN_KEYS, commitsAfterAdd, detectBash, detectEdits, detectWrite, isEnvPath, mayWarn, warningText } from './mod-security'
+import type { SecurityKind } from './mod-security'
 import { AUDIT_FIX_CHECKIN, AUDIT_FIX_DISMISS, RETRY_PROMPT, fixTitleOf, pendingAfterSubmit, takePending } from './mod-checkin'
 import type { PendingFix } from './mod-checkin'
 import type { BpTool, GateEvent, ModGate, Nudge, NudgeEvent, NudgeKey, NudgeState, UsedTool } from './mod-nudges'
@@ -1415,7 +1417,9 @@ async function refreshRollout($: Dollar): Promise<void> {
   const base = a.token ? a.apiBase : isDevBuild($) ? 'https://dev.buildpartner.ai' : DEFAULT_API
   const r = await attempt(() => $.http.fetch(`${base}/api/buildpartner/mod/rollout`, a.token ? { headers: { Authorization: `Bearer ${a.token}` } } : {}), null)
   if (!r?.ok) return
-  const j = await attempt(async () => JSON.parse(r.text) as { show?: unknown }, null)
+  const j = await attempt(async () => JSON.parse(r.text) as { show?: unknown; security?: unknown }, null)
+  // The write-time security switches (flag security_nudges): kept as the server said, a malformed answer reads as all off.
+  if (j) await attempt(() => $.store.set('securityRollout', securityRolloutFrom(j.security)), undefined)
   if (typeof j?.show !== 'boolean') return
   const show = j.show
   await attempt(() => $.store.set('rolloutShow', show), undefined)
@@ -1428,6 +1432,192 @@ async function refreshRollout($: Dollar): Promise<void> {
     void attempt(() => refreshPlan($), undefined)
     void attempt(() => refreshNotices($), undefined)
     void attempt(() => findBpTools($), undefined)
+  }
+}
+
+// ---- Write-time security warnings (#1167, mod-security.ts holds the rules) ----
+//
+// After a Write, Edit, MultiEdit or Bash call has come back, the mod re-reads the file (or reads the command), looks for five
+// mistakes, confirms the git-dependent ones with local git, and shows one line. It never blocks or changes a call, only
+// the kinds and counts leave the machine, and a secret is never printed, stored or sent.
+
+type SecuritySwitches = { warn: Record<SecurityKind, boolean>; shadow: { bypass_permissions: boolean } }
+
+/** The server's security answer as booleans: anything that is not exactly true reads as off. */
+function securityRolloutFrom(raw: unknown): SecuritySwitches {
+  const obj = (x: unknown): Record<string, unknown> => (x && typeof x === 'object' && !Array.isArray(x) ? (x as Record<string, unknown>) : {})
+  const top = obj(raw)
+  const warn = obj(top.warn)
+  const shadow = obj(top.shadow)
+  const on = (k: SecurityKind): boolean => warn[k] === true
+  return { warn: { secret_literal: on('secret_literal'), client_secret_env: on('client_secret_env'), client_secret_read: on('client_secret_read'), git_add_env: on('git_add_env') }, shadow: { bypass_permissions: shadow.bypass_permissions === true } }
+}
+
+/** The stored switches when at least one is on, otherwise null (nothing is read or run). */
+async function securitySwitches($: Dollar): Promise<SecuritySwitches | null> {
+  const sw = securityRolloutFrom(await attempt(() => $.store.get('securityRollout'), undefined))
+  return Object.values(sw.warn).some(Boolean) || sw.shadow.bypass_permissions ? sw : null
+}
+
+const SECURITY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'Bash'])
+const SECURITY_MAX_FILE = 1_048_576
+const SECURITY_GIT_MS = 3_000
+// (kind, file) pairs warned in this session. The daily count is in the store (securityWarnDay).
+const securitySeen = new Set<string>()
+// Scans run one at a time, so the read-modify-write of securityWarnDay never overwrites another.
+let securityChain: Promise<unknown> = Promise.resolve()
+
+/** A tool call that came back refused or failed did not change anything. */
+function isRefusal(done: unknown): boolean {
+  if (!done || typeof done !== 'object') return false
+  const d = done as { deny?: unknown; isError?: unknown; error?: unknown }
+  return !!d.deny || d.isError === true || !!d.error
+}
+
+function scanForSecurity($: Dollar, tool: string, input: unknown): Promise<void> {
+  const job = () => attempt(() => gatedSecurityScan($, tool, input), undefined)
+  const queued = securityChain.then(job, job)
+  securityChain = queued
+  return queued
+}
+
+async function gitRun($: Dollar, cwd: string, args: string[]): Promise<{ exitCode: number; stdout: string } | null> {
+  const r = await attempt(() => $.process.run(['git', ...(cwd ? ['-C', cwd] : []), ...args], { timeoutMs: SECURITY_GIT_MS }), null)
+  return r && typeof r.exitCode === 'number' ? { exitCode: r.exitCode, stdout: typeof r.stdout === 'string' ? r.stdout : '' } : null
+}
+
+/** Already warned for this (kind, file) in this session (mayWarn with no stored day reads only the session set). */
+const securityHasSeen = (kind: SecurityKind | 'bypass_permissions', file: string): boolean => !mayWarn({ seen: securitySeen, warnDay: null }, kind, file, '-').ok
+
+/** The path a toast names, never an absolute one: relative inside the session folder, ~/ under home, else the file name. */
+function toastPath(file: string, cwd: string, home: string): string {
+  const under = (root: string): string | null => {
+    const r = root.replace(/\/+$/, '')
+    return r && file.startsWith(`${r}/`) ? file.slice(r.length + 1) : null
+  }
+  if (!file.startsWith('/')) return file
+  const rel = under(cwd)
+  if (rel !== null) return rel
+  const h = under(home)
+  if (h !== null) return `~/${h}`
+  return file.slice(file.lastIndexOf('/') + 1)
+}
+
+/** Counts a bypass_permissions detection, once per file per session. Never a toast, never the daily limit; failures change nothing. */
+async function sendShadowEvent($: Dollar, key: string): Promise<void> {
+  if (securityHasSeen('bypass_permissions', key)) return
+  securitySeen.add(JSON.stringify(['bypass_permissions', key]))
+  await attempt(() => reportEvent($, 'security_warn_shadow', undefined, undefined, undefined, 'bypass_permissions'), undefined)
+}
+
+/** Shows one warning if the session and daily limits allow, then reports the count. `file` is shown on this machine only. */
+async function showSecurityWarning($: Dollar, kind: SecurityKind, key: string, shownFile: string | undefined, line: number | undefined, text: string = kind): Promise<void> {
+  const day = localDay(await $.clock.now())
+  const stored = await attempt(() => $.store.get('securityWarnDay'), undefined)
+  const r = mayWarn({ seen: securitySeen, warnDay: stored }, kind, key, day)
+  if (!r.ok) return
+  for (const k of r.state.seen) securitySeen.add(k)
+  await attempt(() => $.store.set('securityWarnDay', r.state.warnDay), undefined)
+  let isShown = false
+  try {
+    $.ui.toast(warningText(text, shownFile, line))
+    isShown = true
+  } catch {
+    // A toast that fails changes nothing for the member.
+  }
+  if (isShown) await attempt(() => reportEvent($, 'security_warn_shown', undefined, undefined, undefined, kind), undefined)
+}
+
+/** The scan runs only for the member's own enabled and not hidden mod, and only when a switch is on. */
+async function gatedSecurityScan($: Dollar, tool: string, input: unknown): Promise<void> {
+  const sw = await securitySwitches($)
+  if (!sw) return
+  // Fails closed: a setting that cannot be read is an off switch.
+  const on = await attempt(() => read($, isEnabled), false)
+  const hidden = await attempt(() => read($, isHidden), true)
+  if (!on || hidden) return
+  await runSecurityScan($, tool, input, sw)
+}
+
+/** The most paths one staged-diff query names; more than this asks about everything staged (S-A21). */
+const SECURITY_MAX_PATHS = 32
+
+/** True when git lists an .env style file for the query (`ls` is the answer, null when git could not run). */
+const listsEnv = (ls: { exitCode: number; stdout: string } | null): boolean => !!ls && ls.exitCode === 0 && ls.stdout.split('\0').some((p) => !!p && isEnvPath(p))
+
+/**
+ * One staged-diff query for the whole command, after it ran (S-A21), and when a commit came after the add and nothing is staged,
+ * one query for what the last commit added or changed (S-A18). Returns which toast to show, or null.
+ */
+async function gitEnvWarning($: Dollar, cwd: string, paths: string[] | null, commit: boolean): Promise<'git_add_env' | 'git_add_env_committed' | null> {
+  const scope = paths === null || paths.length > SECURITY_MAX_PATHS || paths.length === 0 ? [] : ['--', ...paths]
+  const staged = await gitRun($, cwd, ['diff', '--cached', '--name-only', '-z', '--diff-filter=AM', ...scope])
+  if (listsEnv(staged)) return 'git_add_env'
+  if (!staged || !commit) return null
+  const shown = await gitRun($, cwd, ['show', '--name-only', '--format=', '-z', '--diff-filter=AM', 'HEAD', ...scope])
+  return listsEnv(shown) ? 'git_add_env_committed' : null
+}
+
+async function runSecurityScan($: Dollar, tool: string, input: unknown, sw: SecuritySwitches): Promise<void> {
+  const args = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>
+  const cwd = (await attempt(() => $.session.cwd(), '')) || ''
+  if (tool === 'Bash') {
+    const command = typeof args.command === 'string' ? args.command : ''
+    const sigs = detectBash(command) ?? []
+    // One query and at most one warning per kind per command (S-A21, S-A22).
+    const adds = sigs.filter((x) => x.kind === 'git_add_env') as { kind: 'git_add_env'; path?: string }[]
+    if (adds.length && sw.warn.git_add_env) {
+      const paths = adds.some((x) => x.path === undefined) ? null : [...new Set(adds.map((x) => x.path as string))]
+      const key = paths === null || paths.length > SECURITY_MAX_PATHS ? '(bulk)' : [...paths].sort().join('\n')
+      if (!securityHasSeen('git_add_env', key)) {
+        const which = await gitEnvWarning($, cwd, paths, commitsAfterAdd(command))
+        if (which) await showSecurityWarning($, 'git_add_env', key, undefined, undefined, which)
+      }
+    }
+    if (sigs.some((x) => x.kind === 'bypass_permissions') && sw.shadow.bypass_permissions) await sendShadowEvent($, '(command)')
+    return
+  }
+  const file = typeof args.file_path === 'string' ? args.file_path : ''
+  if (!file) return
+  // A regular file of at most 1 MB, checked before a byte is read.
+  const st = await attempt(() => $.fs.stat(file), null)
+  if (!st || st.kind !== 'file' || typeof st.size !== 'number' || st.size > SECURITY_MAX_FILE) return
+  // An Edit carries only a fragment, so the whole file is read back.
+  const text = await attempt(() => $.fs.read(file), null)
+  if (typeof text !== 'string' || text.length > SECURITY_MAX_FILE) return
+  const home = (await attempt(async () => (await $.env.get('HOME')) ?? '', '')) || ''
+  const base = cwd.replace(/\/+$/, '')
+  const shown = base && file.startsWith(`${base}/`) ? file.slice(base.length + 1) : file
+  const seenKind = new Set<string>()
+  // Edit and MultiEdit warn only when a match overlaps the edit's own new text (S-A12, S-A19, S-A20); a Write scans the whole file.
+  let signals: { kind: SecurityKind | 'bypass_permissions'; line?: number }[] = []
+  if (tool === 'Edit' || tool === 'MultiEdit') {
+    const news = tool === 'Edit' ? [args.new_string] : Array.isArray(args.edits) ? args.edits.map((x) => (x as { new_string?: unknown } | null)?.new_string) : []
+    signals = detectEdits(shown, text, news.filter((x): x is string => typeof x === 'string'))
+  } else {
+    signals = detectWrite(shown, text)
+  }
+  for (const sig of signals) {
+    if (seenKind.has(sig.kind)) continue
+    if (sig.kind === 'bypass_permissions') {
+      if (!sw.shadow.bypass_permissions) continue
+      seenKind.add(sig.kind)
+      await sendShadowEvent($, shown)
+      continue
+    }
+    if (!sw.warn[sig.kind]) continue
+    seenKind.add(sig.kind)
+    if (securityHasSeen(sig.kind, shown)) continue
+    if (sig.kind === 'secret_literal') {
+      // Only a file git keeps: tracked, or new and not ignored inside a work tree.
+      const ls = await gitRun($, cwd, ['ls-files', '--error-unmatch', '--', shown])
+      if (!ls) continue
+      if (ls.exitCode !== 0) {
+        if (ls.exitCode !== 1) continue
+        if ((await gitRun($, cwd, ['check-ignore', '-q', '--', shown]))?.exitCode !== 1) continue
+      }
+    }
+    await showSecurityWarning($, sig.kind, shown, toastPath(shown, cwd, home), sig.line)
   }
 }
 
@@ -1570,16 +1760,25 @@ const seenReported = new Set<string>()
  */
 async function reportEvent(
   $: Dollar,
-  kind: 'notice_seen' | 'notice_clicked' | 'notice_dismissed' | 'bar_hidden' | 'bar_shown' | 'suggestion_shown' | 'suggestion_applied' | 'suggestion_dismissed' | 'nudge' | 'mod_quiet_started' | 'mod_quiet_ended',
+  kind: 'notice_seen' | 'notice_clicked' | 'notice_dismissed' | 'bar_hidden' | 'bar_shown' | 'suggestion_shown' | 'suggestion_applied' | 'suggestion_dismissed' | 'nudge' | 'mod_quiet_started' | 'mod_quiet_ended' | 'security_warn_shown' | 'security_warn_shadow',
   noticeId?: string,
   suggestionType?: string,
   nudgeEvent?: { phase: string; key: string },
+  securityKey?: string,
 ): Promise<void> {
   // Preview notices (dev builds) are drawings, not sends.
   if (noticeId?.startsWith('preview-')) return
   // A nudge goes as { kind, nudge_key } and nothing else (nudgeEventBody).
   const nudgeBody = nudgeEvent ? nudgeEventBody(nudgeEvent.phase, nudgeEvent.key) : null
   if (nudgeEvent && !nudgeBody) return
+  // A security warning goes as { kind, nudge_key } with one of the four keys: never a path, a line or content.
+  const securityBody =
+    securityKey && kind === 'security_warn_shadow' && securityKey === 'bypass_permissions'
+      ? { kind: 'security_warn_shadow', nudge_key: securityKey }
+      : securityKey && kind === 'security_warn_shown' && (SECURITY_WARN_KEYS as readonly string[]).includes(securityKey)
+        ? { kind: 'security_warn_shown', nudge_key: securityKey }
+        : null
+  if (securityKey && !securityBody) return
   const a = await auth($)
   if (!a.token) return
   await attempt(
@@ -1587,7 +1786,7 @@ async function reportEvent(
       $.http.fetch(`${a.apiBase}/api/buildpartner/mod/events`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${a.token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(nudgeBody ?? (noticeId ? { kind, notice_id: noticeId } : suggestionType ? { kind, suggestion_type: suggestionType } : { kind })),
+        body: JSON.stringify(nudgeBody ?? securityBody ?? (noticeId ? { kind, notice_id: noticeId } : suggestionType ? { kind, suggestion_type: suggestionType } : { kind })),
       }),
     null,
   )
@@ -3021,10 +3220,17 @@ export const register: Register = on => {
       }
       // An AI Audit run saves its findings after each stage: the row reads them once this call is done.
       const touched = auditCall(call)
-      if (!touched) return next(e)
+      // A file or command that may hold a security mistake (#1167): looked at after the call has come back.
+      // Nothing about it is awaited before the call: the stored switches and the member's own are read inside the job.
+      const security = SECURITY_TOOLS.has(call.tool)
+      if (!touched && !security) return next(e)
       const done = await next(e)
       try {
-        $.clock.after(0, () => void attempt(() => noteAuditCall($, touched), undefined))
+        if (touched) $.clock.after(0, () => void attempt(() => noteAuditCall($, touched), undefined))
+        if (security && !isRefusal(done)) {
+          const input = call.input ?? call
+          $.clock.after(0, () => scanForSecurity($, call.tool, input))
+        }
       } catch {
         // The call's result goes back whatever happens here.
       }
