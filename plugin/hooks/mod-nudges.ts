@@ -9,7 +9,7 @@
 // domains for this session; it never keeps prompt text. Only { kind, nudge_key } is ever reported
 // (nudgeEventBody), never a URL, a prompt or a domain.
 
-export const NUDGE_KEYS = ['fetch_failed', 'expert_decision', 'social_talk', 'audit_stale', 'plan_loop', 'competitor_urls', 'tip_web', 'tip_social', 'tip_pad'] as const
+export const NUDGE_KEYS = ['fetch_failed', 'expert_decision', 'social_talk', 'audit_stale', 'plan_loop', 'competitor_urls', 'tip_web', 'tip_social', 'tip_pad', 'security_rerun'] as const
 export type NudgeKey = (typeof NUDGE_KEYS)[number]
 export type BpTool = 'web' | 'social' | 'pad'
 export type UsedTool = BpTool | 'audit'
@@ -27,6 +27,7 @@ export const COOLDOWN_MS: Record<NudgeKey, number> = {
   tip_web: 7 * DAY_MS,
   tip_social: 7 * DAY_MS,
   tip_pad: 7 * DAY_MS,
+  security_rerun: 14 * DAY_MS,
 }
 /** How long "Not now" mutes the expert nudge (#920). The server dial (expertDialFrom) can change it per member. */
 export const EXPERT_NOT_NOW_MS = 7 * DAY_MS
@@ -36,6 +37,8 @@ const COOLDOWN_GROUPS: readonly (readonly NudgeKey[])[] = [['social_talk', 'tip_
 
 const TIP_WEB_CALLS = 3
 const AUDIT_STALE_MS = 30 * DAY_MS
+// A member who never ran a security audit is asked only after the mod has been theirs this long (#1167 A).
+const SECURITY_NEVER_WAIT_MS = 7 * DAY_MS
 const MAX_DOMAINS = 50
 // A nudge nobody answered stops counting as on screen after this long, so one left up cannot block the rest forever.
 const UP_EXPIRES_MS = DAY_MS
@@ -67,6 +70,11 @@ export type NudgeState = {
   expertCooldownMs?: number
   /** How long Not now mutes the expert card (ms). Unset reads as EXPERT_NOT_NOW_MS. From the server dial. */
   expertNotNowMs?: number
+  /**
+   * The security audit re-run input (#1167 A), set by the caller from the stored rollout and the local snapshot diff. Unset or on false
+   * means off. firstSeenAt is the earliest time the mod has on record for this member (ms), or null when none: no "never" nudge yet.
+   */
+  securityRerun?: { on: boolean; lastAuditAt: string | null; diff: { fire: boolean; categories: readonly string[] } | null; firstSeenAt: number | null }
 }
 
 export type Nudge = { key: NudgeKey; line: string; button: string; command: string }
@@ -209,7 +217,7 @@ export function expertFits(topic: string | undefined, question: string | undefin
 // ---- Wording and commands ----
 
 type Copy = { line: string; button: string; skill: string }
-const COPY: Record<Exclude<NudgeKey, 'expert_decision'>, Copy> = {
+const COPY: Record<Exclude<NudgeKey, 'expert_decision' | 'security_rerun'>, Copy> = {
   fetch_failed: { line: "That page didn't load for Claude. Web Research reads pages that block bots.", button: 'Try Web Research', skill: 'web-research' },
   social_talk: { line: 'Looking at a creator? Social Research pulls their posts, stats and video transcripts.', button: 'Try Social Research', skill: 'social-research' },
   audit_stale: { line: 'Your AI Audit finds the work Claude could take off your plate.', button: 'Run my AI Audit', skill: 'audit' },
@@ -220,7 +228,39 @@ const COPY: Record<Exclude<NudgeKey, 'expert_decision'>, Copy> = {
   tip_pad: { line: 'Turn this plan into a page you and your team can comment on.', button: 'Make a BuildPad', skill: 'build-pad' },
 }
 
+// What a new change is called, in the order the nudge names them. Never a name, path or package from the member's setup.
+const RISK_WHAT: readonly (readonly [string, string])[] = [
+  ['mcp', 'a new MCP server'],
+  ['plugins', 'a new plugin'],
+  ['hooks', 'a new hook that runs commands'],
+  ['rls', 'a new migration that changes row level security'],
+  ['deps', 'new packages'],
+  ['routes', 'new API routes'],
+]
+
+/** Why security_rerun wants to show, as the extra build() reads: 'new:<categories>', 'stale', 'never', or null for no reason. Order: new, stale, never. */
+function securityRerunReason(state: NudgeState, now: number): string | null {
+  const r = state.securityRerun
+  if (!r || r.on !== true) return null
+  const found = RISK_WHAT.filter(([c]) => r.diff?.fire === true && r.diff.categories.includes(c)).map(([c]) => c)
+  if (found.length > 0) return `new:${found.join(',')}`
+  const at = typeof r.lastAuditAt === 'string' ? Date.parse(r.lastAuditAt) : NaN
+  if (!Number.isNaN(at)) return now - at > AUDIT_STALE_MS ? 'stale' : null
+  return typeof r.firstSeenAt === 'number' && now - r.firstSeenAt >= SECURITY_NEVER_WAIT_MS ? 'never' : null
+}
+
 function build(state: NudgeState, key: NudgeKey, extra = ''): Nudge {
+  if (key === 'security_rerun') {
+    let line = 'Run a free security audit of your Claude setup. It changes nothing unless you ask.'
+    if (extra === 'stale') line = 'Your last security audit was over a month ago. A new one changes nothing unless you ask.'
+    else if (extra.startsWith('new:')) {
+      const cats = extra.slice(4).split(',')
+      const first = RISK_WHAT.find(([c]) => c === cats[0])?.[1] ?? 'a new change'
+      const more = cats.length - 1
+      line = `New since your last security audit: ${first}${more > 0 ? ` and ${more} more change${more === 1 ? '' : 's'}` : ''}. A quick audit checks it.`
+    }
+    return { key, line, button: 'Run my security audit', command: `/${state.plugin}:security-audit ` }
+  }
   if (key === 'expert_decision') {
     const topic = extra.split('\n')[0] ?? ''
     const question = extra.split('\n').slice(1).join('\n')
@@ -286,8 +326,13 @@ function isStale(lastAuditAt: string | null | undefined, now: number): boolean {
 /** What an event asks for: the session counters it moves, and the nudges it could raise, first choice first. */
 function triggers(event: NudgeEvent, state: NudgeState, now: number): { next: NudgeState; wants: { key: NudgeKey; extra?: string }[] } {
   switch (event.type) {
-    case 'session.start':
-      return { next: state, wants: state.planRead !== false && isStale(state.plan.lastAuditAt, now) ? [{ key: 'audit_stale' }] : [] }
+    case 'session.start': {
+      const wants: { key: NudgeKey; extra?: string }[] = []
+      if (state.planRead !== false && isStale(state.plan.lastAuditAt, now)) wants.push({ key: 'audit_stale' })
+      const why = state.planRead !== false ? securityRerunReason(state, now) : null
+      if (why) wants.push({ key: 'security_rerun', extra: why })
+      return { next: state, wants }
+    }
     case 'decision':
       if (!expertFits(event.topic, event.question)) return { next: state, wants: [] }
       return { next: state, wants: [{ key: 'expert_decision', extra: `${event.topic ?? ''}\n${event.question ?? ''}` }] }

@@ -28,6 +28,8 @@ import type { EngineInterface, Register } from 'claude-code'
 import { accept, decide, dismiss as dismissNudgeState, expertDialFrom, expertDialFromStore, gateNote, gateStep, mayShow, newState, nudgeEventBody, readGate, readPlanExtras } from './mod-nudges'
 import { SECURITY_WARN_KEYS, commitsAfterAdd, detectBash, detectEdits, detectWrite, isEnvPath, mayWarn, warningText } from './mod-security'
 import type { SecurityKind } from './mod-security'
+import { getSnapshot, hashOf, putSnapshot, riskDiff, snapshotOf } from './mod-security-rerun'
+import type { Snapshot } from './mod-security-rerun'
 import { AUDIT_FIX_CHECKIN, AUDIT_FIX_DISMISS, RETRY_PROMPT, fixTitleOf, pendingAfterSubmit, takePending } from './mod-checkin'
 import type { PendingFix } from './mod-checkin'
 import type { BpTool, GateEvent, ModGate, Nudge, NudgeEvent, NudgeKey, NudgeState, UsedTool } from './mod-nudges'
@@ -978,6 +980,7 @@ const NUDGE_HEADER: Partial<Record<NudgeKey, string>> = {
   audit_stale: 'AI Audit',
   plan_loop: 'BuildPad',
   competitor_urls: 'Competitor Research',
+  security_rerun: 'Security audit',
 }
 // An older mod kept the tips' cooldown under 'toolTipsShown', by tool: read it too, so no tip shows twice in a week.
 const OLD_TIP_KEYS: Record<string, NudgeKey> = { web: 'tip_web', social: 'tip_social', pad: 'tip_pad' }
@@ -1021,6 +1024,7 @@ async function nudgeState($: Dollar): Promise<NudgeState> {
     outOfRuns: isOutOfRuns(await attempt(() => read($, plan), null)),
     plan: planExtras,
     planRead,
+    securityRerun: await rerunInputs($),
     expertCooldownMs: dial.expertCooldownMs,
     expertNotNowMs: dial.expertNotNowMs,
   }
@@ -1441,7 +1445,7 @@ async function refreshRollout($: Dollar): Promise<void> {
 // mistakes, confirms the git-dependent ones with local git, and shows one line. It never blocks or changes a call, only
 // the kinds and counts leave the machine, and a secret is never printed, stored or sent.
 
-type SecuritySwitches = { warn: Record<SecurityKind, boolean>; shadow: { bypass_permissions: boolean } }
+type SecuritySwitches = { warn: Record<SecurityKind, boolean>; shadow: { bypass_permissions: boolean }; rerun: { on: boolean; last_audit_at: string | null } }
 
 /** The server's security answer as booleans: anything that is not exactly true reads as off. */
 function securityRolloutFrom(raw: unknown): SecuritySwitches {
@@ -1449,14 +1453,257 @@ function securityRolloutFrom(raw: unknown): SecuritySwitches {
   const top = obj(raw)
   const warn = obj(top.warn)
   const shadow = obj(top.shadow)
+  const rerun = obj(top.rerun)
   const on = (k: SecurityKind): boolean => warn[k] === true
-  return { warn: { secret_literal: on('secret_literal'), client_secret_env: on('client_secret_env'), client_secret_read: on('client_secret_read'), git_add_env: on('git_add_env') }, shadow: { bypass_permissions: shadow.bypass_permissions === true } }
+  return {
+    warn: { secret_literal: on('secret_literal'), client_secret_env: on('client_secret_env'), client_secret_read: on('client_secret_read'), git_add_env: on('git_add_env') },
+    shadow: { bypass_permissions: shadow.bypass_permissions === true },
+    rerun: { on: rerun.on === true, last_audit_at: rerun.on === true && typeof rerun.last_audit_at === 'string' ? rerun.last_audit_at : null },
+  }
 }
 
 /** The stored switches when at least one is on, otherwise null (nothing is read or run). */
 async function securitySwitches($: Dollar): Promise<SecuritySwitches | null> {
   const sw = securityRolloutFrom(await attempt(() => $.store.get('securityRollout'), undefined))
   return Object.values(sw.warn).some(Boolean) || sw.shadow.bypass_permissions ? sw : null
+}
+
+// ---- Security audit re-run nudge (#1167 A, mod-security-rerun.ts holds the snapshot and the diff) ----
+//
+// Flag security_rerun. At session start, after the handler has returned, the mod reads a few local files read only, keeps
+// FNV-1a hashes of what it saw in $.store, and compares them with the last snapshot for this folder. Something risky that is
+// new, an audit over a month old, or none ever run raises one nudge (mod-nudges.ts). No network call, nothing written but the
+// store, and no name, path or command is kept.
+
+const RECORD_SECURITY_CHECK = /^mcp__plugin_(buildpartner|bp-dev|bp-local)_(tools|hosted)__record_security_check$/
+const RERUN_SKIP_DIRS = new Set(['node_modules', '.git', '.next', 'dist', 'build'])
+const RERUN_MAX_MIGRATIONS = 50
+const RERUN_MAX_MIGRATION_BYTES = 256 * 1024
+const RERUN_MAX_FILE_BYTES = 2 * 1024 * 1024
+const RERUN_MAX_DEPTH = 6
+const RERUN_MAX_ENTRIES = 3_000
+const RERUN_MAX_DIRS = 200
+
+type RerunDiff = { fire: boolean; categories: readonly string[] }
+type RerunScan = { cwd: string; cur: Snapshot | null; prev: Snapshot | null; diff: RerunDiff | null; firstSeenAt: number | null }
+const NO_SCAN: RerunScan = { cwd: '', cur: null, prev: null, diff: null, firstSeenAt: null }
+// This session's scan (one a session, plus one after an audit is recorded) and what the last session.start check saw.
+let rerunScan: Promise<RerunScan> | null = null
+let rerunInput: RerunScan | null = null
+let rerunSig = ''
+let rerunRebased = false
+let rerunLock: Promise<unknown> = Promise.resolve()
+let planPass: Promise<unknown> = Promise.resolve()
+let planDone = false
+
+/** Runs the checks one after another, so the session.start check and a later re-check never overlap. */
+function rerunSerial<T>(fn: () => Promise<T>): Promise<T> {
+  const p = rerunLock.then(fn, fn)
+  rerunLock = p.catch(() => undefined)
+  return p
+}
+
+/**
+ * The stored switch when the scan may run: on in the rollout, the mod on and not hidden. Otherwise null. The audit date is the later
+ * of the server's and the local one (a member who ran the audit with no counts sent still ran it).
+ */
+async function rerunRollout($: Dollar): Promise<{ on: boolean; last_audit_at: string | null } | null> {
+  const r = securityRolloutFrom(await attempt(() => $.store.get('securityRollout'), undefined)).rerun
+  if (!r.on) return null
+  const s = await settings($)
+  if (!(s.enabled && !s.hidden && (await isOn($)))) return null
+  const server = r.last_audit_at ? Date.parse(r.last_audit_at) : NaN
+  const local = await attempt(() => $.store.get('securityLastAuditLocal'), undefined)
+  const best = Math.max(Number.isNaN(server) ? -Infinity : server, typeof local === 'number' && Number.isFinite(local) ? local : -Infinity)
+  return { on: true, last_audit_at: best === -Infinity ? null : new Date(best).toISOString() }
+}
+
+/** Takes the snapshot as this folder's new baseline. */
+async function rerunStore($: Dollar, cwd: string, cur: Snapshot): Promise<void> {
+  await attempt(async () => $.store.set('securitySnapshot', putSnapshot(await $.store.get('securitySnapshot'), cwd, cur)), undefined)
+}
+
+/** The nudge rules' input, only after a scan this session and while the switch is still on and the mod is shown. */
+async function rerunInputs($: Dollar): Promise<NudgeState['securityRerun']> {
+  const r = rerunInput ? await rerunRollout($) : null
+  if (!rerunInput || !r) return undefined
+  const scan = rerunInput
+  if (scan.cur && scan.cwd) {
+    const audited = r.last_audit_at ? Date.parse(r.last_audit_at) : NaN
+    // No snapshot yet, or an audit newer than it: this scan is the baseline and nothing is new.
+    if (!scan.prev || (!Number.isNaN(audited) && audited > scan.prev.at)) {
+      scan.prev = scan.cur
+      scan.diff = null
+      await rerunStore($, scan.cwd, scan.cur)
+    } else scan.diff = riskDiff(scan.prev, scan.cur)
+  }
+  // First seen is worked out once, when no audit is on record, and kept: it never moves.
+  const firstSeenAt = r.last_audit_at === null ? await rerunFirstSeen($, await $.clock.now()) : null
+  return { on: true, lastAuditAt: r.last_audit_at, diff: scan.diff, firstSeenAt }
+}
+
+async function rerunWalk($: Dollar, cwd: string, apps: string[]): Promise<string[]> {
+  const out: string[] = []
+  let budget = RERUN_MAX_ENTRIES
+  const walk = async (rel: string, depth: number, isApp: boolean): Promise<void> => {
+    if (depth >= RERUN_MAX_DEPTH || budget <= 0) return
+    for (const e of await attempt(() => $.fs.list(`${cwd}/${rel}`), [])) {
+      if (budget-- <= 0) return
+      if (e.kind === 'dir') {
+        if (!RERUN_SKIP_DIRS.has(e.name)) await walk(`${rel}/${e.name}`, depth + 1, isApp)
+      } else if (isApp ? /^route\.(ts|js|tsx)$/.test(e.name) : /\.(ts|tsx|js|jsx)$/.test(e.name)) out.push(`${rel}/${e.name}`)
+    }
+  }
+  for (const root of ['app/api', 'src/app/api', ...apps.map(a => `apps/${a}/app/api`)]) await walk(root, 0, true)
+  for (const root of ['pages/api', 'src/pages/api']) await walk(root, 0, false)
+  return out
+}
+
+const jsonOk = (t: string | null): boolean => {
+  if (t === null) return false
+  try {
+    const v: unknown = JSON.parse(t)
+    return !!v && typeof v === 'object' && !Array.isArray(v)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Reads the setup and builds this folder's snapshot (nothing is stored here unless it is a re-baseline). A source that is missing,
+ * unparsable or over the limit keeps the previous snapshot's entries for its categories, so it coming back never looks new.
+ * No folder, no scan.
+ */
+async function rerunRead($: Dollar, rebaseline: boolean): Promise<RerunScan> {
+  const cwdRaw = await attempt(() => $.session.cwd(), '')
+  const cwd = typeof cwdRaw === 'string' ? cwdRaw : ''
+  if (!cwd) return NO_SCAN
+  const h = await home($)
+  // A file is stat'ed first when its size is not known, and one over the limit is never read.
+  const text = (p: string, limit = RERUN_MAX_FILE_BYTES, size?: number) =>
+    attempt(async () => {
+      const n = size ?? (await $.fs.stat(p)).size
+      return typeof n === 'number' && n <= limit ? String(await $.fs.read(p)) : null
+    }, null as string | null)
+  const dirsIn = async (dir: string) => (await attempt(() => $.fs.list(dir), [])).filter(e => e.kind === 'dir' && !RERUN_SKIP_DIRS.has(e.name)).map(e => e.name).slice(0, RERUN_MAX_DIRS)
+  const stored = await attempt(() => $.store.get('securitySnapshot'), undefined)
+  const prev = getSnapshot(stored, cwd)
+  const apps = await dirsIn(`${cwd}/apps`)
+  const migDirs = [`${cwd}/supabase/migrations`, ...(await dirsIn(cwd)).map(d => `${cwd}/${d}/supabase/migrations`), ...apps.map(a => `${cwd}/apps/${a}/supabase/migrations`)]
+  const found = new Map<string, { dir: string; size: number | undefined }>()
+  for (const dir of migDirs) for (const e of await attempt(() => $.fs.list(dir), [])) if (e.kind === 'file' && !found.has(e.name)) found.set(e.name, { dir, size: typeof e.size === 'number' ? e.size : undefined })
+  // Only a migration the stored snapshot does not hold is read, newest names first, at most 50.
+  const known = new Set(prev?.migrations ?? [])
+  const toRead = new Set([...found.keys()].filter(n => !known.has(hashOf(n))).sort().reverse().slice(0, RERUN_MAX_MIGRATIONS))
+  const migrations: { name: string; text?: string | null }[] = []
+  for (const [name, { dir, size }] of found) migrations.push({ name, text: toRead.has(name) ? await text(`${dir}/${name}`, RERUN_MAX_MIGRATION_BYTES, size) : null })
+  const [claudeJson, userSettings, mcpJson, s1, s2, packageJson, requirements] = await Promise.all([
+    h ? text(`${h}/.claude.json`) : null,
+    h ? text(`${h}/.claude/settings.json`) : null,
+    text(`${cwd}/.mcp.json`),
+    text(`${cwd}/.claude/settings.json`),
+    text(`${cwd}/.claude/settings.local.json`),
+    text(`${cwd}/package.json`),
+    text(`${cwd}/requirements.txt`),
+  ])
+  const routes = await rerunWalk($, cwd, apps)
+  const now = await $.clock.now()
+  const fresh = snapshotOf({ cwd, claudeJson, userSettings, mcpJson, projectSettings: [s1, s2], packageJson, requirements, migrations, routes }, prev, now)
+  const cur: Snapshot = { ...fresh }
+  if (prev) {
+    const keep = (k: 'mcp' | 'plugins' | 'hooks' | 'deps' | 'migrations' | 'rls' | 'routes') => void (cur[k] = [...new Set([...cur[k], ...prev[k]])].sort().slice(0, 5000))
+    if (![claudeJson, mcpJson, s1, s2].every(jsonOk)) keep('mcp')
+    if (![userSettings, s1, s2].every(jsonOk)) {
+      keep('plugins')
+      keep('hooks')
+    }
+    if (!jsonOk(packageJson) && requirements === null) keep('deps')
+    if (found.size === 0) {
+      keep('migrations')
+      keep('rls')
+    }
+    if (routes.length === 0) keep('routes')
+  }
+  if (rebaseline) {
+    await rerunStore($, cwd, cur)
+    return { cwd, cur, prev: cur, diff: null, firstSeenAt: null }
+  }
+  return { cwd, cur, prev, diff: null, firstSeenAt: null }
+}
+
+/** When the mod started for this member: the earliest time its nudges have on record, else now. Worked out once and kept in the store. */
+async function rerunFirstSeen($: Dollar, now: number): Promise<number> {
+  const saved = await attempt(() => $.store.get('securityFirstSeen'), undefined)
+  if (typeof saved === 'number' && Number.isFinite(saved)) return saved
+  const shown = Object.values(((await attempt(() => $.store.get('nudgesShown'), undefined)) ?? {}) as Record<string, unknown>).filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+  const first = shown.length > 0 ? Math.min(...shown) : now
+  await attempt(() => $.store.set('securityFirstSeen', first), undefined)
+  return first
+}
+
+/** What the nudge rules saw, as a signature: the switch and its audit date, or 'off'. Reads nothing from disk or the network. */
+async function rerunSigNow($: Dollar): Promise<string> {
+  const r = await rerunRollout($)
+  return r ? JSON.stringify([r.on, r.last_audit_at]) : 'off'
+}
+
+/** Scans once a session (with the switch on and the mod shown) and keeps what the nudge rules need. */
+async function rerunPrepare($: Dollar): Promise<void> {
+  if (!(await rerunRollout($))) {
+    rerunInput = null
+    return
+  }
+  rerunScan ??= rerunRead($, false)
+  rerunInput = await attempt(() => rerunScan as Promise<RerunScan>, NO_SCAN)
+}
+
+/** A nudge shown for something new takes the snapshot as the new baseline, so the same change does not nudge again after the cooldown. */
+async function rerunShown($: Dollar, shown: Nudge | null): Promise<void> {
+  if (shown?.key !== 'security_rerun' || !rerunInput?.diff?.fire || !rerunInput.cur || !rerunInput.cwd) return
+  const { cwd, cur } = rerunInput
+  rerunInput = { ...rerunInput, prev: cur, diff: null }
+  await rerunStore($, cwd, cur)
+}
+
+/** The session.start nudge check, after the plan: the stored rollout answer as it is, never waiting for the rollout fetch. */
+function rerunStartCheck($: Dollar): Promise<void> {
+  return rerunSerial(async () => {
+    rerunSig = await rerunSigNow($)
+    await rerunPrepare($)
+    await rerunShown($, await nudgeEvent($, { type: 'session.start' }))
+  })
+}
+
+/**
+ * The session.start nudge check again, when the rollout answer came in or changed after the first one. With the switch off or the
+ * mod off it does nothing at all (no request); otherwise it waits for the plan, like the first.
+ */
+async function rerunRecheck($: Dollar): Promise<void> {
+  await planPass
+  return rerunSerial(async () => {
+    const sig = await rerunSigNow($)
+    if (sig === 'off' || sig === rerunSig) return
+    if (!planDone) {
+      planDone = true
+      await attempt(() => refreshPlan($), undefined)
+    }
+    rerunSig = sig
+    await rerunPrepare($)
+    await rerunShown($, await nudgeEvent($, { type: 'session.start' }))
+  })
+}
+
+/** After an audit is recorded: scan again (once a session) and store it, so the next diff starts from the audit. */
+async function rerunRebaseline($: Dollar): Promise<void> {
+  if (rerunRebased || !(await rerunRollout($))) return
+  rerunRebased = true
+  rerunScan = rerunRead($, true)
+  rerunInput = await attempt(() => rerunScan as Promise<RerunScan>, NO_SCAN)
+}
+
+/** The member ran the security audit (a Skill call or a /<plugin>:security-audit prompt): the time stays on this machine. */
+async function rerunNoteAudit($: Dollar): Promise<void> {
+  await attempt(async () => $.store.set('securityLastAuditLocal', await $.clock.now()), undefined)
 }
 
 const SECURITY_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'Bash'])
@@ -3010,6 +3257,12 @@ export const register: Register = on => {
     // A new session counts its web calls, plans and pasted sites from zero.
     session = null
     usedTools.clear()
+    rerunScan = null
+    rerunInput = null
+    rerunSig = ''
+    rerunRebased = false
+    planPass = Promise.resolve()
+    planDone = false
     await attempt(async () => {
       const s = await settings($)
       await update($, isEnabled, () => s.enabled)
@@ -3066,6 +3319,8 @@ export const register: Register = on => {
         const signedIn = await attempt(() => signInFromInstallCode($), false)
         // Then whether the mod is on for this install. Until it answers, the stored answer holds.
         await attempt(() => refreshRollout($), undefined)
+        // The rollout may have just turned the security re-run nudge on, or changed its audit date.
+        void attempt(() => rerunRecheck($), undefined)
         if (!(await isOn($))) return
         if (signedIn) {
           void attempt(() => refreshPlan($), undefined)
@@ -3075,14 +3330,16 @@ export const register: Register = on => {
         if (active) await pingActive($, lastSurface)
       }, undefined),
     )
-    $.clock.after(0, () =>
-      void attempt(async () => {
+    $.clock.after(0, () => {
+      planPass = attempt(async () => {
         if (!(await isOn($))) return
         await refreshPlan($)
-        // The plan says when the AI Audit last ran: the audit nudge's one trigger.
-        await nudgeEvent($, { type: 'session.start' })
-      }, undefined),
-    )
+        planDone = true
+        // The plan says when the AI Audit last ran: the audit nudge's one trigger. The re-run nudge's scan runs here too, after the
+        // handler has returned, once a session, on the stored rollout answer.
+        await rerunStartCheck($)
+      }, undefined)
+    })
     // The team's notices: read at start, then every hour in a session that stays open.
     $.clock.after(0, () =>
       void attempt(async () => {
@@ -3104,7 +3361,7 @@ export const register: Register = on => {
       // Whether the mod is on is asked every hour even while dormant, so a change in
       // Admin > Mod reaches an open session within the hour.
       rolloutMinutes += 1
-      if (rolloutMinutes % 60 === 0) void attempt(() => refreshRollout($), undefined)
+      if (rolloutMinutes % 60 === 0) void attempt(async () => { await refreshRollout($); await rerunRecheck($) }, undefined)
       if (!active) return
       minutes += 1
       void attempt(async () => {
@@ -3123,6 +3380,8 @@ export const register: Register = on => {
   on('prompt.submit', async ($, e, next) => {
     // Any submit, meta or command included, ends the last fix's turn: no stale check-in.
     pendingFix = null
+    // The member ran the security audit by command: the time stays on this machine (the re-run nudge counts it).
+    if (new RegExp(`^\\s*/${$.plugin.name.replace(/[^\w-]/g, '\\$&')}:security-audit(\\s|$)`).test(e.text)) $.clock.after(0, () => void attempt(() => rerunNoteAudit($), undefined))
     // The member sent an Apply prompt: its changes hold in this session now, before any file is edited.
     const sent = pendingApplied.filter(c => e.text.includes(c))
     if (sent.length > 0) {
@@ -3185,13 +3444,26 @@ export const register: Register = on => {
       // The tool's arguments sit beside `tool` on the event (e.url for WebFetch).
       const call = e as unknown as { tool: string } & Record<string, unknown>
       $.clock.after(0, () => void attempt(() => noteToolUse($, call.tool, call.input ?? call), undefined))
+      // The security audit run as a skill: the time stays on this machine.
+      if (call.tool === 'Skill' && /:security-audit$/.test(String(((call.input ?? call) as { skill?: unknown }).skill ?? ''))) $.clock.after(0, () => void attempt(() => rerunNoteAudit($), undefined))
       // One of our tools refused for credits: read the plan once it answers, so the upgrade row shows now.
       if (call.tool.startsWith(`mcp__plugin_${$.plugin.name}_tools__`) || (call.tool.startsWith(`mcp__plugin_${$.plugin.name}_hosted__`) && isOurHostedTool(call.tool))) {
         const done = await next(e)
         try {
+          if (RECORD_SECURITY_CHECK.test(call.tool) && !isRefusal(done)) $.clock.after(0, () => void attempt(() => rerunRebaseline($), undefined))
           if (refusedForCredits(done)) $.clock.after(0, () => void attempt(() => upgradeOnRefusal($), undefined))
           const spent = starterLimitIn(done)
           if (spent) $.clock.after(0, () => void attempt(() => noteStarterLimit($, spent), undefined))
+        } catch {
+          // The call's result goes back whatever happens here.
+        }
+        return done
+      }
+      // The security audit recorded its counts (from the other plugin's name too): the next diff starts from the audit.
+      if (RECORD_SECURITY_CHECK.test(call.tool)) {
+        const done = await next(e)
+        try {
+          if (!isRefusal(done)) $.clock.after(0, () => void attempt(() => rerunRebaseline($), undefined))
         } catch {
           // The call's result goes back whatever happens here.
         }
