@@ -12,6 +12,7 @@ allowed-tools:
   - Edit(.claude/skills/**)
   - Write(CLAUDE.md)
   - Edit(CLAUDE.md)
+  - Edit(.claude/settings.json)
   - Write(**/*.md)
   - Edit(**/*.md)
   - Bash(git log:*)
@@ -61,7 +62,8 @@ Everything the skill reads comes from local files, and every mode stays on this 
 
 These rules are for the review modes. An Improve run follows the rules in Mode 5, and where the two differ, Mode 5 wins.
 
-- Only recommend BuildPartner skills (commands starting with `/buildpartner:`).
+- Only recommend BuildPartner skills (commands starting with `/buildpartner:`) and Claude Code's own built-in commands (`/doctor prompt-audit`, `/auto-mode-setup`).
+- One source of truth. Before you add a line anywhere, search for one on that topic. If one exists, edit it. If none does, add it once, in the place that owns that topic. A fact written in two places goes stale in one of them.
 - Every finding must be backed by data from their sessions or files. Don't suggest generic improvements.
 - "Fix" actions should be specific enough to copy-paste or act on immediately.
 - If a fix is something you can do right now (edit CLAUDE.md, create a skill), offer to do it.
@@ -213,11 +215,12 @@ Check:
 - Do the rules match what they actually do? (Compare rules to session patterns)
 - Are rules too generic? ("Write clean code" is useless)
 - Are rules too long? (Best CLAUDE.md files are under 30 lines)
-- Missing rules they need based on their tech stack and patterns
+- Does it only hold what Claude cannot see on its own? The stack, the folder layout and anything Claude can read from the code or files is a second copy: remove it. Keep what the files do not show (a tool they built, a source nothing references, why a choice was made).
+- Shouted lines: "never", "don't", "always", "IMPORTANT", caps. For each, ask: if Claude got this wrong once, could they take it back? If not, it belongs in a deny rule in settings (Layer 4), because a sentence is a request and a deny rule is a guarantee. If yes, rewrite it as a plain sentence with the reason.
 
 Analyze the gap between what they do and what their CLAUDE.md says:
-- Missing rules from session patterns (e.g., writes TypeScript but no TS conventions)
-- Rules to remove (generic advice, tools they don't use, duplicates)
+- Missing rules from session patterns that the files cannot show (e.g., a step they always ask for, a preference they keep repeating)
+- Rules to remove (generic advice, tools they don't use, duplicates, anything Claude can read from the code)
 - Rules to sharpen (vague rules that should be specific)
 
 **Layer 2: MCP Servers**
@@ -240,13 +243,16 @@ Check:
 - Are there custom skills that are stale or broken?
 - Could they benefit from creating skills for repeated workflows?
 
-**Layer 4: Hooks**
+**Layer 4: Hooks and permissions**
 
-Check `~/.claude/settings.json` and project-level settings for hooks.
+Check `~/.claude/settings.json` and project-level settings for hooks, permission rules and auto mode. `/doctor prompt-audit` does not read these files, so this layer covers what it misses.
 
 Check:
 - Are any hooks configured?
 - Could they benefit from pre/post hooks?
+- Hard rules that are only a sentence: a CLAUDE.md line guarding something that cannot be taken back (deleting uncommitted work, reading `.env`, editing original source files) with no matching `permissions.deny` rule.
+- Approval friction: in recent sessions, count the times Claude stopped for approval and what they chose. Actions they approve every time are friction, not safety. Fix them in settings (an allow rule, or the plain-English trust list `/auto-mode-setup` writes to their user settings), never in CLAUDE.md. Then say what will still stop for approval, so they can see the safety they kept.
+- Is auto mode on? If they approve most tool calls by hand, suggest it.
 
 **Layer 5: Project Structure and Knowledge**
 
@@ -270,6 +276,16 @@ From session history, identify:
 - Session length patterns (short = tactical, long = could benefit from planning)
 - Commit frequency
 - Repeated prompts that could become a skill or hook
+- Where sessions got stuck or they stepped in for something Claude could have done. That is the next thing to hand to Claude.
+
+**Layer 7: Verification**
+
+For the outputs they make most (code, a report, a script, an email), sort how each one gets checked into three layers:
+1. **Pass or fail, no judgment**: a test, a build, a linter, a script that checks a quote against its source or a link resolves.
+2. **Judgment, by a fresh Claude session**: a reviewer that did not write the work turns it into one score or a pass or fail.
+3. **Only them**: taste, the final go.
+
+Name the top 3 checks they still do by hand that could move up a layer (3 to 2, or 2 to 1), and what it would take. The more that moves up, the less reaches them.
 
 **Deep Dive Output Format:**
 
@@ -428,6 +444,9 @@ Read all setup files from the Data Sources section above.
 - **Dead custom skills**: Skills in `~/.claude/skills/` that reference missing files or broken patterns
 - **Contradictions**: Rules that conflict with each other or with actual behavior
 - **Orphaned knowledge**: Files in knowledge directories that nothing references
+- **Two sources of truth**: The same fact written in two or more places (CLAUDE.md, a skill, a wiki page, a doc). Name the one place that should own it.
+- **Copies of living things**: Wiki pages that summarize something still changing (their own system, a price, a status). A summary of a finished source (a book, a past call) is fine. A living fact should be a pointer to its source.
+- **Requests that should be rules**: Lines that say "never" or use caps to guard something that cannot be taken back, with no deny rule behind them.
 
 #### Step 3: Report
 
@@ -489,7 +508,8 @@ The run keeps its notes in `.buildpartner/` at the top of this project. Create t
       "since": "2026-11-10"
     }
   ],
-  "declined": [{ "type": "instruction", "target": "date-format", "title": "Always write dates as YYYY-MM-DD" }]
+  "declined": [{ "type": "instruction", "target": "date-format", "title": "Always write dates as YYYY-MM-DD" }],
+  "prompt_audit_reminded_at": "2026-11-10"
 }
 ```
 
@@ -503,7 +523,7 @@ Before the first edit, check whether this session is in a git worktree: `git rev
 
 Skip this step with `apply`. Read `last_run_at` from `state.json`. When there is no file this is the first run here: look back 14 days. Then read, in this order:
 
-1. **This project's Claude conversations since then.** The JSONL files changed since `last_run_at` in the folder under `~/.claude/projects/` named after this project's path. Look for what the user asked for, what they corrected, what they told Claude more than once, and which skills ran. Search for those instead of reading whole files, skip tool output, and skip this session.
+1. **This project's Claude conversations since then.** The JSONL files changed since `last_run_at` in the folder under `~/.claude/projects/` named after this project's path. Look for what the user asked for, what they corrected, what they told Claude more than once, which skills ran, where a session got stuck or they stepped in for something Claude could have done, which tool calls they approved by hand, and which outputs they checked by hand. Search for those instead of reading whole files, skip tool output, and skip this session.
 2. **This project's own skills**: each folder in `.claude/skills/` at the top of this project that holds a `SKILL.md`. Not skills from plugins, and not skills in the user's home folder.
 3. **This project's `CLAUDE.md`.**
 4. **Its knowledge base**, when it has one (`wiki/`, or `knowledge/`), starting with the pages that changed since the last run.
@@ -516,7 +536,7 @@ Skip this step with `apply`. Small fixes happen without asking. There are exactl
 |---|---|
 | Broken links | A link or reference that points at a page that was moved or renamed, when exactly one page is plainly the right target. Repoint it. |
 | Duplicates | Two pages or entries that say the same thing. Merge them into one, keep everything either one had, and repoint links to the one that stays. |
-| Stale pages | A page that a newer source in this project has plainly overtaken (a number, a status, a date). Update it from that source. |
+| Stale pages | A page that a newer source in this project has plainly overtaken (a number, a status, a date). When that fact keeps changing, replace the copy with a pointer to its source, so it cannot go stale again. Otherwise update it from that source. |
 
 - Never edit a skill, `CLAUDE.md`, a settings file, or anything in `raw/` as a small fix. Originals are never changed.
 - A small fix moves, merges or updates. It never throws information away.
@@ -533,7 +553,10 @@ A pattern becomes a suggestion when it meets the bar for its type:
 |---|---|---|
 | `new_skill` | A task the user keeps doing by hand that could be a skill. | The same task by hand on at least 3 days. |
 | `skill_fix` | A change to one of this project's skills that the user keeps correcting. | The same correction at least 2 times. |
-| `instruction` | A line for this project's `CLAUDE.md`, for something they keep telling Claude. | Told at least 3 times. |
+| `instruction` | A line for this project's `CLAUDE.md`, for something they keep telling Claude that the files cannot show. | Told at least 3 times. |
+| `guardrail` | A line in `CLAUDE.md` or a skill that says "never" or uses caps. If Claude got it wrong once and it could not be taken back, the plan is a `permissions.deny` rule in `.claude/settings.json`. If it could be taken back, the plan is the same line as a plain sentence with the reason. | The line is in a file you can name. At most 2 per run. |
+| `permission` | A safe action Claude keeps stopping to ask about, that the user approves every time. | Approved by hand on at least 3 days, never denied. |
+| `check` | A check the user keeps doing by hand on an output that a script, a hook or a fresh-context reviewer could do (a quote against its source, a link, a format). | The same hand check on at least 3 days. |
 | `retire` | One of this project's skills that is not being used. | Created more than 30 days ago, not run in any conversation in the last 30 days, and nothing else in the project refers to it. Search the last 30 days for its name before suggesting it. |
 | `question` | Something only the user can answer, that is holding an improvement back. | The answer changes what you would do next, and there are 2 to 4 possible answers. |
 | `contradiction` | Two things in their system that disagree. | You can name both places, and there are 2 to 4 ways to settle it. |
@@ -559,7 +582,10 @@ On a yes, make the change inside this project, showing the edit before you write
 
 - `new_skill`: create `.claude/skills/<name>/SKILL.md` with a `name` and a one-line `description` in its frontmatter. Never overwrite a skill that is already there.
 - `skill_fix`: edit that one skill as planned, nothing wider.
-- `instruction`: add the line to this project's `CLAUDE.md`.
+- `instruction`: search this project's `CLAUDE.md` and `.claude/rules/` for a line on that topic first. If one exists, edit it. If none does, add the line once.
+- `guardrail`: add the deny rule to `permissions.deny` in this project's `.claude/settings.json` (create the file when missing, keep everything already in it), then remove or soften the line it replaces. Or rewrite the line as planned.
+- `permission`: add an allow rule to `permissions.allow` in this project's `.claude/settings.json`. When the trust belongs in auto mode instead, tell them to run `/auto-mode-setup`, which writes it to their user settings. Never put it in `CLAUDE.md`. Then say what will still stop for their approval.
+- `check`: add the check where the output is made (a step in that skill, a script it runs, or a hook), as planned.
 - `retire`: move the skill's folder from `.claude/skills/` to `.buildpartner/retired/`. Never delete it. When a folder of the same name is under `.agents/skills/`, move it to `.buildpartner/retired/agents/` in the same step.
 - `question`, `contradiction`: do what the picked answer means for the plan.
 
@@ -578,14 +604,15 @@ Save `state.json`: `last_run_at` (the time this run started, unchanged with `app
 **Waiting for your answer**: {n}. Run /buildpartner:improve-system to go through them.
 ```
 
+- Monthly prompt audit: when `prompt_audit_reminded_at` is missing or more than 30 days old, and no conversation in the last 30 days ran `/doctor prompt-audit`, add: "It has been a month. Run `/doctor prompt-audit` to find instructions Claude no longer needs, then run this again to act on what it found. It does not read your hooks or settings, so this run checks those." Set `prompt_audit_reminded_at` to today. Skip it with `routine` (nobody is there to run it), and keep the date unchanged.
 - When nothing was fixed or suggested: "Nothing needed changing this run."
 - When a skill was built, changed or retired: add "Run `/reload-skills` so Claude picks it up." and, in a worktree, "These landed on branch {branch}; merge it to make them live."
 - Say "suggestions" to the user, never "cards".
 
 #### Improve rules
 
-- Only change files inside this project. Small fixes touch the knowledge base only, never `raw/`, a skill or `CLAUDE.md`.
-- A skill, `CLAUDE.md` or a new skill changes only after the user said yes to that suggestion in this run.
+- Only change files inside this project. Small fixes touch the knowledge base only, never `raw/`, a skill, `CLAUDE.md` or a settings file.
+- A skill, `CLAUDE.md`, `.claude/settings.json` or a new skill changes only after the user said yes to that suggestion in this run.
 - No evidence, no suggestion. Suggesting nothing is better than suggesting a guess.
 - With `routine`, never ask a question.
 - Nothing is sent anywhere.
@@ -597,7 +624,7 @@ Save `state.json`: `last_run_at` (the time this run started, unchanged with `app
 The BuildPartner.ai mod's Apply button fills the prompt with "Apply these Self-Improving System suggestions, and show me each edit before you write it:" followed by one line per suggestion: the target, its kind, the change, and what the user said that prompted it. The user already said yes in the bar.
 
 1. **Where the change lands**: Step 1 of Mode 5.
-2. **For each line, in order**: show the edit, then make it, inside this project only, the same way as Mode 5 Step 6 (a rule goes in `CLAUDE.md`, a skill update edits that one skill, a new skill is created and never overwrites one that exists). If the user stops one, skip it.
+2. **For each line, in order**: show the edit, then make it, inside this project only, the same way as Mode 5 Step 6 (a rule goes in `CLAUDE.md` after searching for a line on that topic to edit instead, a skill update edits that one skill, a new skill is created and never overwrites one that exists). A rule whose mistake could not be taken back goes in `permissions.deny` in `.claude/settings.json` as well. If the user stops one, skip it.
 3. **A line you cannot make safely or cannot make sense of**: say which and why in one line, and change nothing for it.
 4. **Summary**: one line per change made, then "Run `/reload-skills` so Claude picks it up." when a skill was built or changed.
 

@@ -262,7 +262,9 @@ Rules:
 - If an item is the same lesson as one in KNOWN PATTERNS, reuse its id exactly. Otherwise mint a short kebab-case id naming the lesson (not the task).
 - Report a lesson the first time you see it. You do NOT apply the "recurs 3+ times" bar: a ledger counts sightings across sessions and only shows the member a lesson once it recurs. A lesson the member had to state twice in one slice is a strong sighting.
 - Skip one-off task details, the content being written, and anything about this coach itself. A lesson is something a skill or file should do differently EVERY time.
-- High signal only. Report a lesson only if the member would clearly press "Add" when shown it: a rule they would want in a file every session, not a moment of frustration, a question, a one-time instruction, a fix Claude already made in code, or something their files already say. When in doubt, leave it out: an empty list is a good result.
+- High signal only. Report a lesson only if the member would clearly press "Add" when shown it: a rule they would want in a file every session, not a moment of frustration, a question, a one-time instruction, a fix Claude already made in code, something their files already say, or something Claude can read from the code or files on its own (the stack, where things live). When in doubt, leave it out: an empty list is a good result.
+- One source of truth: when a file in SKILLS or the target already covers the topic, the change edits that line, never adds a second one.
+- A lesson that stops Claude doing something that could not be taken back (deleting work, reading secrets, editing originals) is still an instruction, but its change says to add a deny rule in .claude/settings.json too, because a CLAUDE.md line is only a request.
 - confidence: "high" only when the member stated the rule plainly or corrected the same thing more than once and it clearly applies beyond this task; "medium" when it is likely but inferred; "low" otherwise.
 - If nothing qualifies, return {"items":[]}. At most 2 items, strongest first.
 
