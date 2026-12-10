@@ -9,6 +9,8 @@ Run my AI Audit. Two stages: my setup first, then my work. The same command cont
 
 ## Instructions
 
+0. Check that I'm signed in before anything else, without showing my login: search `~/.buildpartner/auth.json` (on Windows `%USERPROFILE%\.buildpartner\auth.json`) for `"token"` and only count the matches (Grep in count mode, or `grep -c`; don't open the file with Read); never print or read out the file. If the file is missing or has no token, call no BuildPartner.ai tool. Tell me in one line that this computer isn't signed in to BuildPartner.ai yet, and to sign in by following the "Sign them in" step at buildpartner.ai/start, then run this command again. Stop there. If you can't check, go on to step 1.
+
 1. See which run this is.
    - The argument is `setup`, or I asked to check my setup again: this is a setup check. Skip to step 2 and ask nothing.
    - Otherwise check for a run that stopped. Read `~/.buildpartner/audit/progress.md` if it exists. If it shows an audit that started in the last 7 days and did not finish, ask once: "Your last audit stopped partway. Carry on from there, or start again?" Otherwise don't ask anything.

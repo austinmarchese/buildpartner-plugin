@@ -9,7 +9,7 @@
 // domains for this session; it never keeps prompt text. Only { kind, nudge_key } is ever reported
 // (nudgeEventBody), never a URL, a prompt or a domain.
 
-export const NUDGE_KEYS = ['fetch_failed', 'expert_decision', 'social_talk', 'audit_stale', 'plan_loop', 'competitor_urls', 'tip_web', 'tip_social', 'tip_pad'] as const
+export const NUDGE_KEYS = ['fetch_failed', 'expert_decision', 'social_talk', 'audit_stale', 'plan_loop', 'competitor_urls', 'tip_web', 'tip_social', 'tip_pad', 'security_rerun'] as const
 export type NudgeKey = (typeof NUDGE_KEYS)[number]
 export type BpTool = 'web' | 'social' | 'pad'
 export type UsedTool = BpTool | 'audit'
@@ -27,14 +27,18 @@ export const COOLDOWN_MS: Record<NudgeKey, number> = {
   tip_web: 7 * DAY_MS,
   tip_social: 7 * DAY_MS,
   tip_pad: 7 * DAY_MS,
+  security_rerun: 14 * DAY_MS,
 }
-export const EXPERT_NOT_NOW_MS = DAY_MS
+/** How long "Not now" mutes the expert nudge (#920). The server dial (expertDialFrom) can change it per member. */
+export const EXPERT_NOT_NOW_MS = 7 * DAY_MS
 
 /** Nudges that share one cooldown: whichever showed last blocks the others. */
 const COOLDOWN_GROUPS: readonly (readonly NudgeKey[])[] = [['social_talk', 'tip_social']]
 
 const TIP_WEB_CALLS = 3
 const AUDIT_STALE_MS = 30 * DAY_MS
+// A member who never ran a security audit is asked only after the mod has been theirs this long (#1167 A).
+const SECURITY_NEVER_WAIT_MS = 7 * DAY_MS
 const MAX_DOMAINS = 50
 // A nudge nobody answered stops counting as on screen after this long, so one left up cannot block the rest forever.
 const UP_EXPIRES_MS = DAY_MS
@@ -62,6 +66,15 @@ export type NudgeState = {
   domains: readonly string[]
   /** False when the last read of the member's plan failed: the audit date is then unknown, not missing. Unset reads as true. */
   planRead?: boolean
+  /** How long a shown expert card blocks the next one (ms). Unset reads as 0: no shown cooldown. From the server dial. */
+  expertCooldownMs?: number
+  /** How long Not now mutes the expert card (ms). Unset reads as EXPERT_NOT_NOW_MS. From the server dial. */
+  expertNotNowMs?: number
+  /**
+   * The security audit re-run input (#1167 A), set by the caller from the stored rollout and the local snapshot diff. Unset or on false
+   * means off. firstSeenAt is the earliest time the mod has on record for this member (ms), or null when none: no "never" nudge yet.
+   */
+  securityRerun?: { on: boolean; lastAuditAt: string | null; diff: { fire: boolean; categories: readonly string[] } | null; firstSeenAt: number | null }
 }
 
 export type Nudge = { key: NudgeKey; line: string; button: string; command: string }
@@ -172,10 +185,39 @@ function planRejected(result: unknown): boolean {
   return /doesn'?t want to proceed|tool use was rejected|rejected|declined|interrupted by user/i.test(t)
 }
 
+// ---- The expert fit filter ----
+
+const MECHANICS_WORDS = [
+  'list item', 'button', 'component', 'file', 'folder', 'function', 'variable', 'refactor', 'css', 'layout', 'column', 'row',
+  'field', 'table', 'endpoint', 'api', 'database', 'schema', 'bug', 'error', 'commit', 'branch', 'deploy', 'rename', 'swap', 'swapping',
+  'reorder', 'padding', 'margin', 'font', 'colour', 'color', 'icon', 'modal', 'sidebar', 'dropdown', 'script', 'code', 'import', 'class',
+  'array', 'string',
+]
+const BUSINESS_WORDS = [
+  'price', 'pricing', 'prices', 'offer', 'launch', 'positioning', 'position', 'sales', 'sell', 'hire', 'hiring', 'customer', 'client', 'audience',
+  'market', 'revenue', 'funnel', 'newsletter', 'tier', 'plan', 'subscription', 'upsell', 'brand', 'cut', 'cohort', 'discount', 'guarantee',
+  'sponsor', 'partnership', 'headline', 'landing page', 'sales page', 'cta', 'thumbnail', 'subject line', 'rate', 'rates', 'charge', 'course',
+  'product', 'bundle', 'webinar', 'podcast', 'email sequence', 'waitlist', 'retainer', 'membership', 'coaching', 'consulting',
+]
+const wordList = (words: readonly string[], plural: string) => new RegExp(`\\b(?:${words.map(w => w.replace(' ', '\\s+')).join('|')})${plural}\\b`, 'i')
+const MECHANICS_RE = wordList(MECHANICS_WORDS, '')
+// A business word also matches with an optional s or es on its last word (offers, launches).
+const BUSINESS_RE = wordList(BUSINESS_WORDS, '(?:e?s)?')
+
+/**
+ * Whether a flagged decision is about the member's business. False when the topic and question read as code, UI or file
+ * mechanics and name no business subject; a business word anywhere wins. Empty topic and question: no fit.
+ */
+export function expertFits(topic: string | undefined, question: string | undefined): boolean {
+  const text = `${topic ?? ''}\n${question ?? ''}`
+  if (text.trim() === '') return false
+  return BUSINESS_RE.test(text) || !MECHANICS_RE.test(text)
+}
+
 // ---- Wording and commands ----
 
 type Copy = { line: string; button: string; skill: string }
-const COPY: Record<Exclude<NudgeKey, 'expert_decision'>, Copy> = {
+const COPY: Record<Exclude<NudgeKey, 'expert_decision' | 'security_rerun'>, Copy> = {
   fetch_failed: { line: "That page didn't load for Claude. Web Research reads pages that block bots.", button: 'Try Web Research', skill: 'web-research' },
   social_talk: { line: 'Looking at a creator? Social Research pulls their posts, stats and video transcripts.', button: 'Try Social Research', skill: 'social-research' },
   audit_stale: { line: 'Your AI Audit finds the work Claude could take off your plate.', button: 'Run my AI Audit', skill: 'audit' },
@@ -186,7 +228,39 @@ const COPY: Record<Exclude<NudgeKey, 'expert_decision'>, Copy> = {
   tip_pad: { line: 'Turn this plan into a page you and your team can comment on.', button: 'Make a BuildPad', skill: 'build-pad' },
 }
 
+// What a new change is called, in the order the nudge names them. Never a name, path or package from the member's setup.
+const RISK_WHAT: readonly (readonly [string, string])[] = [
+  ['mcp', 'a new MCP server'],
+  ['plugins', 'a new plugin'],
+  ['hooks', 'a new hook that runs commands'],
+  ['rls', 'a new migration that changes row level security'],
+  ['deps', 'new packages'],
+  ['routes', 'new API routes'],
+]
+
+/** Why security_rerun wants to show, as the extra build() reads: 'new:<categories>', 'stale', 'never', or null for no reason. Order: new, stale, never. */
+function securityRerunReason(state: NudgeState, now: number): string | null {
+  const r = state.securityRerun
+  if (!r || r.on !== true) return null
+  const found = RISK_WHAT.filter(([c]) => r.diff?.fire === true && r.diff.categories.includes(c)).map(([c]) => c)
+  if (found.length > 0) return `new:${found.join(',')}`
+  const at = typeof r.lastAuditAt === 'string' ? Date.parse(r.lastAuditAt) : NaN
+  if (!Number.isNaN(at)) return now - at > AUDIT_STALE_MS ? 'stale' : null
+  return typeof r.firstSeenAt === 'number' && now - r.firstSeenAt >= SECURITY_NEVER_WAIT_MS ? 'never' : null
+}
+
 function build(state: NudgeState, key: NudgeKey, extra = ''): Nudge {
+  if (key === 'security_rerun') {
+    let line = 'Run a free security audit of your Claude setup. It changes nothing unless you ask.'
+    if (extra === 'stale') line = 'Your last security audit was over a month ago. A new one changes nothing unless you ask.'
+    else if (extra.startsWith('new:')) {
+      const cats = extra.slice(4).split(',')
+      const first = RISK_WHAT.find(([c]) => c === cats[0])?.[1] ?? 'a new change'
+      const more = cats.length - 1
+      line = `New since your last security audit: ${first}${more > 0 ? ` and ${more} more change${more === 1 ? '' : 's'}` : ''}. A quick audit checks it.`
+    }
+    return { key, line, button: 'Run my security audit', command: `/${state.plugin}:security-audit ` }
+  }
   if (key === 'expert_decision') {
     const topic = extra.split('\n')[0] ?? ''
     const question = extra.split('\n').slice(1).join('\n')
@@ -234,8 +308,12 @@ function isEligible(state: NudgeState, key: NudgeKey, now: number): boolean {
   if (tool && (!state.connected.includes(tool) || state.usedTools.includes(tool))) return false
   if (key === 'audit_stale' && state.usedTools.includes('audit')) return false
   if (key === 'expert_decision') {
-    const at = state.dismissedAt.expert_decision
-    return !(typeof at === 'number' && now - at < EXPERT_NOT_NOW_MS)
+    const notNow = state.expertNotNowMs ?? EXPERT_NOT_NOW_MS
+    const cooldown = state.expertCooldownMs ?? 0
+    const dismissed = state.dismissedAt.expert_decision
+    const shown = state.shownAt.expert_decision
+    if (typeof dismissed === 'number' && now - dismissed < notNow) return false
+    return !(typeof shown === 'number' && now - shown < cooldown)
   }
   return !inCooldown(state, key, now)
 }
@@ -248,9 +326,15 @@ function isStale(lastAuditAt: string | null | undefined, now: number): boolean {
 /** What an event asks for: the session counters it moves, and the nudges it could raise, first choice first. */
 function triggers(event: NudgeEvent, state: NudgeState, now: number): { next: NudgeState; wants: { key: NudgeKey; extra?: string }[] } {
   switch (event.type) {
-    case 'session.start':
-      return { next: state, wants: state.planRead !== false && isStale(state.plan.lastAuditAt, now) ? [{ key: 'audit_stale' }] : [] }
+    case 'session.start': {
+      const wants: { key: NudgeKey; extra?: string }[] = []
+      if (state.planRead !== false && isStale(state.plan.lastAuditAt, now)) wants.push({ key: 'audit_stale' })
+      const why = state.planRead !== false ? securityRerunReason(state, now) : null
+      if (why) wants.push({ key: 'security_rerun', extra: why })
+      return { next: state, wants }
+    }
     case 'decision':
+      if (!expertFits(event.topic, event.question)) return { next: state, wants: [] }
       return { next: state, wants: [{ key: 'expert_decision', extra: `${event.topic ?? ''}\n${event.question ?? ''}` }] }
     case 'prompt.submit': {
       const domains = [...state.domains]
@@ -321,6 +405,38 @@ export function readPlanExtras(json: unknown): { lastAuditAt: string | null; sit
   }
 }
 
+const EXPERT_COOLDOWN_DAYS = { min: 0, max: 30 }
+const EXPERT_NOT_NOW_DAYS = { min: 1, max: 30 }
+
+function dialDays(v: unknown, range: { min: number; max: number }): number | null {
+  return typeof v === 'number' && Number.isFinite(v) && v >= range.min && v <= range.max ? v : null
+}
+
+/**
+ * The expert dial from the whole GET /mod/rollout body: { expert: { cooldown_days, not_now_days } } as milliseconds for the
+ * state. Each field is checked on its own (cooldown 0..30 days, Not now 1..30); an absent or bad one takes the default.
+ */
+export function expertDialFrom(json: unknown): { expertCooldownMs: number; expertNotNowMs: number } {
+  const body = json && typeof json === 'object' ? (json as { expert?: unknown }) : {}
+  const e = body.expert && typeof body.expert === 'object' ? (body.expert as { cooldown_days?: unknown; not_now_days?: unknown }) : {}
+  const cooldown = dialDays(e.cooldown_days, EXPERT_COOLDOWN_DAYS)
+  const notNow = dialDays(e.not_now_days, EXPERT_NOT_NOW_DAYS)
+  return {
+    expertCooldownMs: cooldown === null ? 0 : cooldown * DAY_MS,
+    expertNotNowMs: notNow === null ? EXPERT_NOT_NOW_MS : notNow * DAY_MS,
+  }
+}
+
+/** The dial as stored by the plugin (milliseconds), read back: a field that is not a finite number in range takes the default. */
+export function expertDialFromStore(raw: unknown): { expertCooldownMs: number; expertNotNowMs: number } {
+  const o = raw && typeof raw === 'object' ? (raw as { expertCooldownMs?: unknown; expertNotNowMs?: unknown }) : {}
+  const ms = (v: unknown, range: { min: number; max: number }) => (dialDays(typeof v === 'number' ? v / DAY_MS : v, range) === null ? null : (v as number))
+  return {
+    expertCooldownMs: ms(o.expertCooldownMs, EXPERT_COOLDOWN_DAYS) ?? 0,
+    expertNotNowMs: ms(o.expertNotNowMs, EXPERT_NOT_NOW_DAYS) ?? EXPERT_NOT_NOW_MS,
+  }
+}
+
 const PHASE_KIND = { shown: 'nudge_shown', clicked: 'nudge_clicked', dismissed: 'nudge_dismissed' } as const
 
 /** The body POSTed to /api/buildpartner/mod/events for a nudge: exactly two fields, so nothing else can ride along. */
@@ -363,7 +479,7 @@ export type ModGate = {
   /** Nudges and check-ins shown that day, together. */
   otherShown: number
 }
-export type GateEvent = { type: 'shown' | 'accepted' | 'dismissed'; kind: PromptKind } | { type: 'tick' }
+export type GateEvent = { type: 'shown' | 'accepted' | 'dismissed'; kind: PromptKind } | { type: 'tick' } | { type: 'resumed' }
 export type GateReport = 'mod_quiet_started' | 'mod_quiet_ended'
 
 export function newGate(day: string): ModGate {
@@ -371,16 +487,19 @@ export function newGate(day: string): ModGate {
 }
 
 /** A gate read back from storage: anything that is not a well-formed gate is a fresh active one, so a bad value never silences the mod. */
-export function readGate(raw: unknown, day: string): ModGate {
+export function readGate(raw: unknown, day: string, now?: number): ModGate {
   const g = raw && typeof raw === 'object' ? (raw as Partial<Record<keyof ModGate, unknown>>) : {}
   const count = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0
   const quiet = g.mode === 'quiet' && typeof g.quietUntil === 'number' && Number.isFinite(g.quietUntil)
   const ok = (g.mode === 'active' || quiet) && count(g.streak) && count(g.suggestionsShown) && count(g.otherShown) && typeof g.day === 'string'
   if (!ok) return newGate(day)
+  // A stored quiet can never run past one cooldown from now, so a bad or hand-edited date cannot silence the mod for a year.
+  const until = quiet ? (g.quietUntil as number) : null
+  const quietUntil = until !== null && now !== undefined ? Math.min(until, now + MOD_QUIET_COOLDOWN_MS) : until
   return {
     mode: quiet ? 'quiet' : 'active',
     streak: g.streak as number,
-    quietUntil: quiet ? (g.quietUntil as number) : null,
+    quietUntil,
     day: g.day as string,
     suggestionsShown: g.suggestionsShown as number,
     otherShown: g.otherShown as number,
@@ -400,6 +519,10 @@ function asOf(gate: ModGate, now: number, day: string): { gate: ModGate; ended: 
 }
 
 /** The one transition for the gate: an event in, the next gate and what to report out. Never mutates the gate it is given. */
+// Known limit: the stored gate is read, changed and written back by each window with no lock, so two windows acting within
+// milliseconds of each other can lose one update. Usually that is one count (one extra suggestion a day, or a streak one behind).
+// At worst it is a whole transition: a resume overwritten by a stale quiet gate stays paused until the old end (7 days at most)
+// and a second resume reports mod_quiet_ended again; a lost quiet start likewise reports mod_quiet_started twice. Accepted (#600).
 export function gateStep(gate: ModGate, ev: GateEvent, now: number, day: string): { gate: ModGate; report: GateReport[] } {
   const base = asOf(gate, now, day)
   let g = base.gate
@@ -409,6 +532,13 @@ export function gateStep(gate: ModGate, ev: GateEvent, now: number, day: string)
       break
     case 'shown':
       g = ev.kind === 'suggestion' ? { ...g, suggestionsShown: g.suggestionsShown + 1 } : { ...g, otherShown: g.otherShown + 1 }
+      break
+    case 'resumed':
+      // While active a resume changes nothing and reports nothing (asOf already reported a quiet that just ran out).
+      if (g.mode === 'quiet') {
+        report.push('mod_quiet_ended')
+        g = { ...g, mode: 'active', streak: 0, quietUntil: null }
+      }
       break
     case 'accepted':
       if (g.mode === 'quiet') report.push('mod_quiet_ended')
@@ -431,11 +561,12 @@ export function gateStep(gate: ModGate, ev: GateEvent, now: number, day: string)
  * The one line a member reads when they ask for suggestions and the gate is holding them back, or null when it is not.
  * Quiet: until when, and why. At the day's suggestion cap: that more show tomorrow. Never prompt text.
  */
-export function gateNote(gate: ModGate, now: number, day: string): string | null {
+export function gateNote(gate: ModGate, now: number, day: string, resumeCommand?: string): string | null {
   const g = asOf(gate, now, day).gate
   if (g.mode === 'quiet' && typeof g.quietUntil === 'number') {
     const until = new Date(g.quietUntil).toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' })
-    return `The mod is paused until ${until} after you turned down ${MOD_QUIET_STREAK} prompts in a row.`
+    const held = `The mod is paused until ${until} after you turned down ${MOD_QUIET_STREAK} prompts in a row.`
+    return resumeCommand ? `${held} Run ${resumeCommand} to turn suggestions back on now.` : held
   }
   if (g.suggestionsShown >= MOD_SUGGESTIONS_PER_DAY) return `The mod shows up to ${MOD_SUGGESTIONS_PER_DAY} new suggestions a day, and has shown them all for today.`
   return null

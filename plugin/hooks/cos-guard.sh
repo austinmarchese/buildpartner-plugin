@@ -1,0 +1,210 @@
+#!/bin/sh
+# The Chief of Staff send guard's fast path (PreToolUse, every tool call).
+#
+# Starting Node on every tool call costs a member a noticeable pause even when
+# no Chief of Staff run is going, which is almost always. So this script looks
+# first, in plain sh, and only hands the call to the real guard (cos-guard.mjs,
+# through bin/bp-node) when it could matter:
+#   - HOME is empty or not set: this script cannot see the files then, but the
+#     guard can (it falls back to the account's home folder);
+#   - the run marker ~/.buildpartner/cos-run.json exists (a run may be going);
+#   - the call mentions cos-run (the Reads that start and end a run) or names
+#     run_plan (its finish for chief_of_staff ends a run);
+#   - ~/.buildpartner, ~/.buildpartner/cos-sessions or ~/.buildpartner/cos-taint
+#     exists but is not both readable and searchable, so this script can't see
+#     inside it;
+#   - ~/.buildpartner/cos-checked exists but is not both readable and
+#     searchable;
+#   - the call has a usable session id, in this order:
+#       1. that session has a record: something at cos-sessions/<sha256 of the
+#          id> or cos-taint/<sha256 of the id> (a session that started a run,
+#          or came from one, stays read-only for good): the guard;
+#       2. else that session has a cos-checked/<sha256 of the id> entry, in any
+#          form (it began as a new session, or the guard judged it untainted): exit 0;
+#       3. else either record folder holds any entry: the guard, for every
+#          tool, which works out where the session came from (its transcript)
+#          and writes its cos-checked entry when it came from nowhere guarded;
+#   - no sha256 tool works here, so the record can't be named;
+#   - the call has no usable session id and either record folder holds any
+#     entry (the guard then decides by the entries' ages).
+# Anything else exits 0 with no output, so the call goes on as before. Only the
+# caller's own paths are looked at, so other sessions' records cost nothing.
+#
+# cos-checked is only a cache that saves a judged session a Node start on each
+# call. A record always wins over it (step 1 comes first), and this script never
+# looks at the tool name: whether a tool may run is the guard's call alone.
+#
+# The session id: every occurrence of the key "session_id" (with any spaces
+# around the colon) must carry the same string value, 1 to 200 of A-Z, a-z,
+# 0-9, dot, underscore and dash, between two quotes. Anything else is no usable
+# id. This is the same rule as usableId in cos-guard.mjs. A key that was faked
+# inside a tool input only makes the occurrences disagree, which sends the call
+# to the guard, where the real id is parsed.
+#
+# It never writes, logs or echoes the call: the input only passes through on
+# stdin, never as an argument or in the environment. POSIX sh only (macOS
+# /bin/sh, Linux dash, Git Bash).
+
+LC_ALL=C
+export LC_ALL
+# A member's SHELLOPTS=errexit must not turn a refusal into some other status.
+set +e
+
+# The reason for a guard that couldn't run (GUARD_FAIL_REASON in cos-guard.mjs;
+# a test keeps the copies here and in bin/bp-node equal to it).
+GUARD_FAIL_REASON="BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session."
+
+# A guard that couldn't run: one line in ~/.buildpartner/debug.log naming why
+# ($1: the guard's status, timeout, or the missing file), then the reason and
+# exit 2. A log that can't be written stays quiet.
+guard_fail() {
+  if [ -n "${HOME:-}" ]; then
+    mkdir -p "$HOME/.buildpartner" 2>/dev/null
+    { echo "[$(date -u +%H:%M:%S)] cos-guard: guard failed status=$1"; } 2>/dev/null >> "$HOME/.buildpartner/debug.log"
+  fi
+  printf '%s\n' "$GUARD_FAIL_REASON" >&2
+  exit 2
+}
+
+if [ -n "${CLAUDE_PLUGIN_ROOT:-}" ]; then
+  ROOT=$CLAUDE_PLUGIN_ROOT
+else
+  ROOT=$(cd "$(dirname "$0")/.." 2>/dev/null && pwd) || guard_fail no-root
+fi
+
+INPUT=$(cat)
+
+# The hand-off fails closed. Claude Code lets a call go on when a PreToolUse
+# hook exits with anything but 0 or 2, or when it runs past the hook's 10
+# second timeout (hooks.json). So:
+#   - bin/bp-node and hooks/cos-guard.mjs must be regular files that aren't
+#     empty (an empty one would run and exit 0), else guard_fail;
+#   - a watchdog stops the guard after 8 seconds, under that timeout: the
+#     guard gets TERM and the call gets guard_fail. The watchdog never holds
+#     the hook's stdout or stderr open, and it is stopped (with its sleep) as
+#     soon as the guard answers. If sleep fails, the watchdog does nothing,
+#     so it never refuses a call by itself;
+#   - only statuses 0 and 2 pass through, with the guard's own stdout and
+#     stderr untouched. Any other status (a crash, a signal) is guard_fail.
+# With no usable Node, bp-node --guard exits 2 itself with NO_NODE_REASON from
+# cos-guard.mjs:
+#   BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session.
+# so every handed-off call is refused then, reads included. That includes a
+# stale cos-run.json left behind: with no Node it refuses every session on
+# this computer until Node is back. That is on purpose (fail closed).
+guard() {
+  { [ -f "$ROOT/bin/bp-node" ] && [ -s "$ROOT/bin/bp-node" ]; } || guard_fail missing-bp-node
+  { [ -f "$ROOT/hooks/cos-guard.mjs" ] && [ -s "$ROOT/hooks/cos-guard.mjs" ]; } || guard_fail missing-cos-guard.mjs
+  printf '%s' "$INPUT" | sh "$ROOT/bin/bp-node" --guard "$ROOT/hooks/cos-guard.mjs" &
+  G=$!
+  # The watchdog exits 0 only when it stopped the guard: stopped early by the
+  # TERM below, it exits 1, and once it has fired it ignores that TERM.
+  (
+    trap 'kill "$S" 2>/dev/null; exit 1' TERM
+    sleep 8 &
+    S=$!
+    wait "$S" && kill -0 $$ 2>/dev/null && { trap '' TERM; kill -TERM "$G"; }
+  ) </dev/null >/dev/null 2>&1 &
+  W=$!
+  STATUS=0
+  wait "$G" || STATUS=$?
+  kill "$W" 2>/dev/null
+  WATCHDOG=0
+  wait "$W" 2>/dev/null || WATCHDOG=$?
+  case $STATUS in
+    0|2) exit "$STATUS" ;;
+  esac
+  [ "$WATCHDOG" -eq 0 ] && guard_fail timeout
+  guard_fail "$STATUS"
+}
+
+[ -n "${HOME:-}" ] || guard
+
+B="$HOME/.buildpartner"
+S="$B/cos-sessions"
+O="$B/cos-taint"
+
+[ -e "$B/cos-run.json" ] && guard
+
+case $INPUT in
+  *cos-run*|*run_plan*) guard ;;
+esac
+
+K="$B/cos-checked"
+
+for D in "$B" "$S" "$O" "$K"; do
+  if [ -e "$D" ] && { [ ! -r "$D" ] || [ ! -x "$D" ]; }; then
+    guard
+  fi
+done
+
+# No record folder at all (a member who never ran Chief of Staff): no session
+# has a record, so there is nothing to look up. This costs no new process.
+if [ ! -e "$S" ] && [ ! -L "$S" ] && [ ! -e "$O" ] && [ ! -L "$O" ]; then
+  exit 0
+fi
+
+# The caller's usable session id, or nothing, in one pipeline. grep prints every
+# occurrence of the key with what follows it (an optional quote, id characters,
+# an optional quote), and awk keeps the id only when each one is a quoted id of
+# 1 to 200 characters and they all agree.
+session_id() {
+  printf '%s' "$INPUT" | tr '\r\n\t' '   ' | grep -o '"session_id" *: *"\{0,1\}[A-Za-z0-9._-]*"\{0,1\}' | awk '
+    { v = $0; sub(/^"session_id" *: */, "", v)
+      if (v !~ /^"[A-Za-z0-9._-]+"$/ || 202 < length(v)) { bad = 1; next }
+      v = substr(v, 2, length(v) - 2)
+      if (n++ == 0) id = v; else if (v != id) bad = 1 }
+    END { if (!bad && n) printf "%s", id }'
+}
+
+# The sha256 of $1 as 64 lowercase hex, the way cos-guard.mjs names a record, or nothing.
+hash_of() {
+  for TOOL in sha256sum shasum openssl; do
+    command -v "$TOOL" >/dev/null 2>&1 || continue
+    case $TOOL in
+      sha256sum) H=$(printf '%s' "$1" | sha256sum 2>/dev/null) ;;
+      shasum) H=$(printf '%s' "$1" | shasum -a 256 2>/dev/null) ;;
+      openssl) H=$(printf '%s' "$1" | openssl dgst -sha256 -r 2>/dev/null) ;;
+    esac
+    H=${H%% *}
+    case $H in
+      *[!0-9a-f]*|'') continue ;;
+    esac
+    [ "${#H}" -eq 64 ] || continue
+    printf '%s' "$H"
+    return 0
+  done
+}
+
+# Whether the folder $1 holds any entry, dot files and dangling links included.
+has_entry() {
+  for F in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    if [ -e "$F" ] || [ -L "$F" ]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+ID=$(session_id)
+if [ -n "$ID" ]; then
+  H=$(hash_of "$ID")
+  [ -n "$H" ] || guard
+  for D in "$S" "$O"; do
+    if [ -e "$D/$H" ] || [ -L "$D/$H" ]; then
+      guard
+    fi
+  done
+  if [ -e "$K/$H" ] || [ -L "$K/$H" ]; then
+    exit 0
+  fi
+  if has_entry "$S" || has_entry "$O"; then
+    guard
+  fi
+  exit 0
+fi
+
+if has_entry "$S" || has_entry "$O"; then
+  guard
+fi
+exit 0

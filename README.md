@@ -81,7 +81,7 @@ claude plugin uninstall buildpartner@buildpartner
 ## Support
 
 - Questions, bugs, feature requests: [github.com/austinmarchese/buildpartner-plugin/issues](https://github.com/austinmarchese/buildpartner-plugin/issues)
-- Email: hello@buildpartner.ai
+- Email: support@buildpartner.ai
 
 ## License
 

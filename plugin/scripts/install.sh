@@ -662,7 +662,7 @@ else
     echo -e "    ${ORANGE}claude update${RESET}"
   else
     echo "  Check your internet connection and re-run this command."
-    echo -e "  ${DIM}Still stuck? Email hello@buildpartner.ai${RESET}"
+    echo -e "  ${DIM}Still stuck? Email support@buildpartner.ai${RESET}"
   fi
   echo ""
   INSTALL_ERROR="Failed to add marketplace: ${INSTALL_ERROR:-no output}"

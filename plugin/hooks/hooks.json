@@ -1,1 +1,1 @@
-{ "modules": ["./self-improving.tsx"] }
+{ "hooks": { "PreToolUse": [{ "hooks": [{ "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/cos-guard.sh\"", "timeout": 10 }] }], "SessionStart": [{ "hooks": [{ "type": "command", "command": "sh \"${CLAUDE_PLUGIN_ROOT}/hooks/cos-lineage.sh\"", "timeout": 30 }] }] }, "modules": ["./self-improving.tsx"] }

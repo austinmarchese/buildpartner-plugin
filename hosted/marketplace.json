@@ -2,22 +2,22 @@
   "name": "bp-dev",
   "owner": {
     "name": "BuildPartner.ai",
-    "email": "hello@buildpartner.ai"
+    "email": "support@buildpartner.ai"
   },
   "metadata": {
     "description": "Expert guidance, coaching, and personalized training inside Claude Code.",
-    "version": "0.15.18-dev.20261124131209"
+    "version": "0.15.29-dev.20261210083852"
   },
   "plugins": [
     {
       "name": "bp-dev",
       "source": {
         "source": "archive",
-        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/dev-latest/bp-dev-0.15.18-dev.20261124131209.zip",
-        "sha256": "0d5d8e70f622db071780cdf9bd44e42455d1d8bd7067cb8a1d7957d6ff2d8f22"
+        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/dev-latest/bp-dev-0.15.29-dev.20261210083852.zip",
+        "sha256": "0ba4a0829b0e54ac6a5f0e8bbaad9ceb764ab3a64808204457137423c806c32b"
       },
       "description": "Your AI build partner. Expert guidance, coaching, and personalized training inside Claude Code.",
-      "version": "0.15.18-dev.20261124131209",
+      "version": "0.15.29-dev.20261210083852",
       "category": "productivity",
       "tags": [
         "coaching",
@@ -30,11 +30,11 @@
       "name": "bp-dev-team",
       "source": {
         "source": "archive",
-        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/dev-latest/bp-dev-team-0.15.18-dev.20261124131209.zip",
-        "sha256": "f5f6c6fa3efe3ce4d3112227288333a86109fea643ccce0df546300051aed8d6"
+        "url": "https://github.com/austinmarchese/buildpartner-plugin/releases/download/dev-latest/bp-dev-team-0.15.29-dev.20261210083852.zip",
+        "sha256": "97662d39a1aa2745c0f33a2fc9d322785445b7c986548c6ad862f025a8ec902a"
       },
       "description": "BuildPartner.ai team plan: ask your company's founder and leadership directly inside Claude Code.",
-      "version": "0.15.18-dev.20261124131209",
+      "version": "0.15.29-dev.20261210083852",
       "category": "productivity",
       "tags": [
         "team",
