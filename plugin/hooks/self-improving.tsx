@@ -480,12 +480,215 @@ async function exists($: Dollar, path: string): Promise<boolean> {
   return attempt(async () => ((await $.fs.stat(path)).kind === 'dir'), false)
 }
 
+/** sha256 as lowercase hex (the mod's sandbox has no crypto), the same name cos-guard.mjs gives a record. */
+function sha256Hex(text: string): string {
+  const K: number[] = []
+  for (let n = 2; K.length < 64; n += 1) {
+    let isPrime = true
+    for (let d = 2; d * d <= n; d += 1) if (n % d === 0) isPrime = false
+    if (isPrime) K.push(Math.floor((Math.cbrt(n) % 1) * 2 ** 32))
+  }
+  const H: number[] = []
+  for (let n = 2; H.length < 8; n += 1) {
+    let isPrime = true
+    for (let d = 2; d * d <= n; d += 1) if (n % d === 0) isPrime = false
+    if (isPrime) H.push(Math.floor((Math.sqrt(n) % 1) * 2 ** 32))
+  }
+  const bytes = [...new TextEncoder().encode(text)]
+  const bitLen = bytes.length * 8
+  bytes.push(0x80)
+  while (bytes.length % 64 !== 56) bytes.push(0)
+  for (let i = 7; i >= 0; i -= 1) bytes.push(i >= 4 ? 0 : (bitLen >>> (i * 8)) & 0xff)
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n))
+  for (let at = 0; at < bytes.length; at += 64) {
+    const w: number[] = []
+    for (let i = 0; i < 16; i += 1) w.push(((bytes[at + i * 4]! << 24) | (bytes[at + i * 4 + 1]! << 16) | (bytes[at + i * 4 + 2]! << 8) | bytes[at + i * 4 + 3]!) >>> 0)
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3)
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10)
+      w.push((w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0)
+    }
+    let [a, b, c, d, e, f, g, h] = H as [number, number, number, number, number, number, number, number]
+    for (let i = 0; i < 64; i += 1) {
+      const t1 = (h + (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) + ((e & f) ^ (~e & g)) + K[i]! + w[i]!) >>> 0
+      const t2 = ((rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) + ((a & b) ^ (a & c) ^ (b & c))) >>> 0
+      h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0
+    }
+    const next = [a, b, c, d, e, f, g, h]
+    for (let i = 0; i < 8; i += 1) H[i] = (H[i]! + next[i]!) >>> 0
+  }
+  return H.map(x => x.toString(16).padStart(8, '0')).join('')
+}
+
+/** A folder's entries, or none when it is not there. Any other failure throws. */
+async function listOrNone($: Dollar, path: string): Promise<{ name: string }[]> {
+  try {
+    return await $.fs.list(path)
+  } catch (e) {
+    if ((e as { code?: unknown } | null)?.code === 'ENOENT' || /\bENOENT\b/.test(String((e as { message?: unknown } | null)?.message ?? e))) return []
+    throw e
+  }
+}
+
+/**
+ * Whether a session holds a Chief of Staff guard record: an entry of any form named with the hex sha256 of its
+ * id in ~/.buildpartner/cos-sessions or the older cos-taint (the names cos-guard.mjs uses). That session read text
+ * other people wrote, so it is never reviewed. Fails closed: a check that can't be made counts as a record.
+ * A missing entry or folder is simply no record (a missing folder lists as empty).
+ */
+async function hasCosRecord($: Dollar, sessionId: string): Promise<boolean> {
+  try {
+    const h = await home($)
+    if (!h) return true
+    const name = sha256Hex(sessionId)
+    for (const folder of ['cos-sessions', 'cos-taint']) {
+      const dir = `${h}/.buildpartner/${folder}`
+      if ((await listOrNone($, dir)).some(f => f.name === name)) return true
+      // The entry's own path is looked at too: one that can't be read, or has things in it, is a record.
+      if ((await listOrNone($, `${dir}/${name}`)).length > 0) return true
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
+ * A Chief of Staff tool: exactly cos_read or cos_save_items, bare or as mcp__<server>__<tool> on any server, split the
+ * way cos-guard.mjs's mcpParts splits it (the tool part is everything after the first "__" past "mcp__").
+ */
+function isCosToolName(name: string): boolean {
+  const cos = (t: string) => t === 'cos_read' || t === 'cos_save_items'
+  if (cos(name)) return true
+  if (!name.startsWith('mcp__')) return false
+  const rest = name.slice(5)
+  if (!/^[A-Za-z0-9_-]+$/.test(rest)) return false
+  const i = rest.indexOf('__')
+  return i > 0 && cos(rest.slice(i + 2))
+}
+
+/**
+ * Whether live messages show a Chief of Staff tool call, in any message of the session (a fork or a compaction keeps
+ * the parent's calls): a toolUses entry with that name, or a toolResults entry (which has no tool name) whose
+ * tool_use_id belongs to no ordinary toolUses entry in the list. Such an orphan can't be told apart from a Chief of
+ * Staff result once a /compact folds its call away, so it counts, as in transcriptUsedCos. Fails closed: a message, a
+ * list or an entry that can't be read counts as one.
+ */
+function liveUsedCos(msgs: unknown): boolean {
+  if (!Array.isArray(msgs)) return true
+  const toolIds = new Set<string>()
+  const resultIds: string[] = []
+  for (const m of msgs) {
+    if (m === null || typeof m !== 'object' || Array.isArray(m)) return true
+    const { toolUses: uses, toolResults: results } = m as { toolUses?: unknown; toolResults?: unknown }
+    if (uses !== undefined) {
+      if (!Array.isArray(uses)) return true
+      for (const u of uses) {
+        if (u === null || typeof u !== 'object') return true
+        const { tool, tool_use_id: id } = u as { tool?: unknown; tool_use_id?: unknown }
+        if (typeof tool !== 'string' || isCosToolName(tool)) return true
+        // Only an ordinary tool's id is kept, so a result that resolves here answered an ordinary tool.
+        if (typeof id === 'string') toolIds.add(id)
+      }
+    }
+    if (results !== undefined) {
+      if (!Array.isArray(results)) return true
+      for (const r of results) {
+        const id = r !== null && typeof r === 'object' ? (r as { tool_use_id?: unknown }).tool_use_id : undefined
+        if (typeof id !== 'string') return true
+        resultIds.push(id)
+      }
+    }
+  }
+  return resultIds.some(id => !toolIds.has(id))
+}
+
+/**
+ * Whether a transcript (jsonl text) shows a Chief of Staff tool call: a tool_use with that name, or a tool_result
+ * whose tool_use_id belongs to one. A result is resolved by id against the tool_uses in the same transcript; one
+ * whose tool_use isn't there can't be told apart from a Chief of Staff result, so it counts. Fails closed: a line or
+ * a content block that can't be read counts as one.
+ */
+function transcriptUsedCos(text: string): boolean {
+  const toolIds = new Set<string>()
+  const resultIds: string[] = []
+  for (const line of text.split('\n')) {
+    if (line.trim() === '') continue
+    let o: unknown
+    try {
+      o = JSON.parse(line)
+    } catch {
+      return true
+    }
+    if (o === null || typeof o !== 'object' || Array.isArray(o)) return true
+    const content = (o as { message?: { content?: unknown } }).message?.content
+    if (!Array.isArray(content)) continue
+    for (const c of content) {
+      if (c === null || typeof c !== 'object') return true
+      const b = c as { type?: unknown; id?: unknown; name?: unknown; tool_use_id?: unknown }
+      if (b.type === 'tool_use') {
+        if (typeof b.name !== 'string') return true
+        if (isCosToolName(b.name)) return true
+        // Only an ordinary tool's id is kept, so a result that resolves here answered an ordinary tool.
+        if (typeof b.id === 'string') toolIds.add(b.id)
+      } else if (b.type === 'tool_result') {
+        if (typeof b.tool_use_id !== 'string') return true
+        resultIds.push(b.tool_use_id)
+      }
+    }
+  }
+  return resultIds.some(id => !toolIds.has(id))
+}
+
+/** The mod's store key prefix (then the session id) for a session found with a Chief of Staff call. Its value is when. */
+const COS_USED_KEY = 'cosUsed:'
+
+/**
+ * Saves the sticky mark when this session's live messages (`msgs`, or read now) show a Chief of Staff call. It runs
+ * before anything that can leave early (busy, the daily cap, headless, Self-Improving off, the mod disabled), because a
+ * /compact is the last moment the call can be seen. With `unreadable`, messages that can't be read at all are marked
+ * too (fail closed), as `{ unreadable: <when> }`. Never throws. Returns the messages it read, or undefined.
+ */
+async function markIfCosUsed($: Dollar, msgs?: Msg[], unreadable = false): Promise<Msg[] | undefined> {
+  const mark = (value: unknown) => attempt(async () => $.store.set(`${COS_USED_KEY}${await $.session.id()}`, value), undefined)
+  let all: Msg[]
+  try {
+    all = msgs ?? ((await $.session.messages()) as unknown as Msg[])
+  } catch {
+    if (unreadable) await attempt(async () => mark({ unreadable: await $.clock.now() }), undefined)
+    return undefined
+  }
+  if (liveUsedCos(all)) await attempt(async () => mark(await $.clock.now()), undefined)
+  return all
+}
+
+/**
+ * The skip line for a session that holds a guard record (G5, first) or the sticky mark, or null. A store read that
+ * throws skips too. The message scan is the caller's: it needs the messages the caller already holds.
+ */
+async function cosSkipFor($: Dollar, sessionId: string): Promise<string | null> {
+  if (await hasCosRecord($, sessionId)) return 'Skipped: a Chief of Staff session is never reviewed.'
+  // A session once found with a Chief of Staff call stays skipped: a /compact can drop the call from its messages.
+  let marked: unknown
+  try {
+    marked = await $.store.get(`${COS_USED_KEY}${sessionId}`)
+  } catch {
+    return "Skipped: couldn't check this session for Chief of Staff."
+  }
+  if (marked === undefined || marked === null) return null
+  // A compaction whose messages couldn't be read leaves this mark: nothing is known about the session, so it is skipped.
+  if (typeof marked === 'object' && 'unreadable' in marked) return "Skipped: couldn't check this session for Chief of Staff."
+  return 'Skipped: this session used Chief of Staff.'
+}
+
 /** One review of the conversation since the last one. Returns a line saying what it did. */
 type Why = 'turns' | 'correction' | 'asked' | 'tool' | 'compact' | 'past'
 
 /** One review. `past` reads another session's messages (the first-run look); the rest read this session since the last review. */
 async function review($: Dollar, why: Why, past?: { sessionId: string; msgs: Msg[] }, snapshot?: Msg[]): Promise<string> {
   const started = await $.clock.now()
+  // Before the busy, cap and headless exits: a session's Chief of Staff call is remembered whatever happens next.
+  const early = past ? undefined : await markIfCosUsed($, snapshot)
   const since = await read($, busySince)
   if (inFlight || (since > 0 && started - since < BUSY_STALE_MS)) return 'A review is already running.'
   inFlight = true
@@ -505,8 +708,16 @@ async function review($: Dollar, why: Why, past?: { sessionId: string; msgs: Msg
 
     const liveId = await $.session.id()
     const sessionId = past ? past.sessionId : liveId
+    const cosSkip = await cosSkipFor($, sessionId)
+    if (cosSkip) return cosSkip
     // snapshot: the messages as they were when the review was asked for (a compaction reads them first, then lets the compaction go on).
-    const all = past ? past.msgs : (snapshot ?? ((await $.session.messages()) as unknown as Msg[]))
+    const all = past ? past.msgs : (early ?? snapshot ?? ((await $.session.messages()) as unknown as Msg[]))
+    // Every message, not just the slice: a fork or a resume carries the parent's Chief of Staff calls.
+    if (liveUsedCos(all)) {
+      // Remembered for later reviews. A failed save still skips this one; the next review scans again.
+      if (!past) await attempt(() => $.store.set(`${COS_USED_KEY}${sessionId}`, started), undefined)
+      return 'Skipped: this session used Chief of Staff.'
+    }
     const cur = past ? null : await read($, cursor)
     // A /clear, a compaction (the list got shorter) or another session starts over.
     const upTo = cur && cur.sessionId === sessionId && cur.upTo <= all.length ? cur.upTo : 0
@@ -824,8 +1035,9 @@ async function switchScope($: Dollar, id: string): Promise<void> {
 /** A transcript line (Claude Code's own .jsonl) in the review's message shape, or null. */
 function transcriptMsg(line: string): Msg | null {
   try {
-    const o = JSON.parse(line) as { type?: string; isMeta?: boolean; message?: { role?: string; content?: unknown } }
-    if ((o.type !== 'user' && o.type !== 'assistant') || o.isMeta || !o.message) return null
+    const o = JSON.parse(line) as { type?: string; isMeta?: boolean; isCompactSummary?: boolean; message?: { role?: string; content?: unknown } }
+    // A compaction summary is written by Claude Code, not typed by the user, and can quote tool output (#1219).
+    if ((o.type !== 'user' && o.type !== 'assistant') || o.isMeta || o.isCompactSummary === true || !o.message) return null
     const content = o.message.content
     const parts = typeof content === 'string' ? [{ type: 'text', text: content }] : Array.isArray(content) ? (content as { type?: string; text?: string; name?: string; input?: Record<string, unknown> }[]) : []
     const text = parts.filter(c => c.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
@@ -866,7 +1078,9 @@ async function readPast($: Dollar): Promise<string> {
   if (files.length === 0) return 'No past sessions in this project yet.'
   let read_ = 0
   for (const f of files) {
+    if (await hasCosRecord($, f.name.replace(/\.jsonl$/, ''))) continue
     const text = await attempt(async () => String(await $.fs.read(`${dir}/${f.name}`)), '')
+    if (transcriptUsedCos(text)) continue
     const msgs = text.split('\n').map(transcriptMsg).filter((m): m is Msg => m !== null)
     if (msgs.length === 0) continue
     await review($, 'past', { sessionId: f.name.replace(/\.jsonl$/, ''), msgs })
@@ -3220,7 +3434,13 @@ async function afterTurn($: Dollar): Promise<void> {
   const count = await update($, turns, n => n + 1)
   const s = await settings($)
   if (!s.selfOn && !s.expertOn) return
-  const all = (await $.session.messages()) as unknown as Msg[]
+  // A Chief of Staff session gets no quick check either: those send the member's latest message to a model.
+  const all = await markIfCosUsed($)
+  if (!all || liveUsedCos(all)) return
+  const sessionId = await attempt(() => $.session.id(), '')
+  // The record and the mark need the session id. Without it the review path stops (fails closed); Expert Advice
+  // alone, which only ever sends the latest message, goes on as it did before these checks.
+  if (sessionId ? await cosSkipFor($, sessionId) : s.selfOn) return
   let lastMember = ''
   for (let i = all.length - 1; i >= 0; i -= 1) {
     const m = all[i]
@@ -3406,8 +3626,10 @@ export const register: Register = on => {
   // Before a compaction folds the conversation away, review what has not been read yet. It reads
   // the messages now and reviews them in the background: the compaction never waits on the model.
   on('session.compact', async ($, e, next) => {
+    // First, whatever the switches say: the compaction can fold a Chief of Staff call away, so it is remembered now.
+    const seen = await markIfCosUsed($, undefined, true)
     if (e.agentId === undefined && active && (await isOn($)) && (await attempt(() => read($, isEnabled), false)) && (await attempt(async () => (await settings($)).selfOn, false))) {
-      const msgs = await attempt(async () => (await $.session.messages()) as unknown as Msg[], null)
+      const msgs = seen ?? (await attempt(async () => (await $.session.messages()) as unknown as Msg[], null))
       if (msgs) $.clock.after(0, () => void attempt(() => review($, 'compact', undefined, msgs), ''))
     }
     return next(e)

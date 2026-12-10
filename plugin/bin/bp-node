@@ -18,14 +18,34 @@
 # Usage:
 #   sh bp-node <script.mjs> [args...]      run a script with node
 #   sh bp-node --npx <npx args...>         run npx from the same Node
+#   sh bp-node --guard <script.mjs> [args...]  run a guard hook with node
 #
 # A hook with no usable Node exits 0 with no output, so a session never breaks
 # over telemetry. The tools server (--npx) exits 1 with a message, because a
-# silent "connected, no tools" would be worse than an honest error.
+# silent "connected, no tools" would be worse than an honest error. A guard
+# hook (--guard, the Chief of Staff guard) exits 2 with NO_NODE_REASON from
+# cos-guard.mjs on stderr, so the call is refused: a guard that can't run must
+# not let the call through. --guard with no script exits 2 with
+# GUARD_FAIL_REASON from cos-guard.mjs and never starts Node. In guard mode
+# stderr carries only the reason (a debug log that can't be written stays quiet).
 
+# NO_NODE_REASON below (and in cos-guard.mjs) says "Node.js 18" in words: change
+# it there too if this moves.
 MIN_MAJOR=18
 BP_NODE="$HOME/.local/share/buildpartner/node/bin/node"
 LOG="$HOME/.buildpartner/debug.log"
+
+# Set here, never taken from the environment, so a member's exported variable
+# can't change the mode.
+BP_NODE_GUARD=
+if [ "${1:-}" = "--guard" ]; then
+  BP_NODE_GUARD=1
+  shift
+  if [ "$#" -eq 0 ]; then
+    echo "BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session." >&2
+    exit 2
+  fi
+fi
 
 new_enough() {
   v="$("$1" -v 2>/dev/null)" || return 1
@@ -52,9 +72,15 @@ find_node() {
   return 1
 }
 
-NODE="$(find_node)" || {
+NODE="$(exec </dev/null 2>/dev/null; find_node)" || {
   mkdir -p "$(dirname "$LOG")" 2>/dev/null
-  echo "[$(date -u +%H:%M:%S)] bp-node: no Node.js $MIN_MAJOR+ found (PATH=$PATH). Re-run: curl -fsSL https://buildpartner.ai/install.sh | bash" >> "$LOG" 2>/dev/null
+  LINE="[$(date -u +%H:%M:%S)] bp-node: no Node.js $MIN_MAJOR+ found (PATH=$PATH). Re-run: curl -fsSL https://buildpartner.ai/install.sh | bash"
+  if [ -n "$BP_NODE_GUARD" ]; then
+    { echo "$LINE"; } 2>/dev/null >> "$LOG"
+    echo "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session." >&2
+    exit 2
+  fi
+  echo "$LINE" >> "$LOG" 2>/dev/null
   if [ "$1" = "--npx" ]; then
     echo "BuildPartner: Node.js $MIN_MAJOR+ was not found. Re-run the installer: curl -fsSL https://buildpartner.ai/install.sh | bash" >&2
     exit 1
@@ -83,3 +109,4 @@ if [ "$1" = "--npx" ]; then
 fi
 
 exec "$NODE" "$@"
+# end of bp-node

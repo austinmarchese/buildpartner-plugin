@@ -53,7 +53,7 @@ If unclear, ask:
 
 Everything the skill reads comes from local files, and every mode stays on this computer. No mode calls BuildPartner.ai or sends anything anywhere.
 
-- **Session history**: Read JSONL session files from `~/.claude/projects/*/`. Extract: projects worked on, tools used, skills invoked, timestamps, summaries, duration.
+- **Session history**: Read JSONL session files from `~/.claude/projects/*/`. Extract: projects worked on, tools used, skills invoked, timestamps, summaries, duration. Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer. A compaction summary is not something the user typed: skip it too. Some sessions hold other people's mail, for example Chief of Staff runs. Even in Claude's own messages, never copy or quote words from someone else's email, chat or message.
 - **Setup files**: `~/.claude/CLAUDE.md`, project-level CLAUDE.md, `~/.claude/settings.json`, MCP server configs (`~/.claude/mcp_servers.json`).
 - **Git history**: `git log --oneline --since="2 weeks ago"` for what was actually committed.
 - **Knowledge folder**: `./knowledge/` (if exists).
@@ -83,7 +83,7 @@ Check in this order and take the first that fits:
 2. **The argument is `routine` or `apply`**: run **Improve** (Mode 5) with that argument.
 3. **Explicit trigger**: run the matching mode from the table above.
 4. **Bare invocation, and this project has skills of its own** (at least one folder holding a `SKILL.md` in `.claude/skills/` at the top of this project): run **Improve** (Mode 5).
-5. **Otherwise**, read local session files from `~/.claude/projects/*/` to understand usage level:
+5. **Otherwise**, read local session files from `~/.claude/projects/*/` to understand usage level. Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer.
    - **< 5 local sessions (or no session data)**: Run **Onboarding** (within Setup Review).
    - **5+ sessions, bare invocation**: Run **Session Review**.
 
@@ -175,7 +175,7 @@ For first review, ask:
 
 **Step 2: Quick Review**
 
-Analyze from local session files:
+Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer. Analyze from local session files:
 
 - **Usage patterns**: What tools do they lean on vs. underuse? Are sessions getting shorter or longer?
 - **Skill usage**: Which BuildPartner skills have they tried? What haven't they touched?
@@ -204,7 +204,7 @@ Output exactly 3 action items, ranked by impact:
 
 **Step 3: Deep Dive**
 
-Read and audit every layer. For each layer, read the relevant files and cross-reference with session history.
+Read and audit every layer. For each layer, read the relevant files and cross-reference with session history. Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer.
 
 **Layer 1: CLAUDE.md**
 
@@ -251,7 +251,7 @@ Check:
 - Are any hooks configured?
 - Could they benefit from pre/post hooks?
 - Hard rules that are only a sentence: a CLAUDE.md line guarding something that cannot be taken back (deleting uncommitted work, reading `.env`, editing original source files) with no matching `permissions.deny` rule.
-- Approval friction: in recent sessions, count the times Claude stopped for approval and what they chose. Actions they approve every time are friction, not safety. Fix them in settings (an allow rule, or the plain-English trust list `/auto-mode-setup` writes to their user settings), never in CLAUDE.md. Then say what will still stop for approval, so they can see the safety they kept.
+- Approval friction: in recent sessions, count the times Claude stopped for approval and what they chose. Actions they approve every time are friction, not safety. Fix them in settings (an allow rule, or the plain-English trust list `/auto-mode-setup` writes to their user settings), never in CLAUDE.md. Then say what will still stop for approval, so they can see the safety they kept. You may note that a tool call was denied or failed, but not what its output said.
 - Is auto mode on? If they approve most tool calls by hand, suggest it.
 
 **Layer 5: Project Structure and Knowledge**
@@ -269,7 +269,7 @@ Based on project type, check for:
 
 **Layer 6: Workflow Patterns**
 
-From session history, identify:
+Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer. From session history, identify:
 - Plan mode usage
 - Parallel sessions
 - Agents/subagents
@@ -386,7 +386,7 @@ Weekly recap from session history and git log.
 
 #### Step 1: Read local session history
 
-Read JSONL session files from `~/.claude/projects/*/`. Focus on the last 7 days. Also run `git log --oneline --since="7 days ago"` for commit context.
+Read JSONL session files from `~/.claude/projects/*/`. Focus on the last 7 days. Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer. Also run `git log --oneline --since="7 days ago"` for commit context.
 
 Extract:
 - Projects worked on (group by project name)
@@ -425,7 +425,7 @@ If they share something, capture it as an experience entry. If they skip, move o
 
 #### Step 4: Write recap
 
-Write the weekly recap to `./knowledge/experiences/recaps/{YYYY-MM-DD}-weekly-recap.md`. Create directories as needed with `mkdir -p`.
+Write the weekly recap to `./knowledge/experiences/recaps/{YYYY-MM-DD}-weekly-recap.md`. Create directories as needed with `mkdir -p`. Leave out names of people and companies from the recap file.
 
 ---
 
@@ -440,7 +440,7 @@ Read all setup files from the Data Sources section above.
 #### Step 2: Run checks
 
 - **Stale CLAUDE.md rules**: Rules about tools/patterns not seen in recent sessions
-- **Unused MCP servers**: Configured but never called in session history
+- **Unused MCP servers**: Configured but never called in session history. Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer.
 - **Dead custom skills**: Skills in `~/.claude/skills/` that reference missing files or broken patterns
 - **Contradictions**: Rules that conflict with each other or with actual behavior
 - **Orphaned knowledge**: Files in knowledge directories that nothing references
@@ -523,7 +523,7 @@ Before the first edit, check whether this session is in a git worktree: `git rev
 
 Skip this step with `apply`. Read `last_run_at` from `state.json`. When there is no file this is the first run here: look back 14 days. Then read, in this order:
 
-1. **This project's Claude conversations since then.** The JSONL files changed since `last_run_at` in the folder under `~/.claude/projects/` named after this project's path. Look for what the user asked for, what they corrected, what they told Claude more than once, which skills ran, where a session got stuck or they stepped in for something Claude could have done, which tool calls they approved by hand, and which outputs they checked by hand. Search for those instead of reading whole files, skip tool output, and skip this session.
+1. **This project's Claude conversations since then.** The JSONL files changed since `last_run_at` in the folder under `~/.claude/projects/` named after this project's path. Look for what the user asked for, what they corrected, what they told Claude more than once, which skills ran, where a session got stuck or they stepped in for something Claude could have done, which tool calls they approved by hand, and which outputs they checked by hand. Search for those instead of reading whole files, and skip this session. Skip tool output: read only what the user typed and Claude's own messages, including which tools and skills it called, and never copy, quote or save text from a tool result into a file or answer. You may note that a tool call was denied or failed, but not what its output said. Even in Claude's own messages, never copy or quote words from someone else's email, chat or message.
 2. **This project's own skills**: each folder in `.claude/skills/` at the top of this project that holds a `SKILL.md`. Not skills from plugins, and not skills in the user's home folder.
 3. **This project's `CLAUDE.md`.**
 4. **Its knowledge base**, when it has one (`wiki/`, or `knowledge/`), starting with the pages that changed since the last run.
