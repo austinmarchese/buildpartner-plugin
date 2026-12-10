@@ -94,6 +94,17 @@
 // (Gmail, Outlook and Teams, Slack, Granola, Google Calendar, Google Drive,
 // Notion), and only when its tool name has a read word and no word that changes
 // anything. Every other server is denied, fetch tools and web tools included.
+// The Claude desktop app names a claude.ai connector's server by a UUID instead
+// (mcp__<uuid>__<tool>, Issue 1925). A UUID could be any connector, so on a
+// strict UUID server only the exact tool names in DESKTOP_SOURCE_TOOLS are
+// allowed (the Gmail, Google Calendar, Slack, Notion, Granola and Google Drive
+// reads), and every other check above still applies. Microsoft 365, Outlook and
+// Teams desktop names are not known, so they stay denied in the desktop app.
+// The desktop app's turn recap, mcp__ccd_turn__wrap_up, is allowed by its exact
+// name: it only draws the recap and suggestion buttons in the app.
+// Its turn task list, mcp__ccd_turn__update_plan, is allowed the same way: it
+// only draws the task list, and the app asks for it on every turn.
+// A denied call from the live run's owner gets RUN_DENY_REASON: the run goes on.
 //
 // hooks.json runs it through hooks/cos-guard.sh, a sh fast path that starts
 // Node only when it could matter: the marker exists, the caller's own record
@@ -128,6 +139,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 
 export const DENY_REASON = "This Claude session read your email and messages in a Chief of Staff run, so it can only read now. Start a new Claude session to keep working.";
+/** A denied call from the owner of the live run (Issue 1925, D3): the run goes on, so it says so. */
+export const RUN_DENY_REASON = "During a Chief of Staff run, this Claude session can only read your connected sources. This call isn't a read Chief of Staff knows, so it was refused. The run continues. To do other work, start a new Claude session.";
 export const GUEST_REASON = "Another Chief of Staff run is going on this computer, so nothing was read. If none is going, delete ~/.buildpartner/cos-run.json in a terminal, then try again.";
 /** A listed guest's denied call. The guest read nothing, so it is free again once the run ends or could be taken over. */
 export const GUEST_DENY_REASON = "A Chief of Staff run is going on this computer, so this Claude session can only read until it ends. If none is going, delete ~/.buildpartner/cos-run.json in a terminal, then try again.";
@@ -198,6 +211,34 @@ const NOTION_SERVER = "claude_ai_notion";
 const SOURCE_SERVERS = new Set(
   ["claude_ai_Gmail", "claude_ai_Microsoft_365", "Microsoft_365", "Outlook", "Teams", "claude_ai_Slack", "claude_ai_Granola", "claude_ai_Google_Calendar", "claude_ai_Google_Drive", "claude_ai_Notion"].map((s) => s.toLowerCase()),
 );
+
+/**
+ * The Claude desktop app's names for the source connectors' read tools (Issue 1925, D1), compared as
+ * exact, case-sensitive strings. They count only on a server named by a strict UUID, which is how the
+ * desktop app names a claude.ai connector. A UUID could be any connector, so a read word alone is not
+ * enough there: only these names, and each one still passes every check a CLI-named tool does.
+ */
+const DESKTOP_SOURCE_TOOLS = new Set([
+  // Gmail
+  "search_threads", "get_thread", "get_message", "list_labels", "list_drafts",
+  // Google Calendar
+  "list_events", "get_event", "search_events", "list_calendars",
+  // Slack
+  "slack_search_public", "slack_search_public_and_private", "slack_search_channels", "slack_search_users", "slack_read_channel",
+  "slack_read_thread", "slack_read_canvas", "slack_read_user_profile", "slack_read_file", "slack_read_list", "slack_read_list_comments",
+  // Notion
+  "notion-search", "notion-fetch", "notion-query-data-sources", "notion-query-meeting-notes",
+  // Granola
+  "search_meetings", "search_transcripts", "get_meetings", "get_meeting_transcript",
+  // Google Drive
+  "search_files", "read_file_content", "get_file_metadata",
+]);
+/** A strict UUID, tested on the lowercased server segment: nothing before or after it. */
+const UUID_SERVER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+/** The desktop app's turn recap, allowed by this exact name (Issue 1925, D2). */
+const DESKTOP_WRAP_UP = "mcp__ccd_turn__wrap_up";
+/** The desktop app's turn task list, allowed by this exact name (Issue 1925, D9). It only draws the task list, and the app asks for it on every turn. */
+const DESKTOP_UPDATE_PLAN = "mcp__ccd_turn__update_plan";
 
 /** The BuildPartner.ai tools a run uses, allowed by exact name and only on our own servers. */
 const BP_TOOLS = new Set(["cos_read", "cos_save_items", "run_plan"]);
@@ -285,9 +326,16 @@ function notionFetchInputOk(input) {
  * Whether a run may make this call. Fails closed: anything it can't classify is "deny".
  *   - Read, ToolSearch, and the BuildPartner.ai cos tools and run_plan on our servers: allow.
  *   - Any other built-in tool (Bash, Write, Edit, WebFetch, Agent, Skill and the rest): deny.
+ *   - The desktop app's turn recap, mcp__ccd_turn__wrap_up, and its turn task list,
+ *     mcp__ccd_turn__update_plan, each by its exact name: allow, whatever its input.
+ *     No other ccd_ tool is allowed.
  *   - An MCP tool: allow only when its server is a source connector's server, its tool name
  *     has a read word and no write word, and its action, operation, method and mode fields
  *     (when present) have no write word. Nothing else in the input is read.
+ *   - A server named by a strict UUID (the desktop app's name for a claude.ai connector), only
+ *     when the server is not a source server: the tool must be exactly one of
+ *     DESKTOP_SOURCE_TOOLS, and then every check above applies too. fetch counts as a read
+ *     word there only for notion-fetch, which also needs a Notion page id or address.
  *   - Any other server, a fetch or web tool included: deny.
  */
 export function cosToolVerdict(toolName, toolInput) {
@@ -296,18 +344,25 @@ export function cosToolVerdict(toolName, toolInput) {
     if (isBpTool(toolName)) return "allow";
     // Read only reads. ToolSearch only loads a deferred tool's schema, which a run needs before it can call a connector's read tools.
     if (toolName === "Read" || toolName === "ToolSearch") return "allow";
+    // The desktop app's turn recap only draws the recap and suggestion buttons; a button clicked later is a new, guarded turn (D2).
+    if (toolName === DESKTOP_WRAP_UP) return "allow";
+    // The desktop app's turn task list only draws the task list in the app (D9).
+    if (toolName === DESKTOP_UPDATE_PLAN) return "allow";
     const p = mcpParts(toolName);
     if (!p) return "deny";
     const server = p.server.toLowerCase();
-    if (!SOURCE_SERVERS.has(server)) return "deny";
+    // The desktop app names a connector by a UUID, which could be any connector: only the closed list of reads counts there (D1).
+    const desktop = !SOURCE_SERVERS.has(server) && UUID_SERVER.test(server) && DESKTOP_SOURCE_TOOLS.has(p.tool);
+    if (!SOURCE_SERVERS.has(server) && !desktop) return "deny";
     // A BuildPartner.ai tool name on any server but ours is a lookalike: deny it, read word or not.
     if (BP_TOOLS.has(p.tool.toLowerCase())) return "deny";
     const ws = words(p.tool);
-    const isRead = (w) => READ_WORDS.has(w) || (w === "fetch" && server === NOTION_SERVER);
+    const notionFetch = server === NOTION_SERVER || (desktop && p.tool === "notion-fetch");
+    const isRead = (w) => READ_WORDS.has(w) || (w === "fetch" && notionFetch);
     if (hasWriteWord(ws) || !ws.some(isRead)) return "deny";
     if (actionWrites(toolInput)) return "deny";
     // notion-fetch can be handed any address: allow it only with a Notion page id or address (G9b).
-    if (server === NOTION_SERVER && ws.includes("fetch") && !notionFetchInputOk(toolInput)) return "deny";
+    if (notionFetch && ws.includes("fetch") && !notionFetchInputOk(toolInput)) return "deny";
     return "allow";
   } catch {
     return "deny";
@@ -1098,8 +1153,10 @@ async function main() {
   const guarded = runGuards || tainted || lookFailed || idless === "young" || pending || unwritable;
   if (!guarded) return;
   if (!ok || cosToolVerdict(toolName, toolInput) === "deny") {
-    // A record wins; then a failed look; a listed guest read nothing, so it gets its own reason (B2);
+    // The live run's owner comes first: it is told the call was refused and the run goes on (Issue 1925, D3).
+    // Then a record wins; then a failed look; a listed guest read nothing, so it gets its own reason (B2);
     // a session that can't be judged yet is told to try again (C5); one whose mark can't be written is told why (G1).
+    if (run && run.session && sid === run.session) block(RUN_DENY_REASON);
     if (tainted) block(!inherited && uncheckedRecord(sid) ? UNCHECKED_REASON : DENY_REASON);
     if (lookFailed) block(CHECK_FAIL_REASON);
     if (runGuards) block(run && run.session && isGuardedGuest(run, sid, now) ? GUEST_DENY_REASON : DENY_REASON);

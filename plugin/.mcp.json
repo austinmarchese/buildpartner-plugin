@@ -5,7 +5,7 @@
       "args": [
         "--npx",
         "-y",
-        "buildpartner@0.15.29",
+        "buildpartner@0.15.30",
         "serve"
       ],
       "env": {
@@ -19,7 +19,7 @@
       "timeout": 300000,
       "headers": {
         "X-BuildPartner-Plugin": "1",
-        "X-BuildPartner-Cos-Guard": "1"
+        "X-BuildPartner-Cos-Guard": "2"
       }
     }
   }

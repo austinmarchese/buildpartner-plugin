@@ -1,7 +1,7 @@
 // Prints the headers for the hosted MCP entry as ONE JSON object on stdout.
 //
-//   signed in:  {"Authorization":"Bearer <sk_ token>","X-BuildPartner-Plugin":"1","X-BuildPartner-Cos-Guard":"1"}
-//   otherwise:  {"X-BuildPartner-Plugin":"1","X-BuildPartner-Cos-Guard":"1"}
+//   signed in:  {"Authorization":"Bearer <sk_ token>","X-BuildPartner-Plugin":"1","X-BuildPartner-Cos-Guard":"2"}
+//   otherwise:  {"X-BuildPartner-Plugin":"1","X-BuildPartner-Cos-Guard":"2"}
 //
 // "Signed in" means ~/.buildpartner/auth.json holds a string token that starts
 // with sk_ (the same file the tools server reads). A missing, unreadable or
@@ -12,7 +12,8 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 
 const PLUGIN_HEADER = "X-BuildPartner-Plugin";
-// G8: tells the server this plugin carries the Chief of Staff guard; without it the server withholds the Chief of Staff tools.
+// G8: tells the server this plugin carries the Chief of Staff guard, at version 2: the guard that knows the
+// Claude desktop app's connector names (Issue 1927). Without it, or with an older value, the server withholds the Chief of Staff tools.
 const GUARD_HEADER = "X-BuildPartner-Cos-Guard";
 
 function readToken() {
@@ -26,6 +27,6 @@ function readToken() {
 }
 
 const token = readToken();
-const base = { [PLUGIN_HEADER]: "1", [GUARD_HEADER]: "1" };
+const base = { [PLUGIN_HEADER]: "1", [GUARD_HEADER]: "2" };
 const headers = token ? { Authorization: `Bearer ${token}`, ...base } : base;
 process.stdout.write(JSON.stringify(headers) + "\n");

@@ -1,6 +1,6 @@
 {
   "name": "buildpartner",
-  "version": "0.15.29",
+  "version": "0.15.30",
   "description": "Your AI build partner. Expert guidance, coaching, and personalized training inside Claude Code.",
   "author": {
     "name": "BuildPartner.ai"
@@ -28,7 +28,7 @@
       "args": [
         "--npx",
         "-y",
-        "buildpartner@0.15.29",
+        "buildpartner@0.15.30",
         "serve"
       ],
       "env": {
@@ -42,7 +42,7 @@
       "timeout": 300000,
       "headers": {
         "X-BuildPartner-Plugin": "1",
-        "X-BuildPartner-Cos-Guard": "1"
+        "X-BuildPartner-Cos-Guard": "2"
       }
     }
   },
