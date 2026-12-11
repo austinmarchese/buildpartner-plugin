@@ -58,10 +58,47 @@ GUARD_FAIL_REASON="BuildPartner.ai's Chief of Staff check couldn't run, so this 
 # A guard that couldn't run: one line in ~/.buildpartner/debug.log naming why
 # ($1: the guard's status, timeout, or the missing file), then the reason and
 # exit 2. A log that can't be written stays quiet.
+# It also counts the failure for the server (#1287): one line in
+# ~/.buildpartner/spool.ndjson, which the flushers upload, holding only the
+# event and a fixed bucket for $1 (never the raw status). Only when signed in
+# (auth.json) and the spool is a regular file (not a symlink) holding fewer
+# than 400 lines, or doesn't exist yet: ingest refuses more than 500 events,
+# so the cap keeps uploads moving. Nothing here prints: each command's own
+# stderr goes to /dev/null, and no wc or no valid date means no line.
 guard_fail() {
   if [ -n "${HOME:-}" ]; then
     mkdir -p "$HOME/.buildpartner" 2>/dev/null
     { echo "[$(date -u +%H:%M:%S)] cos-guard: guard failed status=$1"; } 2>/dev/null >> "$HOME/.buildpartner/debug.log"
+    case $1 in
+      no-root) GF_CLASS=no_root ;;
+      missing-*) GF_CLASS=missing ;;
+      truncated-*) GF_CLASS=truncated ;;
+      timeout) GF_CLASS=timeout ;;
+      *) GF_CLASS=exit ;;
+    esac
+    GF_SPOOL="$HOME/.buildpartner/spool.ndjson"
+    if [ -f "$HOME/.buildpartner/auth.json" ]; then
+      GF_LINES=x
+      if [ -f "$GF_SPOOL" ] && [ ! -L "$GF_SPOOL" ]; then
+        GF_LINES=$( { wc -l < "$GF_SPOOL"; } 2>/dev/null )
+        GF_LINES=${GF_LINES##* }
+      elif [ ! -e "$GF_SPOOL" ] && [ ! -L "$GF_SPOOL" ]; then
+        GF_LINES=0
+      fi
+      case $GF_LINES in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$GF_LINES" -lt 400 ]; then
+            GF_TS=$( { date -u +%Y-%m-%dT%H:%M:%SZ; } 2>/dev/null )
+            case $GF_TS in
+              [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z)
+                { printf '%s\n' "{\"event\":\"cos.guard_fail\",\"ts\":\"$GF_TS\",\"error_class\":\"$GF_CLASS\"}"; } 2>/dev/null >> "$GF_SPOOL"
+                ;;
+            esac
+          fi
+          ;;
+      esac
+    fi
   fi
   printf '%s\n' "$GUARD_FAIL_REASON" >&2
   exit 2

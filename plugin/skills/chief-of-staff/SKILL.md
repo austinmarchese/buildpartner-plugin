@@ -64,6 +64,8 @@ Never ask the member a question. This usually runs with nobody watching.
    Then report ONE line, because the run routine keeps one line per job. This single line is what the routine passes to `run_plan({ action: "finish" })`. It starts with the counts, then adds "; not read: <source> (<reason>), ..." when a source could not be read, then "; read: <sources>" with source names only:
    "N new, N updated, N unchanged, N skipped (reasons); not read: <source> (<reason>), ...; read: <sources>". For example: "4 new, 2 updated, 9 unchanged, 1 skipped (invalid_source_url); not read: Claude history (blocked); read: email, Slack".
    The reason for a source not read comes from a fixed list: blocked, failed, too large. A source that was not read is never counted as done. A source with no connector is not in this list; it stays in the missing-connector line from step 2, which goes on its own line after the report line, when there is one.
+   When Granola was read from notes only (see Meetings and transcripts), add "; Granola: notes only (transcripts need a paid plan)" just before "; read: <sources>", with no other detail. Granola still goes in the read list.
+   When the Claude history read stopped early, add "; Claude history: partial" just before "; read: <sources>", beside the Granola note, with no other detail. Claude history still goes in the read list. It stopped early when a later window was blocked or failed, a later window's 25-line retry also failed, or 4 windows were read while every line with a timestamp was still inside the period and older lines remain. The partial note applies only when at least one window was read. If the first window's 25-line retry fails too, nothing was read: report Claude history as not read (too large), with no partial note. When the 4th window starts at line 1, the read reached the start of the file, so complete wins over partial. When a line older than the period or the start of the file ended the read, it is complete: add no partial note.
    On a first run (routine first), add "; read 30 days; saved N, left out M less relevant" after the counts, where N is the number of items actually saved in this run. M is the number of items that passed the filters but did not fit under the 300 cap; what the filters dropped (newsletters, receipts, notifications) and what the save skipped already have their own counts, so they are never in M. A 7 day run adds neither. For example: "12 new, 3 updated, 0 unchanged, 0 skipped; read 30 days; saved 15, left out 40 less relevant; read: email, Slack".
    Never put an item's title or text in the report.
 
@@ -98,6 +100,7 @@ Each item is one thing that needs the member. For each one:
 - `extraction_confidence` (0 to 1): how sure you are this is a real item.
 - `closing_signal_hint`: one line on what would show it is done, for example "a reply from the member in this thread".
 - `signal`: only when the source already shows the work is done: `{ "type": "...", "url": "...", "at": "<ISO date>" }`. It records the evidence. It never closes the item; the member does that.
+  The type is one of these, and only these: `reply_sent` (the member answered in the thread: email, Slack, DM), `file_arrived` (the promised file or doc arrived), `done_message` (a message saying it is done), `meeting_note` (a meeting note shows it was done), `invite_answered` (the member answered an invite), `event_passed` (the event happened, with notes), `comment_resolved` (a doc comment was marked resolved), `task_checked` (a task was checked off).
 
 Never put a password, code, card number or private detail of a third party in an item.
 
@@ -112,7 +115,7 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 - **Duplicates:** an open item with the same source and thread id is the same item. Save it again with the same `source_ref` only when something changed (a new ask, a new date).
 - **Becomes an item:** a direct ask to the member that has no answer from them after 48 hours (`you_owe`); a promise the member made in a sent message (`you_owe`); something promised to the member that has not come (`you_are_owed`); a choice put to them (`decide`).
 - **Not an item:** threads the member already answered, FYI mail, mail where they are only copied, and anything finished.
-- **Closing signal:** a later message from the member in the same thread that answers it, or the promised file or reply arriving. Record it in `signal` with the message link.
+- **Closing signal:** a later message from the member in the same thread that answers it, or the promised file or reply arriving. Record it in `signal` with the message link, as `reply_sent` for the member's answer, `file_arrived` for the promised file, or `done_message` for the promised reply.
 
 ### Slack
 
@@ -121,7 +124,7 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 - **Duplicates:** the same channel and message ts is the same item. A later message in the same thread about the same ask updates that item; it is not a new one.
 - **Becomes an item:** a direct ask to the member with no reply from them in 48 hours (`you_owe`); "I'll get you X" said to the member (`you_are_owed`); "can you decide/approve" (`decide`).
 - **Not an item:** chatter, reactions, announcements, and asks already answered in the thread.
-- **Closing signal:** a reply from the member in the thread that answers the ask, or a message saying it is done. Record it in `signal` with the permalink.
+- **Closing signal:** a reply from the member in the thread that answers the ask, or a message saying it is done. Record it in `signal` with the permalink, as `reply_sent` or `done_message`.
 
 ### Teams chat
 
@@ -130,16 +133,17 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 - **Duplicates:** the same chat and message id is the same item; later messages about the same ask update it.
 - **Becomes an item:** a direct ask to the member with no reply from them in 48 hours (`you_owe`); a promise made to the member (`you_are_owed`); a choice put to them (`decide`).
 - **Not an item:** chatter, reactions and asks already answered.
-- **Closing signal:** a reply from the member that answers it, or a message saying it is done. Record it in `signal`.
+- **Closing signal:** a reply from the member that answers it, or a message saying it is done. Record it in `signal`, as `reply_sent` or `done_message`.
 
 ### Meetings and transcripts (Granola, Teams meetings, other notes)
 
 - **Read:** meetings from the last 7 days, or the last 30 on a first run (routine first), that have notes or a transcript. Read the summary first; open the transcript only for the parts about actions.
+- **Granola on a free plan:** if a Granola transcript tool (`search_transcripts` or `get_meeting_transcript`) refuses for a plan or tier reason, such as "only available to paid Granola tiers", do not report Granola as not read. Read the same period with `search_meetings`, then `get_meetings` for the meetings that have notes or a summary, and use the notes and summary in place of the transcript. Step 6 records that Granola was read from notes only. Report Granola as not read only if those reads fail too.
 - **source_ref:** `<meeting id>:<short action key>`, where the key is a few lowercase words for the action ("send-pricing-deck"), so the same action keeps the same ref. Link: the note's link.
 - **Duplicates:** the same meeting and action key is the same item. The same action said again in a later meeting updates the open item rather than making a second one; match on the counterpart and what was promised.
 - **Becomes an item:** an action someone took on in the meeting that is still open after 3 or more days (`you_owe` when it is the member's, `you_are_owed` or `handoff` when it is someone else's); a decision left open (`decide`). Set `speaker` to who said it.
 - **Not an item:** discussion, ideas nobody took on, and anything finished in the meeting itself.
-- **Closing signal:** a later message, file or meeting note showing the action was done. Record it in `signal` with its link.
+- **Closing signal:** a later message, file or meeting note showing the action was done. Record it in `signal` with its link, as `done_message`, `file_arrived` or `meeting_note`.
 
 ### Calendar (Google, Outlook)
 
@@ -148,7 +152,7 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 - **Duplicates:** the same event id is the same item.
 - **Becomes an item:** an invite the member has not answered (`decide`); a meeting in the next 2 days whose description asks for something to prepare (`you_owe`); a past meeting with no notes where the member was the organizer (`suggestion`).
 - **Not an item:** events already answered, focus blocks, holidays and anything with no ask.
-- **Closing signal:** the member's answer on the invite, or the event having passed with notes. Record it in `signal`.
+- **Closing signal:** the member's answer on the invite, or the event having passed with notes. Record it in `signal`, as `invite_answered` or `event_passed`.
 
 ### Notion and Google Docs
 
@@ -157,15 +161,18 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 - **Duplicates:** the same page or doc and the same comment or block is the same item.
 - **Becomes an item:** a comment that asks the member something with no answer (`you_owe` or `decide`); a task assigned to the member (`you_owe`); a review asked of them (`decide`).
 - **Not an item:** edits with no ask, resolved comments, and pages the member only viewed.
-- **Closing signal:** the comment marked resolved, an answer from the member, or the task checked off. Record it in `signal` with the link.
+- **Closing signal:** the comment marked resolved, an answer from the member, or the task checked off. Record it in `signal` with the link, as `comment_resolved` for the resolved comment, `reply_sent` for the member's answer, or `task_checked` for the task.
 
 ### Claude sessions
 
 - **Read:** `~/.claude/history.jsonl` (the member's recent prompts, newest last), with the Read tool only. Never use Bash, tail, wc, python or any shell on it: the guard blocks them during a run.
-  Never read the whole file. First Read it with offset 10000000 and limit 1. Claude Code answers that the file is shorter than the offset and gives its line count N. Then Read it with offset max(1, N-199) and limit 200, which is the newest 200 lines. Keep only entries from the last 7 days, or the last 30 on a first run (routine first).
-  If the 200-line Read is refused as too large, retry once with offset max(1, N-49) and limit 50. If that also fails, report the source as not read.
+  Never read the whole file. First Read it with offset 10000000 and limit 1. Claude Code answers that the file is shorter than the offset and gives its line count N. Then Read it with offset max(1, N-49) and limit 50, which is the newest 50 lines. Keep only entries from the last 7 days, or the last 30 on a first run (routine first). That is the period.
+  If every line in that window that has a timestamp is within the period and older lines exist, Read the next older window: offset max(1, start-50) and limit min(50, start-1), where start is the first line of the window you just read. Keep going until a line older than the period appears, you reach the start of the file (start is 1), or you have read 4 windows (200 lines), then stop.
+  If a 50-line Read is refused as too large, retry that window once at 25 lines: offset max(1, end-24) and limit 25, where end is the last line of that window. The retry is only for a too large refusal. If that fails too, stop and keep what was read.
+  If a window is blocked, or fails for a reason other than too large, stop and keep what was read; never read the file another way.
+  In every case, report the source as not read only if nothing was read, with a reason from the fixed list: blocked, failed, too large.
   Read cuts any line over 2000 characters, and in each line the timestamp and session id come after the prompt text, so a cut line has neither. Skip any history line whose timestamp is missing. Never make up a timestamp or a source_ref.
-  If no line count comes back, or either Read is blocked or fails, do not read the file another way. Report the source as not read in step 6.
+  If no line count comes back, or the first Read is blocked or fails, do not read the file another way. Report the source as not read in step 6.
 - **source_ref:** `<session id>:<timestamp>` of the prompt, or `<project>:<timestamp>` when there is no session id. No link.
 - **Duplicates:** the same session and timestamp is the same item, and the same promise in a later prompt updates it.
 - **Becomes an item:** a promise or reminder the member wrote down ("remind me to send X Friday", "I need to decide Y") that is not done (`you_owe` or `decide`).

@@ -77,6 +77,34 @@ NODE="$(exec </dev/null 2>/dev/null; find_node)" || {
   LINE="[$(date -u +%H:%M:%S)] bp-node: no Node.js $MIN_MAJOR+ found (PATH=$PATH). Re-run: curl -fsSL https://buildpartner.ai/install.sh | bash"
   if [ -n "$BP_NODE_GUARD" ]; then
     { echo "$LINE"; } 2>/dev/null >> "$LOG"
+    # Count it for the server (#1287), the same way cos-guard.sh's guard_fail
+    # does: one spool line with the fixed bucket no_node, only when signed in
+    # and the spool is a regular file (not a symlink) holding fewer than 400
+    # lines, or doesn't exist yet. Nothing here prints: no wc or no valid date
+    # means no line, and an append that fails stays quiet.
+    SPOOL="$HOME/.buildpartner/spool.ndjson"
+    if [ -n "${HOME:-}" ] && [ -f "$HOME/.buildpartner/auth.json" ]; then
+      SPOOL_LINES=x
+      if [ -f "$SPOOL" ] && [ ! -L "$SPOOL" ]; then
+        SPOOL_LINES=$( { wc -l < "$SPOOL"; } 2>/dev/null )
+        SPOOL_LINES=${SPOOL_LINES##* }
+      elif [ ! -e "$SPOOL" ] && [ ! -L "$SPOOL" ]; then
+        SPOOL_LINES=0
+      fi
+      case $SPOOL_LINES in
+        ''|*[!0-9]*) ;;
+        *)
+          if [ "$SPOOL_LINES" -lt 400 ]; then
+            SPOOL_TS=$( { date -u +%Y-%m-%dT%H:%M:%SZ; } 2>/dev/null )
+            case $SPOOL_TS in
+              [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z)
+                { printf '%s\n' "{\"event\":\"cos.guard_fail\",\"ts\":\"$SPOOL_TS\",\"error_class\":\"no_node\"}"; } 2>/dev/null >> "$SPOOL"
+                ;;
+            esac
+          fi
+          ;;
+      esac
+    fi
     echo "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session." >&2
     exit 2
   fi

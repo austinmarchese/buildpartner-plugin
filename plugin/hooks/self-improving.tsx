@@ -681,6 +681,32 @@ async function cosSkipFor($: Dollar, sessionId: string): Promise<string | null> 
   return 'Skipped: this session used Chief of Staff.'
 }
 
+type CosSkipBucket = 'guarded' | 'unchecked' | 'used'
+
+/** cosSkipFor()'s three skip lines and the fixed bucket each one reports (#1287). */
+const COS_SKIP_BUCKET: Record<string, CosSkipBucket> = {
+  'Skipped: a Chief of Staff session is never reviewed.': 'guarded',
+  "Skipped: couldn't check this session for Chief of Staff.": 'unchecked',
+  'Skipped: this session used Chief of Staff.': 'used',
+}
+
+/**
+ * Counts one live review skipped for Chief of Staff on the server (#1287): the event cos.review_skip and a fixed
+ * bucket, nothing else (no session id, no text). Fire and forget: the review never waits on it, and a failure is
+ * swallowed.
+ */
+function reportCosSkip($: Dollar, bucket: CosSkipBucket): void {
+  void attempt(async () => {
+    const { token, apiBase } = await auth($)
+    if (!token) return null
+    return $.http.fetch(`${apiBase}/api/buildpartner/ingest`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ events: [{ event: 'cos.review_skip', error_class: bucket }] }),
+    })
+  }, null)
+}
+
 /** One review of the conversation since the last one. Returns a line saying what it did. */
 type Why = 'turns' | 'correction' | 'asked' | 'tool' | 'compact' | 'past'
 
@@ -709,13 +735,17 @@ async function review($: Dollar, why: Why, past?: { sessionId: string; msgs: Msg
     const liveId = await $.session.id()
     const sessionId = past ? past.sessionId : liveId
     const cosSkip = await cosSkipFor($, sessionId)
-    if (cosSkip) return cosSkip
+    if (cosSkip) {
+      if (!past) reportCosSkip($, COS_SKIP_BUCKET[cosSkip] ?? 'used')
+      return cosSkip
+    }
     // snapshot: the messages as they were when the review was asked for (a compaction reads them first, then lets the compaction go on).
     const all = past ? past.msgs : (early ?? snapshot ?? ((await $.session.messages()) as unknown as Msg[]))
     // Every message, not just the slice: a fork or a resume carries the parent's Chief of Staff calls.
     if (liveUsedCos(all)) {
       // Remembered for later reviews. A failed save still skips this one; the next review scans again.
       if (!past) await attempt(() => $.store.set(`${COS_USED_KEY}${sessionId}`, started), undefined)
+      if (!past) reportCosSkip($, 'used')
       return 'Skipped: this session used Chief of Staff.'
     }
     const cur = past ? null : await read($, cursor)

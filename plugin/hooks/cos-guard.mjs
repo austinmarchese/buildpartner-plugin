@@ -218,21 +218,27 @@ const SOURCE_SERVERS = new Set(
  * desktop app names a claude.ai connector. A UUID could be any connector, so a read word alone is not
  * enough there: only these names, and each one still passes every check a CLI-named tool does.
  */
-const DESKTOP_SOURCE_TOOLS = new Set([
-  // Gmail
-  "search_threads", "get_thread", "get_message", "list_labels", "list_drafts",
-  // Google Calendar
-  "list_events", "get_event", "search_events", "list_calendars",
-  // Slack
-  "slack_search_public", "slack_search_public_and_private", "slack_search_channels", "slack_search_users", "slack_read_channel",
-  "slack_read_thread", "slack_read_canvas", "slack_read_user_profile", "slack_read_file", "slack_read_list", "slack_read_list_comments",
-  // Notion
-  "notion-search", "notion-fetch", "notion-query-data-sources", "notion-query-meeting-notes",
-  // Granola
-  "search_meetings", "search_transcripts", "get_meetings", "get_meeting_transcript",
-  // Google Drive
-  "search_files", "read_file_content", "get_file_metadata",
-]);
+const DESKTOP_TOOL_FAMILIES = [
+  ["gmail", ["search_threads", "get_thread", "get_message", "list_labels", "list_drafts"]],
+  ["calendar", ["list_events", "get_event", "search_events", "list_calendars"]],
+  ["slack", [
+    "slack_search_public", "slack_search_public_and_private", "slack_search_channels", "slack_search_users", "slack_read_channel",
+    "slack_read_thread", "slack_read_canvas", "slack_read_user_profile", "slack_read_file", "slack_read_list", "slack_read_list_comments",
+  ]],
+  ["notion", ["notion-search", "notion-fetch", "notion-query-data-sources", "notion-query-meeting-notes"]],
+  ["granola", ["search_meetings", "search_transcripts", "get_meetings", "get_meeting_transcript"]],
+  ["drive", ["search_files", "read_file_content", "get_file_metadata"]],
+];
+/** Each desktop read's family (Issue 1291, D1): the connector it belongs to. A Map, so no prototype key ever matches. */
+const DESKTOP_TOOL_FAMILY = new Map(DESKTOP_TOOL_FAMILIES.flatMap(([family, tools]) => tools.map((t) => [t, family])));
+const DESKTOP_SOURCE_TOOLS = new Set(DESKTOP_TOOL_FAMILY.keys());
+/** The family names a binding may hold (Issue 1291). */
+const FAMILY_NAMES = new Set(DESKTOP_TOOL_FAMILIES.map(([family]) => family));
+
+/** The family of one of the 31 desktop read names, or null for any other value (Issue 1291, D1). */
+export function desktopToolFamily(tool) {
+  return typeof tool === "string" ? (DESKTOP_TOOL_FAMILY.get(tool) ?? null) : null;
+}
 /** A strict UUID, tested on the lowercased server segment: nothing before or after it. */
 const UUID_SERVER = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 /** The desktop app's turn recap, allowed by this exact name (Issue 1925, D2). */
@@ -392,33 +398,58 @@ const okSession = (s) => typeof s === "string" && s.length > 0 && s.length <= 20
 const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 
 /**
+ * Issue 1299: when main() started (performance.now()), or null when no hook run is going (a test
+ * importing the module). withLock never waits past it plus HOOK_LOCK_BUDGET_MS, which leaves
+ * 2 seconds before the 7 second watchdog in cos-guard.sh, however long the lineage check took.
+ */
+let hookStartMs = null;
+const HOOK_LOCK_BUDGET_MS = 5000;
+
+/**
  * Run fn while holding ~/.buildpartner/cos-run.lock (created with O_EXCL), so the changes to the
  * marker (a guest added, a stale marker removed, a run ended) never interleave. Waits up to
- * 2 seconds; a lock left over 10 seconds by a crashed hook is taken over. If the lock can't be
- * had, fn still runs, and is told so: fn(locked). Every change it makes is a rename or an unlink,
- * so the file is never torn, and a caller removes no record without the lock (B5).
+ * 2 seconds, and never past the hook's budget (Issue 1299); a lock left over 10 seconds by a
+ * crashed hook is taken over. If the lock can't be had, fn still runs, and is told so: fn(locked).
+ * Every change it makes is a rename or an unlink, so the file is never torn, and a caller removes
+ * no record without the lock (B5).
  */
 function withLock(fn) {
   let fd = null;
   try {
     mkdirSync(markerDir(), { recursive: true });
-    const deadline = Date.now() + 2000;
+    let deadline = performance.now() + 2000;
+    if (hookStartMs !== null) deadline = Math.min(deadline, hookStartMs + HOOK_LOCK_BUDGET_MS);
     for (;;) {
       try {
         fd = openSync(lockPath(), "wx");
         break;
       } catch (e) {
         if (!e || e.code !== "EEXIST") break;
+        let removed = false;
         try {
-          // A lock over 10 seconds old, or dated in the future, is left over (G10).
-          if (Math.abs(Date.now() - statSync(lockPath()).mtimeMs) > 10_000) {
-            quietRemove(lockPath());
-            continue;
+          // A lock over 10 seconds old, or dated in the future, is left over (G10). Issue 1299: lstat
+          // judges the lock path itself, so a stale dangling symlink is removed (the link, never a target).
+          if (Math.abs(Date.now() - lstatSync(lockPath()).mtimeMs) > 10_000) {
+            unlinkSync(lockPath());
+            removed = true;
           }
         } catch {
-          continue;
+          /* Issue 1299: can't be stat'ed or unlinked (gone in between, a folder, a read-only folder): try again below */
         }
-        if (Date.now() > deadline) break;
+        // Issue 1299: right after a takeover, one more try before the deadline check, so a spent
+        // budget still gets a stale lock that nothing holds, as before.
+        if (removed) {
+          try {
+            fd = openSync(lockPath(), "wx");
+            break;
+          } catch {
+            /* another hook took it in between: the deadline check below decides */
+          }
+        }
+        // Issue 1299: every pass checks the deadline and sleeps, so a lock path that can't be
+        // stat'ed or unlinked (a folder, a read-only ~/.buildpartner) ends at the deadline and
+        // never spins until the watchdog kills the hook.
+        if (performance.now() >= deadline) break;
         sleepMs(5);
       }
     }
@@ -606,6 +637,78 @@ function listGuest(run, sessionId) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------- UUID bindings (Issue 1291)
+
+// During a live run, the first allowed desktop read on a UUID server binds that UUID to the family of
+// the tool (gmail, calendar, slack, notion, granola, drive) in the marker's uuid_families. A later call
+// on the same UUID with another family's tool is refused like any other denied call. With no live run
+// nothing is bound or judged: a session tainted after its run ended is out of scope for this check.
+
+/** At most this many UUIDs are bound in one run; a new one past it is refused (Issue 1291, D3). */
+const UUID_FAMILIES_MAX = 50;
+
+/**
+ * The marker's uuid_families as a map of lowercase UUID to family, read strictly (Issue 1291, D3):
+ * anything but a plain object of at most 50 strict-UUID keys, each holding a listed family, reads as
+ * an empty map. The next binding write then replaces it with a valid one.
+ */
+function uuidFamilies(data) {
+  const v = data !== null && typeof data === "object" ? data.uuid_families : undefined;
+  if (v === null || typeof v !== "object" || Array.isArray(v)) return {};
+  const entries = Object.entries(v);
+  if (entries.length > UUID_FAMILIES_MAX) return {};
+  const out = {};
+  for (const [k, f] of entries) {
+    if (!UUID_SERVER.test(k) || typeof f !== "string" || !FAMILY_NAMES.has(f)) return {};
+    out[k] = f;
+  }
+  return out;
+}
+
+/** For a desktop read on a strict UUID server: { uuid (lowercased), family }; otherwise null (Issue 1291, D2). */
+function uuidBindingOf(toolName) {
+  if (typeof toolName !== "string") return null;
+  const p = mcpParts(toolName);
+  if (!p) return null;
+  const uuid = p.server.toLowerCase();
+  if (SOURCE_SERVERS.has(uuid) || !UUID_SERVER.test(uuid)) return null;
+  const family = desktopToolFamily(p.tool);
+  return family ? { uuid, family } : null;
+}
+
+/**
+ * Whether this call's UUID may serve this family in the live run (Issue 1291, D3, D5). A UUID already
+ * bound in the run as loaded is judged with no further file access and no lock. A new one is bound
+ * under the lock, with the marker read again there: if another call bound it first, that binding
+ * counts. The write is a temp file renamed over the marker, keeping its mtime (as listGuest does).
+ * Fails closed: no lock, no live marker, the cap reached, or any write error means false.
+ */
+function uuidFamilyAllowed(run, uuid, family) {
+  const loaded = uuidFamilies(run.data);
+  if (Object.prototype.hasOwnProperty.call(loaded, uuid)) return loaded[uuid] === family;
+  try {
+    return withLock((locked) => {
+      if (!locked) return false;
+      const j = judgeMarker(Date.now(), "", false);
+      if (j.state !== "live") return false;
+      const fresh = uuidFamilies(j.run.data);
+      if (Object.prototype.hasOwnProperty.call(fresh, uuid)) return fresh[uuid] === family;
+      if (Object.keys(fresh).length >= UUID_FAMILIES_MAX) return false;
+      const tmp = writeTemp({ ...j.run.data, uuid_families: { ...fresh, [uuid]: family } });
+      try {
+        const t = new Date(j.run.mtime);
+        utimesSync(tmp, t, t);
+        renameSync(tmp, markerPath());
+      } finally {
+        quietRemove(tmp);
+      }
+      return true;
+    });
+  } catch {
+    return false;
+  }
+}
+
 // ---------------------------------------------------------------------------------------------- the session records
 
 // A record says a session started a run, so it read text other people wrote. It is permanent: this
@@ -758,7 +861,10 @@ function startRun(sid) {
       }
       // The owner's own start keeps its guests; a takeover drops the old guest list.
       const guests = own && run.guests.length > 0 ? { guests: run.guests } : {};
-      replaceMarker({ run: MARKER_RUN, started_at: new Date(now).toISOString(), session_id: sid, ...guests });
+      // Issue 1291 (W2): the owner's own start is the same run, so it keeps the UUID bindings too; a takeover starts with none.
+      const bound = own ? uuidFamilies(run.data) : {};
+      const families = Object.keys(bound).length > 0 ? { uuid_families: bound } : {};
+      replaceMarker({ run: MARKER_RUN, started_at: new Date(now).toISOString(), session_id: sid, ...guests, ...families });
       return "owner";
     }
     // The marker kept changing under us: refuse, which is the safe side.
@@ -1065,6 +1171,8 @@ async function readStdin(onTimeout) {
 }
 
 async function main() {
+  // Issue 1299: the start of the hook-wide lock budget, before anything below takes the lock.
+  hookStartMs = performance.now();
   // A guard that was on when the call came in must not be let through by a slow or broken stdin.
   const onAtStart = anythingThere();
   // Without the input there is no caller to look up, so the reason is the failed check (A6).
@@ -1152,7 +1260,15 @@ async function main() {
   const runGuards = guardApplies(event, now, run);
   const guarded = runGuards || tainted || lookFailed || idless === "young" || pending || unwritable;
   if (!guarded) return;
-  if (!ok || cosToolVerdict(toolName, toolInput) === "deny") {
+  let verdict = ok ? cosToolVerdict(toolName, toolInput) : "deny";
+  // Issue 1291 (D2): during a live run, an allowed read on a UUID server must match the family that
+  // UUID is bound to in this run (the first such read binds it). A mismatch is refused down the same
+  // ladder as any denied call. Every guarded session binds (W3). With no live run nothing changes.
+  if (verdict === "allow" && run) {
+    const b = uuidBindingOf(toolName);
+    if (b && !uuidFamilyAllowed(run, b.uuid, b.family)) verdict = "deny";
+  }
+  if (verdict === "deny") {
     // The live run's owner comes first: it is told the call was refused and the run goes on (Issue 1925, D3).
     // Then a record wins; then a failed look; a listed guest read nothing, so it gets its own reason (B2);
     // a session that can't be judged yet is told to try again (C5); one whose mark can't be written is told why (G1).
