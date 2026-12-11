@@ -6,7 +6,6 @@ allowed-tools:
   - Read
   - mcp__plugin_buildpartner_hosted__cos_read
   - mcp__plugin_buildpartner_hosted__cos_save_items
-  - mcp__plugin_buildpartner_tools__run_plan
 ---
 
 # /buildpartner:chief-of-staff
@@ -25,7 +24,7 @@ Never ask the member a question. This usually runs with nobody watching.
 
 ## Steps
 
-0. **Only the routine starts this.** Go on only when both hold: this skill's argument is exactly "routine" or exactly "routine first", and earlier in this conversation a `run_plan` start answer listed a job with id `chief_of_staff`. Otherwise do not read cos-run.json or anything else, call no tool, and print exactly: "Chief of Staff runs from your BuildPartner.ai routine. To run it now, start a new Claude session and use the run command with chief-of-staff." Then stop. Never start the run command yourself.
+0. **Only the routine starts this.** Go on only when both hold: this skill's argument is exactly "routine" or exactly "routine first", and earlier in this conversation a `run_plan` start or consent answer listed a job with id `chief_of_staff`. Otherwise do not read cos-run.json or anything else, call no tool, and print exactly: "Chief of Staff runs from your BuildPartner.ai routine. To run it now, start a new Claude session and use the run command with chief-of-staff." Then stop. Never start the run command yourself.
    This is a first run only when the argument is "routine first" and that `run_plan` start answer listed exactly that `command`, ending in `chief-of-staff routine first`, for the `chief_of_staff` job. When the argument or the listed command is not that, treat the run as "routine": read the last 7 days, never refuse it for this and never call it a first run. On a first run the playbooks read the last 30 days instead of 7, and the budget allows more reads. Only this makes a run a first run; never guess it from what you read.
 
 1. **Start the run.** Read the file `~/.buildpartner/cos-run.json` (the full path in the home folder). Reading it writes the run marker, which turns the guard on.

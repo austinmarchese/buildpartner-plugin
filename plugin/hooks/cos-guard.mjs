@@ -133,7 +133,7 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, lstatSync, lutimesSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, lstatSync, lutimesSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -279,6 +279,19 @@ function isBpTool(name) {
   return !!p && BP_SERVERS.has(p.server) && BP_TOOLS.has(p.tool);
 }
 
+/** run_plan on our servers (the caller has already checked isBpTool). */
+const isRunPlan = (name) => name === "run_plan" || mcpParts(name)?.tool === "run_plan";
+
+/**
+ * #1974: the only run_plan calls a run may make: start (its own plan) and finish (one job done). Anything else, consent above all,
+ * is denied, so a session that has read the member's sources can never answer the sharing question for them.
+ */
+function runPlanInputOk(input) {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return false;
+  const action = input.action;
+  return action === "start" || action === "finish";
+}
+
 /** The input fields that can turn a read into a change. Only the top level is read, and only these names. */
 const ACTION_FIELDS = ["action", "operation", "method", "mode"];
 
@@ -330,7 +343,8 @@ function notionFetchInputOk(input) {
 
 /**
  * Whether a run may make this call. Fails closed: anything it can't classify is "deny".
- *   - Read, ToolSearch, and the BuildPartner.ai cos tools and run_plan on our servers: allow.
+ *   - Read, ToolSearch, and the BuildPartner.ai cos tools and run_plan on our servers: allow, run_plan only
+ *     for an input whose action is exactly "start" or "finish" (#1974: never "consent").
  *   - Any other built-in tool (Bash, Write, Edit, WebFetch, Agent, Skill and the rest): deny.
  *   - The desktop app's turn recap, mcp__ccd_turn__wrap_up, and its turn task list,
  *     mcp__ccd_turn__update_plan, each by its exact name: allow, whatever its input.
@@ -347,7 +361,7 @@ function notionFetchInputOk(input) {
 export function cosToolVerdict(toolName, toolInput) {
   try {
     if (typeof toolName !== "string" || toolName.length === 0 || toolName.length > 1000) return "deny";
-    if (isBpTool(toolName)) return "allow";
+    if (isBpTool(toolName)) return isRunPlan(toolName) && !runPlanInputOk(toolInput) ? "deny" : "allow";
     // Read only reads. ToolSearch only loads a deferred tool's schema, which a run needs before it can call a connector's read tools.
     if (toolName === "Read" || toolName === "ToolSearch") return "allow";
     // The desktop app's turn recap only draws the recap and suggestion buttons; a button clicked later is a new, guarded turn (D2).
@@ -405,6 +419,52 @@ const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0
 let hookStartMs = null;
 const HOOK_LOCK_BUDGET_MS = 5000;
 
+const claimPath = () => join(markerDir(), "cos-run.claim");
+const lockIsStale = () => Math.abs(Date.now() - lstatSync(lockPath()).mtimeMs) > 10_000;
+
+/**
+ * Issue 1299 (item 3): replace a stale lock without check-then-act. Judging the lock stale and then
+ * removing it is two steps, so a waiter could remove a lock another waiter had just taken over and
+ * hold it too. Here the second look and the removal happen while holding cos-run.claim (created with
+ * O_EXCL), and so does the creation of the new lock: a waiter that looked at the same stale lock gets
+ * the claim only after the new lock exists, sees it fresh and leaves it alone. Returns the new lock's
+ * fd, or null (the claim busy, the lock fresh again, or any error), and the caller waits as usual.
+ * The claim is held for a few file calls; one over 10 seconds old was left by a hook killed in
+ * between, and is removed so the next pass can claim.
+ */
+function takeOverStaleLock() {
+  let cfd = null;
+  try {
+    cfd = openSync(claimPath(), "wx");
+  } catch (e) {
+    try {
+      if (e && e.code === "EEXIST" && Math.abs(Date.now() - lstatSync(claimPath()).mtimeMs) > 10_000) unlinkSync(claimPath());
+    } catch {
+      /* gone in between, or can't be removed: the caller's deadline decides */
+    }
+    return null;
+  }
+  try {
+    try {
+      if (lockIsStale()) unlinkSync(lockPath());
+    } catch {
+      /* gone already (its holder finished), or can't be removed: the create below decides */
+    }
+    try {
+      return openSync(lockPath(), "wx");
+    } catch {
+      return null;
+    }
+  } finally {
+    try {
+      closeSync(cfd);
+    } catch {
+      /* closed */
+    }
+    quietRemove(claimPath());
+  }
+}
+
 /**
  * Run fn while holding ~/.buildpartner/cos-run.lock (created with O_EXCL), so the changes to the
  * marker (a guest added, a stale marker removed, a run ended) never interleave. Waits up to
@@ -425,25 +485,22 @@ function withLock(fn) {
         break;
       } catch (e) {
         if (!e || e.code !== "EEXIST") break;
-        let removed = false;
+        let looksStale = false;
         try {
           // A lock over 10 seconds old, or dated in the future, is left over (G10). Issue 1299: lstat
           // judges the lock path itself, so a stale dangling symlink is removed (the link, never a target).
-          if (Math.abs(Date.now() - lstatSync(lockPath()).mtimeMs) > 10_000) {
-            unlinkSync(lockPath());
-            removed = true;
-          }
+          looksStale = lockIsStale();
         } catch {
-          /* Issue 1299: can't be stat'ed or unlinked (gone in between, a folder, a read-only folder): try again below */
+          /* Issue 1299: can't be stat'ed (gone in between, a read-only folder): try again below */
         }
-        // Issue 1299: right after a takeover, one more try before the deadline check, so a spent
-        // budget still gets a stale lock that nothing holds, as before.
-        if (removed) {
-          try {
-            fd = openSync(lockPath(), "wx");
+        // Issue 1299 (item 3): the takeover is exclusive (takeOverStaleLock), so two waiters that both
+        // saw the same stale lock never both hold the lock. It tries once to create the new lock right
+        // away, before the deadline check, so a spent budget still gets a stale lock nothing holds.
+        if (looksStale) {
+          const got = takeOverStaleLock();
+          if (got !== null) {
+            fd = got;
             break;
-          } catch {
-            /* another hook took it in between: the deadline check below decides */
           }
         }
         // Issue 1299: every pass checks the deadline and sleeps, so a lock path that can't be
@@ -648,9 +705,22 @@ function listGuest(run, sessionId) {
 const UUID_FAMILIES_MAX = 50;
 
 /**
+ * A family a later release may add: a lowercase word that is not one of the six (Issue 1299, item 5).
+ * "GMAIL", "gmail " or "" are not words of that shape, so they still make the map malformed.
+ */
+const LATER_FAMILY = /^[a-z][a-z0-9_-]{0,31}$/;
+
+/**
  * The marker's uuid_families as a map of lowercase UUID to family, read strictly (Issue 1291, D3):
- * anything but a plain object of at most 50 strict-UUID keys, each holding a listed family, reads as
- * an empty map. The next binding write then replaces it with a valid one.
+ * anything but a plain object of at most 50 strict-UUID keys, each holding a listed family or a
+ * later release's family, reads as an empty map. The next binding write then replaces it with a
+ * valid one. Issue 1299 (item 5): spec D3 of Issue 1291 read an off-list family as empty, which made
+ * an older guard drop a later release's bindings. Now an entry with a strict-UUID key and a later
+ * family (LATER_FAMILY, not on the list) is skipped when judging: no tool here is of that family,
+ * so a call on that UUID never matches it and is refused as a mismatch. It is kept unchanged on
+ * every write (a new binding, the owner's own start) and counts toward the cap of 50. Every other
+ * malformed case is as before: a non-object, a number or null family, a non-UUID key, a family in
+ * the wrong case, more than 50 keys.
  */
 function uuidFamilies(data) {
   const v = data !== null && typeof data === "object" ? data.uuid_families : undefined;
@@ -659,7 +729,7 @@ function uuidFamilies(data) {
   if (entries.length > UUID_FAMILIES_MAX) return {};
   const out = {};
   for (const [k, f] of entries) {
-    if (!UUID_SERVER.test(k) || typeof f !== "string" || !FAMILY_NAMES.has(f)) return {};
+    if (!UUID_SERVER.test(k) || typeof f !== "string" || !(FAMILY_NAMES.has(f) || LATER_FAMILY.test(f))) return {};
     out[k] = f;
   }
   return out;
@@ -677,23 +747,25 @@ function uuidBindingOf(toolName) {
 }
 
 /**
- * Whether this call's UUID may serve this family in the live run (Issue 1291, D3, D5). A UUID already
- * bound in the run as loaded is judged with no further file access and no lock. A new one is bound
- * under the lock, with the marker read again there: if another call bound it first, that binding
- * counts. The write is a temp file renamed over the marker, keeping its mtime (as listGuest does).
- * Fails closed: no lock, no live marker, the cap reached, or any write error means false.
+ * Whether this call's UUID may serve this family in the live run (Issue 1291, D3, D5): "ok", or why
+ * not, as a fixed code (Issue 1299, item 6): "family_mismatch" (bound to another family) or
+ * "bind_failed lock|ended|cap|write" (a first binding that could not be made). A UUID already bound
+ * in the run as loaded is judged with no further file access and no lock. A new one is bound under
+ * the lock, with the marker read again there: if another call bound it first, that binding counts.
+ * The write is a temp file renamed over the marker, keeping its mtime (as listGuest does). Fails
+ * closed: no lock, no live marker, the cap reached, or any write error is a refusal.
  */
-function uuidFamilyAllowed(run, uuid, family) {
+function uuidFamilyVerdict(run, uuid, family) {
   const loaded = uuidFamilies(run.data);
-  if (Object.prototype.hasOwnProperty.call(loaded, uuid)) return loaded[uuid] === family;
+  if (Object.prototype.hasOwnProperty.call(loaded, uuid)) return loaded[uuid] === family ? "ok" : "family_mismatch";
   try {
     return withLock((locked) => {
-      if (!locked) return false;
+      if (!locked) return "bind_failed lock";
       const j = judgeMarker(Date.now(), "", false);
-      if (j.state !== "live") return false;
+      if (j.state !== "live") return "bind_failed ended";
       const fresh = uuidFamilies(j.run.data);
-      if (Object.prototype.hasOwnProperty.call(fresh, uuid)) return fresh[uuid] === family;
-      if (Object.keys(fresh).length >= UUID_FAMILIES_MAX) return false;
+      if (Object.prototype.hasOwnProperty.call(fresh, uuid)) return fresh[uuid] === family ? "ok" : "family_mismatch";
+      if (Object.keys(fresh).length >= UUID_FAMILIES_MAX) return "bind_failed cap";
       const tmp = writeTemp({ ...j.run.data, uuid_families: { ...fresh, [uuid]: family } });
       try {
         const t = new Date(j.run.mtime);
@@ -702,10 +774,34 @@ function uuidFamilyAllowed(run, uuid, family) {
       } finally {
         quietRemove(tmp);
       }
-      return true;
+      return "ok";
     });
   } catch {
-    return false;
+    return "bind_failed write";
+  }
+}
+
+/**
+ * Issue 1299 (item 6): one line in ~/.buildpartner/debug.log for a refusal the UUID binding made, in
+ * the shape cos-guard.sh's guard_fail writes ("[HH:MM:SS] cos-guard: ..."). It holds a fixed code
+ * only: never a UUID, a session, a tool or a family. Opened without blocking (a FIFO with no reader
+ * fails at once), and any failure is ignored: the refusal and its message are the same either way.
+ */
+function noteUuidRefusal(code) {
+  let fd = null;
+  try {
+    fd = openSync(join(markerDir(), "debug.log"), fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NONBLOCK, 0o600);
+    writeSync(fd, `[${new Date().toISOString().slice(11, 19)}] cos-guard: uuid binding refused ${code}\n`);
+  } catch {
+    /* no record: nothing else changes */
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* closed */
+      }
+    }
   }
 }
 
@@ -1266,7 +1362,11 @@ async function main() {
   // ladder as any denied call. Every guarded session binds (W3). With no live run nothing changes.
   if (verdict === "allow" && run) {
     const b = uuidBindingOf(toolName);
-    if (b && !uuidFamilyAllowed(run, b.uuid, b.family)) verdict = "deny";
+    const why = b ? uuidFamilyVerdict(run, b.uuid, b.family) : "ok";
+    if (why !== "ok") {
+      noteUuidRefusal(why);
+      verdict = "deny";
+    }
   }
   if (verdict === "deny") {
     // The live run's owner comes first: it is told the call was refused and the run goes on (Issue 1925, D3).

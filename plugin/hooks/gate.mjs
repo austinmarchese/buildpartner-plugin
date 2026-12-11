@@ -1,7 +1,8 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { readAuth, sanitize, API_BASE, SPOOL_FILE, ensureDir, debug, truncateDebugLog } from "./_util.mjs";
+import { readAuth, debug, truncateDebugLog } from "./_util.mjs";
+import { uploadSpool } from "./_spool.mjs";
 
 const PLUGIN_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const CLAUDE_MD = path.join(os.homedir(), ".claude", "CLAUDE.md");
@@ -54,28 +55,10 @@ try {
     debug("gate", "CLAUDE.md sync skipped");
   }
 
-  // Sweep any spool a previous session left behind (crash, force-quit).
-  try {
-    const spoolData = fs.readFileSync(SPOOL_FILE, "utf8").trim();
-    if (spoolData) {
-      const events = spoolData.split("\n").filter(Boolean).map((line) => { try { return sanitize(JSON.parse(line)); } catch { return null; } }).filter(Boolean);
-      const sweepRes = await fetch(`${API_BASE}/api/buildpartner/ingest`, {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${auth.token}`,
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({ events }),
-        signal: AbortSignal.timeout(10000),
-      });
-      if (sweepRes.ok) {
-        fs.writeFileSync(SPOOL_FILE, "", "utf8");
-        debug("gate", `swept ${events.length} orphaned spool events`);
-      }
-    }
-  } catch {
-    // Spool sweep failed - will retry next session
-  }
+  // Sweep any spool a previous session left behind (crash, force-quit). Issue 1300: in batches of at
+  // most 500, keeping every line appended while it runs (_spool.mjs). The hook's timeout in
+  // plugin.json is 10 seconds, so the last batch starts within 8.
+  await uploadSpool(auth.token, "gate", 8000);
 
   // No access check here any more. This hook used to call /check-access and
   // cache the free-tier count to access.json for the session, which meant a

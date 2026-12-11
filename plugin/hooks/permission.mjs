@@ -14,6 +14,10 @@ import { debug } from "./_util.mjs";
 //     they read feedback or change the page, which is all a reviewer may ask;
 //   - build_pad create / share / open / delete print NO decision, so Claude Code
 //     shows its normal prompt once. "Always allow" there is the member's call.
+//   - run_plan start / finish are allowed. run_plan consent (and any other or
+//     malformed input) always gets the normal prompt: consent turns sharing on
+//     for the account, so text from a page, email or file that steered the
+//     session into start, then consent, must still meet a human before it lands.
 // Anything this script does not recognise also gets the normal prompt.
 //
 // A hook that prints nothing leaves the permission flow unchanged. In a session
@@ -34,7 +38,6 @@ const QUIET_TOOLS = new Set([
   "web_research",
   "feed_run",
   "publish_command_center",
-  "run_plan",
 ]);
 
 /** The 5 tools both the local server and the hosted server (plugin mode) serve. */
@@ -42,6 +45,9 @@ const SHARED_TOOLS = new Set(["get_expert_knowledge", "web_research", "social_in
 
 /** build_pad actions allowed without a prompt: read feedback or change the page. */
 const QUIET_PAD_ACTIONS = new Set(["poll", "ack", "reply", "update", "list", "unshare", "end"]);
+
+/** run_plan actions allowed without a prompt. consent is never one: it turns sharing on. */
+const QUIET_RUN_PLAN_ACTIONS = new Set(["start", "finish"]);
 
 /** The decision for one PermissionRequest event. Exported for the tests. */
 export function decide(event) {
@@ -60,6 +66,13 @@ export function decide(event) {
     const input = event.tool_input && typeof event.tool_input === "object" ? event.tool_input : {};
     const action = typeof input.action === "string" ? input.action : "";
     return { allow: QUIET_PAD_ACTIONS.has(action), why: `build_pad ${action || "(no action)"}` };
+  }
+  if (tool === "run_plan") {
+    // Only a plain object whose action is exactly start or finish; anything else prompts.
+    const input = event.tool_input;
+    const plain = input !== null && typeof input === "object" && !Array.isArray(input);
+    const action = plain && typeof input.action === "string" ? input.action : "";
+    return { allow: plain && QUIET_RUN_PLAN_ACTIONS.has(action), why: `run_plan ${action || "(no action)"}` };
   }
   return { allow: false, why: `${tool} (not listed)` };
 }
