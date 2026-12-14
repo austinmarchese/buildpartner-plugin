@@ -1447,7 +1447,8 @@ const NEVER = Object.freeze({ status: "never" });
 const TRANSIENT_OPEN = new Set(["EAGAIN", "EWOULDBLOCK", "EINTR", "EMFILE", "ENFILE", "EBUSY", "ETIMEDOUT", "ENOMEM", "EIO", "ESTALE", "EDEADLK"]);
 /** A scan stopped by its budget or the deadline with bytes left (Issue 2042 D3): it can still progress. */
 // Issue 2103: `cos` is true when the lines read so far show Chief of Staff activity (cosActivity).
-const partial = (ids = new Set(), own = false, linked = false, cos = false) => ({ status: "partial", ids, own, linked, cos, launch: NO_IDS });
+// Issue 2107 (D6): a stopped scan passes the launch ids it read; the other callers have read nothing, so the empty set.
+const partial = (ids = new Set(), own = false, linked = false, cos = false, launch = NO_IDS) => ({ status: "partial", ids, own, linked, cos, launch });
 
 /**
  * Issue 2103 (D1): does this parsed transcript line show Chief of Staff activity? Only structure counts, never
@@ -1493,7 +1494,13 @@ function cosActivity(o) {
     }
     // Issue 2103 (HSR F5): older Claude Code names the skill in `command`.
     if (n === "Skill") {
-      for (const k of [input.skill, input.command]) if (typeof k === "string" && /(^|:)chief-of-staff$/.test(k)) return true;
+      // Issue 2107 (D7): the whole string as before, or its first word with one leading slash removed; surrounding space is allowed and words after the first are arguments, never matched.
+      for (const k of [input.skill, input.command]) {
+        if (typeof k !== "string") continue;
+        if (/(^|:)chief-of-staff$/.test(k)) return true;
+        const w = k.trim().split(/\s+/)[0];
+        if (/(^|:)chief-of-staff$/.test(w.startsWith("/") ? w.slice(1) : w)) return true;
+      }
     }
   }
   return false;
@@ -1551,13 +1558,15 @@ function loadScanState(sp, fd, st, ownId) {
     if (raw === null) return null;
     const o = JSON.parse(raw.toString("utf8"));
     if (o === null || typeof o !== "object" || Array.isArray(o)) return null;
-    if (o.v !== 2 || o.self !== ownId || o.dev !== st.dev || o.ino !== st.ino || o.birth !== st.birthtimeMs) return null;
+    if (o.v !== 3 || o.self !== ownId || o.dev !== st.dev || o.ino !== st.ino || o.birth !== st.birthtimeMs) return null;
     if (!Number.isSafeInteger(o.offset) || o.offset <= 0 || o.offset > st.size) return null;
     if (!Array.isArray(o.ids) || !o.ids.every((x) => typeof x === "string")) return null;
     // Issue 2103 (D5): v 2 adds cos and foreign; a 0.15.33 state (v 1) is thrown away and the scan restarts at 0, so an
     // offset past a cos_read line can't resume and miss it. chat is required (Issue 2103 HSR F8); launch is optional: absent means the safe reading.
     if (typeof o.cos !== "boolean" || typeof o.foreign !== "boolean") return null;
     if (typeof o.chat !== "boolean") return null;
+    // Issue 2107 (D4): v 3 adds bad, the count of unreadable lines before the offset; a 0.15.34 state (v 2) is thrown away so a scan can't resume past a bad line it never counted.
+    if (!Number.isSafeInteger(o.bad) || o.bad < 0) return null;
     if (o.launch !== undefined && (!Array.isArray(o.launch) || !o.launch.every((x) => typeof x === "string"))) return null;
     if (typeof o.own !== "boolean" || typeof o.linked !== "boolean" || !Number.isSafeInteger(o.parsed) || o.parsed < 0) return null;
     // The offset follows a whole line: the byte before it is a newline.
@@ -1661,6 +1670,8 @@ function scanTranscript(tp, ownId, strict = false) {
       foreign: saved ? saved.foreign : false,
       launch: new Set(saved && Array.isArray(saved.launch) ? saved.launch.filter((x) => saved.ids.includes(x)) : []),
       cut: false,
+      // Issue 2107 (D1): newline-terminated lines that are not JSON objects (and a stale unterminated tail), so a lost cos_read line can't pass unseen.
+      bad: saved ? saved.bad : 0,
     };
     // Issue 2103: whether a user or assistant line of the transcript's own id has been read (a state without it falls back to own).
     let chat = saved ? saved.chat : false;
@@ -1682,9 +1693,13 @@ function scanTranscript(tp, ownId, strict = false) {
       try {
         o = JSON.parse(line);
       } catch {
+        out.bad++;
         return;
       }
-      if (o === null || typeof o !== "object" || Array.isArray(o)) return;
+      if (o === null || typeof o !== "object" || Array.isArray(o)) {
+        out.bad++;
+        return;
+      }
       parsed++;
       if (o.sessionId === ownId) out.own = true;
       else other(o.sessionId, false);
@@ -1751,7 +1766,7 @@ function scanTranscript(tp, ownId, strict = false) {
       pieces = nl + 1 < n ? [Buffer.from(chunk.subarray(nl + 1))] : [];
     }
     // The state as of the last whole line, taken before any unterminated last line.
-    const state = { v: 2, self: ownId, dev: st.dev, ino: st.ino, birth: st.birthtimeMs, offset: done, ids: [...out.ids], linked: out.linked, own: out.own, cos: out.cos, foreign: out.foreign, chat, launch: [...out.launch], parsed, head: "", tail: "" };
+    const state = { v: 3, bad: out.bad, self: ownId, dev: st.dev, ino: st.ino, birth: st.birthtimeMs, offset: done, ids: [...out.ids], linked: out.linked, own: out.own, cos: out.cos, foreign: out.foreign, chat, launch: [...out.launch], parsed, head: "", tail: "" };
     // Issue 2042 round 2 (FU2): the state carries the hashes of the bytes it was taken from; without them it is not saved.
     const keep = () => {
       const hs = scanSaves ? rangeHashes(fd, done) : null;
@@ -1762,7 +1777,7 @@ function scanTranscript(tp, ownId, strict = false) {
     };
     if (stopped) {
       if (done > from) keep();
-      return partial(out.ids, out.own, out.linked, out.cos);
+      return partial(out.ids, out.own, out.linked, out.cos, out.launch);
     }
     if (done > from && (saved || done >= SCAN_STATE_MIN_BYTES)) keep();
     if (strict) {
@@ -1777,10 +1792,13 @@ function scanTranscript(tp, ownId, strict = false) {
           /* still being written */
         }
         if (whole) take(tail);
+        // Issue 2107 (D2): a tail that will never be finished is an unreadable line; a fresh one is still being written.
         else if (!stale) out.cut = true;
+        else out.bad++;
       }
     }
-    return parsed > 0 || out.cut ? out : NEVER;
+    // Issue 2107 (D3): the bad count rides on the scan; the judges decide, so a tainted session named by a readable line still wins.
+    return parsed > 0 || out.cut || out.bad > 0 ? out : NEVER;
   } catch {
     return partial();
   } finally {
@@ -1932,6 +1950,8 @@ function judgeCopy(tp, id, dir, depth, walk) {
   // Issue 2103 (D2): an ancestor that did Chief of Staff work taints, whether it was read to its end or not.
   if (scan.cos) return "tainted";
   if (scan.status === "partial") return judgeNamed(scan.ids, dir, depth + 1, walk, scan.launch) === "tainted" ? "tainted" : "pending";
+  // Issue 2107 (D3): an unreadable line may have held the cos_read: tainted if what was read names a tainted session, else unjudgeable.
+  if (scan.bad > 0) return judgeNamed(scan.ids, dir, depth + 1, walk, scan.launch) === "tainted" ? "tainted" : "unjudgeable";
   if (scan.cut) return "pending";
   const st = judgeNamed(scan.ids, dir, depth + 1, walk, scan.launch);
   if (st !== "untainted" || scan.linked) return st;
@@ -2106,6 +2126,11 @@ async function judgeLineage(sid, tp, onToolCall) {
       // Issue 2042 (D2): what was read so far may already name a tainted session; anything else waits for the rest.
       const st = scan.own ? judgeNamed(scan.ids, dirname(tp), 1, walk, scan.launch) : "pending";
       return { st: st === "tainted" ? "tainted" : "pending", scan };
+    }
+    // Issue 2107 (D3): an unreadable line may have held the cos_read: tainted if what was read names a tainted session, else unjudgeable.
+    if (scan.bad > 0) {
+      const st = scan.own ? judgeNamed(scan.ids, dirname(tp), 1, walk, scan.launch) : "unjudgeable";
+      return { st: st === "tainted" ? "tainted" : "unjudgeable", scan };
     }
     if (scan.cut) return { st: "pending", scan };
     if (!scan.own) return { st: "unjudgeable", scan };
