@@ -52,10 +52,13 @@
 // a minute old when only its age vouches for it (a new session gets one
 // from cos-lineage.sh at its startup), so cos-guard.sh lets its later calls
 // through with no Node start. cos-checked is only a cache: a record always wins
-// over it. A session that can't be judged yet (no transcript, a file that is not
-// a regular one, too big, too slow, an ancestor that can't be found) gets no
-// file at all: its deny-class calls are refused with PENDING_REASON and tried
-// again on the next call. No path writes an "unchecked" record any more.
+// over it. A session that can't be judged yet gets no file at all: its
+// deny-class calls are refused and it is tried again on the next call. Issue 2042
+// (D3): one still being read (a scan out of budget, a young file, a cut last
+// line) is told PENDING_REASON; one that waiting can't change (no transcript, a
+// file that is not a regular one or is over the cap, an ancestor found nowhere,
+// the birth rule for a summary-first transcript, the limits) is told UNJUDGEABLE_REASON. No path writes an
+// "unchecked" record any more.
 //
 // How long the marker stands:
 //   - a marker with a session_id: until the owner's end Read or run_plan finish,
@@ -133,10 +136,9 @@
 
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, lstatSync, lutimesSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, lstatSync, lutimesSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
-import { StringDecoder } from "node:string_decoder";
+import { basename, dirname, join, posix, resolve } from "node:path";
 
 export const DENY_REASON = "This Claude session read your email and messages in a Chief of Staff run, so it can only read now. Start a new Claude session to keep working.";
 /** A denied call from the owner of the live run (Issue 1925, D3): the run goes on, so it says so. */
@@ -158,12 +160,22 @@ export const IDLESS_WINDOW_MS = 6 * 60 * 60 * 1000;
 export const RECORD_CAP = 20_000;
 /** The largest record whose content is read, only to pick the message (A2, A7). */
 const RECORD_READ_MAX = 4096;
-/** The largest transcript the fork check reads (P6), the caller's or an ancestor's. */
-export const TRANSCRIPT_CAP_BYTES = 256 * 1024 * 1024;
+/** The largest transcript the fork check reads (P6), the caller's or an ancestor's. Issue 2042 (D2): only a sanity bound now, as the scan resumes across calls. */
+export const TRANSCRIPT_CAP_BYTES = 8 * 1024 * 1024 * 1024;
+/** Issue 2042 (D2): the most bytes one judgement reads, across the caller's transcript and its ancestors together. Its place is kept in cos-scan. */
+export const SCAN_BUDGET_BYTES = 64 * 1024 * 1024;
+/** Issue 2042 (D2): a transcript read to its end is given a cos-scan state only from this size, so small ones leave no file behind. */
+const SCAN_STATE_MIN_BYTES = 256 * 1024;
+/** Issue 2042 (D1, round 2): the most project folders an ancestor's transcript is looked for in, beside the caller's. */
+export const PROJECT_DIRS_MAX = 5000;
+/** Issue 2042 round 3: the most lstat calls one judgement spends looking for ancestors in other project folders, across every id. */
+export const SWEEP_LSTAT_MAX = 200000;
 /** An old record written only because a transcript couldn't be checked (A2). Nothing writes one now; it only picks the message. */
 export const UNCHECKED_REASON = "BuildPartner.ai couldn't check where this Claude session came from, so it can only read now. Start a new Claude session to keep working.";
-/** A deny-class call from a session whose origin can't be judged yet (C5). Nothing is written, so the next call tries again. */
-export const PENDING_REASON = "BuildPartner.ai is still checking where this Claude session came from. Try again in a few seconds. If this keeps happening, start a new Claude session.";
+/** A deny-class call from a session whose origin can't be judged yet but still can be (C5, Issue 2042 D3). Nothing is written, so the next call tries again. */
+export const PENDING_REASON = "BuildPartner.ai is still checking where this Claude session came from. Try again in a moment.";
+/** Issue 2042 (D3): a deny-class call from a session whose origin can never be judged by waiting. Nothing is written, and the next call judges again. */
+export const UNJUDGEABLE_REASON = "BuildPartner.ai can't check where this Claude session came from, so it can only read here. To keep working, run /clear, or open a brand-new Claude session from your terminal or the Claude app (not resumed or forked).";
 /** One deadline, from this process's start, for a whole lineage judgement: every scan, the wait and the ancestors (C6). */
 export const LINEAGE_DEADLINE_MS = 6000;
 /** A transcript with no link line counts as the session's own once its birthtime is this old (C3 ii): a fork's link lines come sooner. */
@@ -1344,6 +1356,8 @@ async function main() {
   let tainted = look.found;
   let inherited = false;
   let pending = false;
+  // Issue 2042 (D3): pending can still clear by waiting; unjudgeable can't, and is told so. Both block the same calls.
+  let unjudgeable = false;
   let unwritable = false;
   const lookFailed = look.failed || idless === "unlistable";
   // A session with no record and no cos-checked entry, while some session has a record: where did it come from (C3)?
@@ -1351,10 +1365,11 @@ async function main() {
     const verdict = await judgeLineage(sid, event.transcript_path, true);
     if (verdict === "tainted") tainted = inherited = true;
     else if (verdict === "pending") pending = true;
+    else if (verdict === "unjudgeable") unjudgeable = true;
     else if (verdict === "unwritable") unwritable = true;
   }
   const runGuards = guardApplies(event, now, run);
-  const guarded = runGuards || tainted || lookFailed || idless === "young" || pending || unwritable;
+  const guarded = runGuards || tainted || lookFailed || idless === "young" || pending || unjudgeable || unwritable;
   if (!guarded) return;
   let verdict = ok ? cosToolVerdict(toolName, toolInput) : "deny";
   // Issue 1291 (D2): during a live run, an allowed read on a UUID server must match the family that
@@ -1371,12 +1386,13 @@ async function main() {
   if (verdict === "deny") {
     // The live run's owner comes first: it is told the call was refused and the run goes on (Issue 1925, D3).
     // Then a record wins; then a failed look; a listed guest read nothing, so it gets its own reason (B2);
-    // a session that can't be judged yet is told to try again (C5); one whose mark can't be written is told why (G1).
+    // a session that can't be judged yet is told to try again (C5), one that never can is told how to get out (Issue 2042 D3);
+    // one whose mark can't be written is told why (G1).
     if (run && run.session && sid === run.session) block(RUN_DENY_REASON);
     if (tainted) block(!inherited && uncheckedRecord(sid) ? UNCHECKED_REASON : DENY_REASON);
     if (lookFailed) block(CHECK_FAIL_REASON);
     if (runGuards) block(run && run.session && isGuardedGuest(run, sid, now) ? GUEST_DENY_REASON : DENY_REASON);
-    block(pending ? PENDING_REASON : unwritable ? CHECK_DIR_REASON : DENY_REASON);
+    block(pending ? PENDING_REASON : unjudgeable ? UNJUDGEABLE_REASON : unwritable ? CHECK_DIR_REASON : DENY_REASON);
   }
   // Only the owner's allowed calls touch the marker, so a working run is never taken over (B3).
   if (run && run.sliding && sid && sid === run.session) touchMarker();
@@ -1405,10 +1421,196 @@ function there(p) {
   }
 }
 
+// Issue 2042 (D2): cos-scan/<sha256 of the transcript's real path> keeps how far a scan of that transcript got,
+// so a long transcript or a long chain is judged over several calls. It is never a verdict: it holds only what
+// the whole lines before its offset said (the sessions they name, whether one is the file's own, a link line,
+// how many parsed), and it is used only for the very file it was written for: the same dev, ino and birthtime,
+// the same own id, a size no smaller than the offset, and a newline just before the offset. Anything else, or
+// a state that can't be read or parsed, is ignored and the scan starts at 0. A state is written through a
+// temp file and a rename, mode 0600 in a 0700 folder; one that can't be written leaves today's behaviour.
+const scanDir = () => join(markerDir(), "cos-scan");
+/** Issue 2042 (D2): the largest state that is read; a bigger one is ignored. */
+const SCAN_STATE_READ_MAX = 16 * 1024 * 1024;
+
+/** Issue 2042 (D2): what this judgement may still read, shared by every scan in this process. */
+let scanBudget = SCAN_BUDGET_BYTES;
+/** Issue 2042 round 3: the lstat calls the sibling-folder sweep may still make in this judgement, across every id. */
+let sweepLeft = SWEEP_LSTAT_MAX;
+/** Issue 2042 (D2): only a tool call saves a scan state; the SessionStart check reads states but writes nothing but a record (C7). */
+let scanSaves = true;
+
+/** Issue 2103: no ids, for a judgement with no desktop launch ids. */
+const NO_IDS = new Set();
+/** The scan of a transcript that can never be judged by waiting (Issue 2042 D3). */
+const NEVER = Object.freeze({ status: "never" });
+/** Issue 2042 round 2: open failures that may pass by themselves, so the scan is pending rather than unjudgeable. */
+const TRANSIENT_OPEN = new Set(["EAGAIN", "EWOULDBLOCK", "EINTR", "EMFILE", "ENFILE", "EBUSY", "ETIMEDOUT", "ENOMEM", "EIO", "ESTALE", "EDEADLK"]);
+/** A scan stopped by its budget or the deadline with bytes left (Issue 2042 D3): it can still progress. */
+// Issue 2103: `cos` is true when the lines read so far show Chief of Staff activity (cosActivity).
+const partial = (ids = new Set(), own = false, linked = false, cos = false) => ({ status: "partial", ids, own, linked, cos, launch: NO_IDS });
+
 /**
- * Read one transcript (C3, C6), line by line, or null when it can't be judged: no path, missing, not a
- * regular file once open (a FIFO, a device, a folder), over the cap, past the deadline, or no line that
- * parses to a JSON object. Otherwise:
+ * Issue 2103 (D1): does this parsed transcript line show Chief of Staff activity? Only structure counts, never
+ * words in text, so a false taint (which locks a session for good) can't come from a mention:
+ *   - a tool_use block for cos_read or cos_save_items (on any server), for run_plan with job "chief_of_staff",
+ *     for a Read of a path holding ".buildpartner/cos-run", or for the Skill chief-of-staff;
+ *   - a typed slash command: a user line holding <command-name>chief-of-staff</command-name> (any plugin prefix).
+ * The line's own sessionId is not looked at: lines copied into a fork count.
+ */
+function continuationLine(o) {
+  if (o.type !== "user" || !o.message || typeof o.message !== "object") return false;
+  const c = o.message.content;
+  const t = typeof c === "string" ? c : Array.isArray(c) && c[0] && typeof c[0] === "object" && c[0].type === "text" ? c[0].text : "";
+  return typeof t === "string" && t.trimStart().startsWith("This session is being continued from a previous conversation");
+}
+
+function cosActivity(o) {
+  const content = o.message && typeof o.message === "object" ? o.message.content : undefined;
+  if (o.type === "user") {
+    let text = "";
+    if (typeof content === "string") text = content;
+    else if (Array.isArray(content)) {
+      for (const b of content) if (b && typeof b === "object" && b.type === "text" && typeof b.text === "string") text += `${b.text}\n`;
+    }
+    if (text.includes("<command-name>")) {
+      for (const m of text.matchAll(/<command-name>([^<]*)<\/command-name>/g)) {
+        if (/^\/?([A-Za-z0-9_.-]+:)?chief-of-staff$/.test(m[1].trim())) return true;
+      }
+    }
+  }
+  if (!Array.isArray(content)) return false;
+  for (const b of content) {
+    if (!b || typeof b !== "object" || b.type !== "tool_use" || typeof b.name !== "string") continue;
+    const n = b.name;
+    const tool = mcpParts(n)?.tool;
+    const input = b.input !== null && typeof b.input === "object" ? b.input : {};
+    if (n === "cos_read" || n === "cos_save_items" || tool === "cos_read" || tool === "cos_save_items") return true;
+    if ((n === "run_plan" || tool === "run_plan") && input.job === "chief_of_staff") return true;
+    if (n === "Read" && typeof input.file_path === "string") {
+      // Issue 2103 (HSR F4): backslashes folded and the path normalized, so "\\", "//" and "/./" can't hide the file.
+      const fp = posix.normalize(input.file_path.replace(/\\/g, "/"));
+      if (fp.includes("/.buildpartner/cos-run") || fp.startsWith(".buildpartner/cos-run")) return true;
+    }
+    // Issue 2103 (HSR F5): older Claude Code names the skill in `command`.
+    if (n === "Skill") {
+      for (const k of [input.skill, input.command]) if (typeof k === "string" && /(^|:)chief-of-staff$/.test(k)) return true;
+    }
+  }
+  return false;
+}
+
+function scanStatePath(tp) {
+  let real;
+  try {
+    real = realpathSync(tp);
+  } catch {
+    real = resolve(tp);
+  }
+  return join(scanDir(), createHash("sha256").update(real, "utf8").digest("hex"));
+}
+
+/** Issue 2042 round 2 (FU2): how much of the file's start, and of what comes just before the offset, a state's hashes cover. */
+const SCAN_HASH_BYTES = 64 * 1024;
+
+/** Read exactly `len` bytes at `pos` from `fd`, or null when the file has fewer there. */
+function readExact(fd, pos, len) {
+  const b = Buffer.alloc(len);
+  let got = 0;
+  while (got < len) {
+    const n = readSync(fd, b, got, len - got, pos + got);
+    if (n === 0) return null;
+    got += n;
+  }
+  return b;
+}
+
+/**
+ * Issue 2042 round 2 (FU2): the sha256 of the first min(64 KiB, offset) bytes (`head`) and of the 64 KiB, or fewer,
+ * just before the offset (`tail`), read from the open file. An edit in place (same length, same inode) of a line
+ * already taken changes one of them, unless it sits between the two ranges. null when the bytes can't be read.
+ */
+function rangeHashes(fd, offset) {
+  const h = (pos, len) => {
+    const b = readExact(fd, pos, len);
+    return b === null ? null : createHash("sha256").update(b).digest("hex");
+  };
+  const head = h(0, Math.min(SCAN_HASH_BYTES, offset));
+  const tail = h(Math.max(0, offset - SCAN_HASH_BYTES), Math.min(SCAN_HASH_BYTES, offset));
+  return head === null || tail === null ? null : { head, tail };
+}
+
+/** Issue 2042 (D2): the saved state for the open file `fd`, or null when there is none that fits it exactly. */
+function loadScanState(sp, fd, st, ownId) {
+  let sfd = null;
+  try {
+    // Issue 2042 round 2 (FU7): opened non-blocking and never through a link, then judged on the open file (A7).
+    sfd = openSync(sp, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW);
+    const sst = fstatSync(sfd);
+    if (!sst.isFile() || sst.size > SCAN_STATE_READ_MAX) return null;
+    const raw = readExact(sfd, 0, sst.size);
+    if (raw === null) return null;
+    const o = JSON.parse(raw.toString("utf8"));
+    if (o === null || typeof o !== "object" || Array.isArray(o)) return null;
+    if (o.v !== 2 || o.self !== ownId || o.dev !== st.dev || o.ino !== st.ino || o.birth !== st.birthtimeMs) return null;
+    if (!Number.isSafeInteger(o.offset) || o.offset <= 0 || o.offset > st.size) return null;
+    if (!Array.isArray(o.ids) || !o.ids.every((x) => typeof x === "string")) return null;
+    // Issue 2103 (D5): v 2 adds cos and foreign; a 0.15.33 state (v 1) is thrown away and the scan restarts at 0, so an
+    // offset past a cos_read line can't resume and miss it. chat is required (Issue 2103 HSR F8); launch is optional: absent means the safe reading.
+    if (typeof o.cos !== "boolean" || typeof o.foreign !== "boolean") return null;
+    if (typeof o.chat !== "boolean") return null;
+    if (o.launch !== undefined && (!Array.isArray(o.launch) || !o.launch.every((x) => typeof x === "string"))) return null;
+    if (typeof o.own !== "boolean" || typeof o.linked !== "boolean" || !Number.isSafeInteger(o.parsed) || o.parsed < 0) return null;
+    // The offset follows a whole line: the byte before it is a newline.
+    const b = Buffer.alloc(1);
+    if (readSync(fd, b, 0, 1, o.offset - 1) !== 1 || b[0] !== 0x0a) return null;
+    // Issue 2042 round 2 (FU2): the bytes it was taken from are still the same, at the start and just before the offset.
+    if (typeof o.head !== "string" || typeof o.tail !== "string") return null;
+    const now = rangeHashes(fd, o.offset);
+    if (now === null || now.head !== o.head || now.tail !== o.tail) return null;
+    return o;
+  } catch {
+    return null;
+  } finally {
+    if (sfd !== null) {
+      try {
+        closeSync(sfd);
+      } catch {
+        /* closed */
+      }
+    }
+  }
+}
+
+/** Issue 2042 (D2): write a scan state, or nothing when it can't be written. It never throws. */
+function saveScanState(sp, o) {
+  if (!scanSaves) return;
+  const tmp = `${sp}.${process.pid}.tmp`;
+  try {
+    mkdirSync(scanDir(), { recursive: true, mode: 0o700 });
+    writeFileSync(tmp, JSON.stringify(o), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, sp);
+  } catch {
+    quietRemove(tmp);
+  }
+}
+
+/** Issue 2042 (D2): a judged session's own state is no longer needed. Best effort. */
+function dropScanState(tp) {
+  if (typeof tp !== "string" || tp.length === 0) return;
+  try {
+    quietRemove(scanStatePath(tp));
+  } catch {
+    /* left */
+  }
+}
+
+/**
+ * Read one transcript (C3, C6), line by line, from where its cos-scan state left off (Issue 2042 D2). It answers
+ * { status: "never" } when it can never be judged by waiting: no path, missing, not a regular file once open (a
+ * FIFO, a device, a folder), over the cap, a line longer than the whole budget, or no line that parses to a JSON
+ * object once read to the end. It answers { status: "partial", ids, own, linked } when the budget or the
+ * deadline stopped it with bytes left: what the lines read so far say, with its place saved. Otherwise
+ * { status: "done", ... }:
  *   birth:  its birthtime (its ctime where there is none);
  *   own:    some line's sessionId is ownId;
  *   ids:    every other session it names, by a sessionId, a requestSessionId, or a derived-from line's
@@ -1416,6 +1618,11 @@ function there(p) {
  *   linked: a requestSessionId or such a derived-from id names a session other than ownId (a link line,
  *           C3 i). A derived-from that names only ownId (a compact) is not one;
  *   birthOk: the birthtime can be trusted for the birth rule (F3): not zero, and not just the ctime;
+ *   cos:    some line, whatever its sessionId, shows Chief of Staff activity (cosActivity, Issue 2103);
+ *   foreign: a summary line (a summary, an isCompactSummary line or a compact_boundary) comes before the first user or
+ *           assistant line of the transcript's own id: it carries another session's context (Issue 2103);
+ *   launch: the ids named only by a desktop derived-from entry with via launch and type "unknown"
+ *           (Issue 2103 D4, HSR F6); they are in `ids` too, but such an entry is no link line (HSR B1b);
  *   cut:    (strict only) the last line has no newline, isn't a whole JSON object yet, and the file was
  *           written within the last minute.
  * It is opened once, non-blocking, and judged on the open file (A7). A line that is not JSON in the middle
@@ -1424,20 +1631,47 @@ function there(p) {
  * before; with `strict` (a tool call, E3) a whole JSON object there is taken as a line, and anything else
  * marks the scan `cut`, which can't be judged, unless the file hasn't been written for a minute (F7): then
  * it is a line that will never be finished (Claude Code stopped mid-write), and it is left out. Leaving a
- * cut line out can only lose what it would have added, never undo a whole line before it.
+ * cut line out can only lose what it would have added, never undo a whole line before it. The saved state
+ * holds whole lines only, never that last line, and its offset always follows a newline.
  */
 function scanTranscript(tp, ownId, strict = false) {
-  if (typeof tp !== "string" || tp.length === 0 || timeLeft() <= 0) return null;
+  if (typeof tp !== "string" || tp.length === 0) return NEVER;
+  if (timeLeft() <= 0) return partial();
   let fd = null;
   try {
-    fd = openSync(tp, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    try {
+      fd = openSync(tp, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    } catch (e) {
+      // Issue 2042 round 2: a failure waiting can't clear (missing, no access, a link loop) can't be judged; only a
+      // passing one (too many open files, interrupted, busy) is pending. A later call judges again either way.
+      return e && TRANSIENT_OPEN.has(e.code) ? partial() : NEVER;
+    }
     const st = fstatSync(fd);
-    if (!st.isFile() || st.size > TRANSCRIPT_CAP_BYTES) return null;
-    const out = { birth: st.birthtimeMs > 0 ? st.birthtimeMs : st.ctimeMs, birthOk: st.birthtimeMs > 0 && st.birthtimeMs !== st.ctimeMs, own: false, ids: new Set(), linked: false, cut: false };
+    if (!st.isFile() || st.size > TRANSCRIPT_CAP_BYTES) return NEVER;
+    const sp = scanStatePath(tp);
+    const saved = loadScanState(sp, fd, st, ownId);
+    const out = {
+      status: "done",
+      birth: st.birthtimeMs > 0 ? st.birthtimeMs : st.ctimeMs,
+      birthOk: st.birthtimeMs > 0 && st.birthtimeMs !== st.ctimeMs,
+      own: saved ? saved.own : false,
+      ids: new Set(saved ? saved.ids : []),
+      linked: saved ? saved.linked : false,
+      cos: saved ? saved.cos : false,
+      foreign: saved ? saved.foreign : false,
+      launch: new Set(saved && Array.isArray(saved.launch) ? saved.launch.filter((x) => saved.ids.includes(x)) : []),
+      cut: false,
+    };
+    // Issue 2103: whether a user or assistant line of the transcript's own id has been read (a state without it falls back to own).
+    let chat = saved ? saved.chat : false;
     const stale = Date.now() - st.mtimeMs >= STALE_TAIL_MS;
-    let parsed = 0;
-    const other = (id, link) => {
+    let parsed = saved ? saved.parsed : 0;
+    const other = (id, link, viaLaunch = false) => {
       if (typeof id !== "string" || id === ownId) return;
+      // Issue 2103 (D4): an id named only by launch entries stays in launch; any other way of naming it takes it out.
+      if (viaLaunch) {
+        if (!out.ids.has(id)) out.launch.add(id);
+      } else out.launch.delete(id);
       out.ids.add(id);
       if (link) out.linked = true;
     };
@@ -1456,35 +1690,83 @@ function scanTranscript(tp, ownId, strict = false) {
       else other(o.sessionId, false);
       other(o.requestSessionId, true);
       if (o.type === "derived-from" && Array.isArray(o.sessions)) {
-        for (const d of o.sessions) if (d && typeof d === "object" && d.via !== "subprocess") other(d.id, true);
+        for (const d of o.sessions) {
+          if (d && typeof d === "object" && d.via !== "subprocess") {
+            // Issue 2103 (HSR B1b, F6): only a launch of type "unknown" is D4's, and it is no link line (it can't make the transcript linked).
+            const l = d.via === "launch" && d.type === "unknown";
+            other(d.id, !l, l);
+          }
+        }
       }
+      // Issue 2103 (D1, D3): Chief of Staff activity anywhere, and whether a summary comes before the first own chat line.
+      if (!out.cos && cosActivity(o)) out.cos = true;
+      // Issue 2103 (HSR C2): Claude Code's continuation preamble in a user line is a summary line too, so the rule fails closed.
+      // Issue 2103 (HSR C3): only a real own line (not isMeta, not a compact summary) is chat.
+      if (o.type === "summary" || o.isCompactSummary === true || (o.type === "system" && o.subtype === "compact_boundary") || continuationLine(o)) {
+        if (!chat) out.foreign = true;
+      } else if (o.sessionId === ownId && (o.type === "user" || o.type === "assistant") && o.isMeta !== true) chat = true;
     };
     const buf = Buffer.allocUnsafe(1 << 20);
-    const decoder = new StringDecoder("utf8");
-    // The start of a line whose newline hasn't come yet, in pieces, so a long line is joined only once.
-    let partial = [];
-    let pos = 0;
+    const from = saved ? saved.offset : 0;
+    // pos: the next byte to read. done: the byte just after the last whole line taken.
+    let pos = from;
+    let done = from;
+    // The bytes of a line whose newline hasn't come yet, in pieces, so a long line is joined only once.
+    let pieces = [];
+    let stopped = false;
+    const budgetAtStart = scanBudget;
     for (;;) {
       // The deadline is checked per chunk, so a huge or slow file can't hold the hook past it.
-      if (timeLeft() <= 0) return null;
-      const n = readSync(fd, buf, 0, buf.length, pos);
+      if (timeLeft() <= 0) {
+        stopped = true;
+        break;
+      }
+      // Issue 2042 (D2): out of budget, a scan stops at its last whole line. One that began with budget left and
+      // has no whole line yet may finish its first line, in small reads, so a line across the budget's end is
+      // still read; a line longer than the whole budget can never be read, and the file can't be judged.
+      const over = scanBudget <= 0;
+      if (over && (done > from || budgetAtStart <= 0)) {
+        if (pos >= fstatSync(fd).size) break;
+        stopped = true;
+        break;
+      }
+      if (done === from && pos - from >= SCAN_BUDGET_BYTES) return NEVER;
+      const n = readSync(fd, buf, 0, over ? 64 * 1024 : Math.min(buf.length, scanBudget), pos);
       if (n === 0) break;
       pos += n;
+      scanBudget -= n;
       // A file that grew past the cap while being read is caught here.
-      if (pos > TRANSCRIPT_CAP_BYTES) return null;
-      const text = decoder.write(buf.subarray(0, n));
-      const nl = text.lastIndexOf("\n");
+      if (pos > TRANSCRIPT_CAP_BYTES) return NEVER;
+      const chunk = buf.subarray(0, n);
+      const nl = chunk.lastIndexOf(0x0a);
       if (nl < 0) {
-        partial.push(text);
+        pieces.push(Buffer.from(chunk));
         continue;
       }
-      partial.push(text.slice(0, nl));
-      const lines = partial.join("").split("\n");
-      partial = [text.slice(nl + 1)];
-      for (const line of lines) take(line);
+      // A newline byte is never inside a UTF-8 sequence, so these lines decode whole.
+      pieces.push(chunk.subarray(0, nl));
+      const text = (pieces.length === 1 ? pieces[0] : Buffer.concat(pieces)).toString("utf8");
+      for (const line of text.split("\n")) take(line);
+      done = pos - n + nl + 1;
+      pieces = nl + 1 < n ? [Buffer.from(chunk.subarray(nl + 1))] : [];
     }
+    // The state as of the last whole line, taken before any unterminated last line.
+    const state = { v: 2, self: ownId, dev: st.dev, ino: st.ino, birth: st.birthtimeMs, offset: done, ids: [...out.ids], linked: out.linked, own: out.own, cos: out.cos, foreign: out.foreign, chat, launch: [...out.launch], parsed, head: "", tail: "" };
+    // Issue 2042 round 2 (FU2): the state carries the hashes of the bytes it was taken from; without them it is not saved.
+    const keep = () => {
+      const hs = scanSaves ? rangeHashes(fd, done) : null;
+      if (hs === null) return;
+      state.head = hs.head;
+      state.tail = hs.tail;
+      saveScanState(sp, state);
+    };
+    if (stopped) {
+      if (done > from) keep();
+      return partial(out.ids, out.own, out.linked, out.cos);
+    }
+    if (done > from && (saved || done >= SCAN_STATE_MIN_BYTES)) keep();
     if (strict) {
-      let tail = partial.join("") + decoder.end();
+      let tail = Buffer.concat(pieces).toString("utf8");
       if (tail.endsWith("\r")) tail = tail.slice(0, -1);
       if (tail.trim() !== "") {
         let whole = false;
@@ -1498,9 +1780,9 @@ function scanTranscript(tp, ownId, strict = false) {
         else if (!stale) out.cut = true;
       }
     }
-    return parsed > 0 || out.cut ? out : null;
+    return parsed > 0 || out.cut ? out : NEVER;
   } catch {
-    return null;
+    return partial();
   } finally {
     if (fd !== null) {
       try {
@@ -1513,47 +1795,208 @@ function scanTranscript(tp, ownId, strict = false) {
 }
 
 /**
- * Where the sessions a transcript names stand (C4): "tainted" as soon as one is, else "pending" when one
- * can't be judged, else "untainted". `walk` is shared by one judgement: the verdicts so far and the
- * number of ancestor transcripts read.
+ * Where the sessions a transcript names stand (C4): "tainted" as soon as one is, else "pending" when one can
+ * still be judged by waiting, else "unjudgeable" when one never can (Issue 2042 D3), else "untainted".
+ * `walk` is shared by one judgement: the verdicts so far and the number of ancestor transcripts read.
  */
-function judgeNamed(ids, dir, depth, walk) {
-  let pending = false;
+function judgeNamed(ids, dir, depth, walk, launch = NO_IDS) {
+  // Issue 2042 round 3: the cheap lookups come first, for every id, before any is read or swept for: a record
+  // anywhere wins at once (and stays first, as ancestorState also checks it), a cos-checked entry settles that id.
+  const open = [];
   for (const id of ids) {
-    const st = ancestorState(id, dir, depth, walk);
+    if (walk.known.has(id)) {
+      if (walk.known.get(id) === "tainted") return "tainted";
+      continue;
+    }
+    const look = lookUp(id);
+    if (look.found || look.failed) return settle(walk, id, "tainted");
+    if (there(checkedPath(id))) settle(walk, id, "untainted");
+    else open.push(id);
+  }
+  // Then the ids with a file beside the caller's, and only then those a sweep of the other project folders must find.
+  const near = open.filter((id) => usableId(id) && there(join(dir, `${id}.jsonl`)));
+  const far = open.filter((id) => !near.includes(id));
+  let pending = false;
+  let never = false;
+  for (const id of [...near, ...far]) {
+    const st = ancestorState(id, dir, depth, walk, launch.has(id));
     if (st === "tainted") return "tainted";
     if (st === "pending") pending = true;
+    else if (st === "unjudgeable") never = true;
   }
-  return pending ? "pending" : "untainted";
+  return pending ? "pending" : never ? "unjudgeable" : "untainted";
+}
+
+/**
+ * Issue 2042 (D1): the list of project folders, beside the caller's, an ancestor's transcript is looked for in:
+ * the immediate subfolders of the projects root, at most PROJECT_DIRS_MAX of them, the caller's own left out
+ * (it was looked in first). "late" when the deadline came first. Listed once per judgement (`walk`).
+ * Issue 2103 (HSR B1a): `walk.projPartial` is set when the listing failed or stopped with entries left.
+ */
+function projectDirs(root, own, walk) {
+  if (walk.projDirs !== undefined) return walk.projDirs;
+  const names = [];
+  let d = null;
+  let seen = 0;
+  try {
+    d = opendirSync(root);
+    let e = d.readSync();
+    for (; e !== null && seen < PROJECT_DIRS_MAX; e = d.readSync()) {
+      if (timeLeft() <= 0) return (walk.projDirs = "late");
+      if (!e.isDirectory()) continue;
+      seen++;
+      if (e.name !== own) names.push(e.name);
+    }
+    // Issue 2103 (HSR B1a): the loop stopped on an entry it did not take: the listing is not complete.
+    if (e !== null) walk.projPartial = true;
+  } catch {
+    /* a root that can't be listed holds nothing more */
+    // Issue 2103 (HSR B1a): for a launch id (D4) a listing that failed is not "found nowhere".
+    walk.projPartial = true;
+  } finally {
+    if (d !== null) {
+      try {
+        d.closeSync();
+      } catch {
+        /* closed */
+      }
+    }
+  }
+  return (walk.projDirs = names);
+}
+
+/**
+ * Issue 2042 (D1, round 2): where an ancestor's transcripts are.
+ *   - <dir>/<id>.jsonl beside the caller's, when it is there at all: [it] when it is a regular file (through a
+ *     link too), else "never" (a folder, a FIFO, a link to one): the lookup does not move on (FU6);
+ *   - else every <root>/<folder>/<id>.jsonl that is a regular file, in the project folders projectDirs lists
+ *     (FU1: every copy is judged, and the worst counts); "never" when there is none.
+ * A regular <id>.jsonl beside the caller's file wins: the sibling copies are not checked then (an accepted
+ * trade-off, Issue 2042 HSR FU3). Issue 2042 round 3: the sweep spends at most SWEEP_LSTAT_MAX lstat calls per
+ * judgement across every id; one it cuts short is { paths, cut: true } (the copies found so far, and the rest
+ * unjudgeable), or "cut" with none found. "late" when the deadline came first. The id is a usableId, so no other
+ * path is ever built. Issue 2042 round 4: once one id's full sweep finds no copy anywhere, the judgement can no
+ * longer be untainted (and every id's record was looked up first), so later sweeps are skipped: "cut", no lstat spent
+ * (Issue 2103 D4: except for a desktop launch id, which can still be untainted). A full sweep that finds nothing is "nowhere".
+ */
+function transcriptsOf(id, dir, walk, launch = false) {
+  const near = join(dir, `${id}.jsonl`);
+  let nearThere = true;
+  try {
+    lstatSync(near);
+  } catch (e) {
+    nearThere = false;
+    if (!e || (e.code !== "ENOENT" && e.code !== "ENOTDIR")) return "never";
+  }
+  if (nearThere) {
+    try {
+      return statSync(near).isFile() ? { paths: [near], cut: false } : "never";
+    } catch {
+      return "never";
+    }
+  }
+  // Issue 2103 (D4): a desktop launch id is still swept after another id was found nowhere, since it can still be untainted.
+  if (walk.sweepDead && !launch) return "cut";
+  const root = dirname(dir);
+  const dirs = projectDirs(root, basename(dir), walk);
+  if (dirs === "late") return "late";
+  const found = [];
+  for (const name of dirs) {
+    if (timeLeft() <= 0) return "late";
+    if (sweepLeft <= 0) return found.length > 0 ? { paths: found, cut: true } : "cut";
+    sweepLeft--;
+    const p = join(root, name, `${id}.jsonl`);
+    try {
+      if (lstatSync(p).isFile()) found.push(p);
+    } catch {
+      /* not there */
+    }
+  }
+  if (found.length > 0) return { paths: found, cut: false };
+  // Issue 2103 (HSR B1a): a launch id counts as found nowhere only after a COMPLETE listing.
+  if (launch && walk.projPartial) return "cut";
+  // Issue 2042 round 4: found nowhere after a full sweep; the rest of this judgement's sweeps are skipped.
+  if (!launch) walk.sweepDead = true;
+  // Issue 2103 (D4): "nowhere" is "never" after a full sweep, told apart from a path that is not a regular file.
+  return "nowhere";
+}
+
+/** The worse of two ancestor states (Issue 2042 D3): tainted > pending > unjudgeable > untainted. */
+const RANK = { untainted: 0, unjudgeable: 1, pending: 2, tainted: 3 };
+const worse = (a, b) => (RANK[b] > RANK[a] ? b : a);
+
+/** One copy of an ancestor's transcript, judged down its own ancestors (C4, Issue 2042 D3). */
+function judgeCopy(tp, id, dir, depth, walk) {
+  const scan = scanTranscript(tp, id, walk.strict);
+  if (scan.status === "never") return "unjudgeable";
+  // Issue 2103 (D2): an ancestor that did Chief of Staff work taints, whether it was read to its end or not.
+  if (scan.cos) return "tainted";
+  if (scan.status === "partial") return judgeNamed(scan.ids, dir, depth + 1, walk, scan.launch) === "tainted" ? "tainted" : "pending";
+  if (scan.cut) return "pending";
+  const st = judgeNamed(scan.ids, dir, depth + 1, walk, scan.launch);
+  if (st !== "untainted" || scan.linked) return st;
+  if (Date.now() - scan.birth < SETTLE_MS) return "pending";
+  // Issue 2103 (D3): the birth rule is only for a transcript that carries another session's summary.
+  if (!scan.foreign) return "untainted";
+  const born = bornBefore(scan, walk);
+  return born === true ? "untainted" : born === false ? "unjudgeable" : "pending";
 }
 
 /**
  * One ancestor's state (C4), in this order:
  *   - a record in either folder, or a lstat of a record path that fails: "tainted";
  *   - its cos-checked entry: "untainted", and that branch stops;
- *   - else its own transcript, <dir>/<id>.jsonl beside the caller's, judged the same way down its own
- *     ancestors, at most 8 deep and 64 transcripts in all. A missing or unreadable transcript, an id that
- *     can't name a file, a blown limit or the deadline: "pending". A transcript with no link line is
- *     untainted only when nothing it names is tainted or unknown and it passes the birth rule (bornBefore):
- *     a fork's link lines may still be to come (E4), or it may be a fork by an older Claude Code that writes
- *     none (F1). Otherwise it is "pending".
+ *   - an id that can't name a file, or a blown limit (at most 8 deep and 64 transcripts in all):
+ *     "unjudgeable" (Issue 2042 D3);
+ *   - else its own transcript, beside the caller's or in other project folders (Issue 2042 D1), judged the
+ *     same way down its own ancestors. Found nowhere, not a regular file beside the caller's, or one that can
+ *     never be judged: "unjudgeable". Still being read (the budget or the deadline), or a cut last line:
+ *     "pending", unless what was read already names a tainted session. A transcript with no link line is
+ *     untainted only when nothing it names is tainted or unknown and it passes the birth rule (bornBefore): a
+ *     fork's link lines may still be to come (E4), or it may be a fork by an older Claude Code that writes none
+ *     (F1). Under 3 seconds old it is "pending". Issue 2103 (D3): the birth rule now applies only to a
+ *     transcript that begins with another session's summary (`foreign`); settled and failing it, that one is
+ *     "unjudgeable". Any other settled, read-to-the-end transcript with no Chief of Staff activity (cosActivity,
+ *     D1) and nothing tainted above it is untainted, whenever it was born. One with activity is "tainted" (D2).
+ *   - Issue 2042 round 2 (FU1): when there are copies in several project folders, every one is judged, each
+ *     counting against the 64-file limit, the budget and the deadline, and the worst counts; only tainted stops
+ *     early. A copy the limit or the deadline leaves unjudged makes the answer no better than pending.
  * A session met again while it is still being judged (a cycle) adds nothing.
  */
-function ancestorState(id, dir, depth, walk) {
+function ancestorState(id, dir, depth, walk, launch = false) {
   if (walk.known.has(id)) return walk.known.get(id);
   const look = lookUp(id);
   if (look.found || look.failed) return settle(walk, id, "tainted");
   if (there(checkedPath(id))) return settle(walk, id, "untainted");
-  if (!usableId(id) || depth > ANCESTOR_DEPTH || walk.files >= ANCESTOR_FILES || timeLeft() <= 0) return "pending";
-  walk.files++;
+  if (!usableId(id) || depth > ANCESTOR_DEPTH || walk.files >= ANCESTOR_FILES) return "unjudgeable";
+  if (timeLeft() <= 0) return "pending";
+  const tps = transcriptsOf(id, dir, walk, launch);
+  if (tps === "late") return "pending";
+  // Issue 2103 (D4): a desktop launch id (type "unknown", Issue 2103 HSR F6) with no record, no cos-checked entry and no
+  // transcript anywhere after a full sweep has no context to pass on: untainted. Not kept in walk.known, since
+  // another path may name the same id as a Claude Code session.
+  if (tps === "nowhere") return launch ? "untainted" : "unjudgeable";
+  // Issue 2042 round 3: a sweep the lstat cap cut short is deterministic, so what it left unfound is unjudgeable, never cached.
+  if (tps === "never" || tps === "cut") return "unjudgeable";
   // Marked untainted while its own ancestors are judged, so a cycle back to it adds nothing.
   walk.known.set(id, "untainted");
-  const scan = scanTranscript(join(dir, `${id}.jsonl`), id, walk.strict);
-  let st = scan === null || scan.cut ? "pending" : judgeNamed(scan.ids, dir, depth + 1, walk);
-  if (st === "untainted" && !scan.linked && (Date.now() - scan.birth < SETTLE_MS || !bornBefore(scan, walk))) st = "pending";
-  // A pending answer is not kept: another path to the same session may still judge it.
-  if (st === "pending") walk.known.delete(id);
-  else walk.known.set(id, st);
+  let st = tps.cut ? "unjudgeable" : "untainted";
+  for (let i = 0; i < tps.paths.length && st !== "tainted"; i++) {
+    if (walk.files >= ANCESTOR_FILES) {
+      // The rest are over the file limit, which waiting can't change: never the best so far.
+      st = worse(st, "unjudgeable");
+      break;
+    }
+    if (timeLeft() <= 0) {
+      st = worse(st, "pending");
+      break;
+    }
+    walk.files++;
+    st = worse(st, judgeCopy(tps.paths[i], id, dir, depth, walk));
+  }
+  // Only a settled answer is kept: another path to the same session may still judge it.
+  if (st === "tainted" || st === "untainted") walk.known.set(id, st);
+  else walk.known.delete(id);
   return st;
 }
 
@@ -1586,7 +2029,7 @@ function writeChecked(sid) {
  * When the machine's first Chief of Staff record was made (F1): the earliest of every record's mtime (and its
  * birthtime, which a touch on a later start doesn't move), in cos-sessions and the older cos-taint. Infinity
  * when there is none; null when it can't be told (a folder that can't be listed, an entry that can't be
- * looked at, the deadline). Only times are read, never content.
+ * looked at); "late" when the deadline came first (Issue 2042: that one may pass). Only times are read, never content.
  */
 function oldestRecordMs() {
   let oldest = Infinity;
@@ -1594,7 +2037,7 @@ function oldestRecordMs() {
     const names = listing(dir);
     if (names === null) return null;
     for (const n of names) {
-      if (timeLeft() <= 0) return null;
+      if (timeLeft() <= 0) return "late";
       try {
         const st = lstatSync(join(dir, n));
         oldest = Math.min(oldest, st.mtimeMs);
@@ -1608,61 +2051,91 @@ function oldestRecordMs() {
 }
 
 /**
- * The birth rule (F1 to F3): a transcript with no link line, whose session has no cos-checked entry, counts as
- * untainted only when it was born strictly before the machine's first record. A fork of a tainted session is
- * always born after that session's record, and every session started since the first record got its
- * cos-checked entry at startup (C1), so what is left after it (a fork by a Claude Code that writes no link
- * line, a startup whose entry couldn't be written) can't be traced. A birthtime that can't be trusted (zero,
+ * The birth rule (F1 to F3), Issue 2103 (D3): a transcript with no link line that begins with another session's
+ * summary (`foreign`, a compact continuation into a new id), whose session has no cos-checked entry, counts as
+ * untainted only when it was born strictly before the machine's first record. Such a summary has no tool_use
+ * and may name no id, so the content scan can't judge it. Every other transcript is judged by what its lines
+ * show (cosActivity) and the sessions they name, not by when it was born. A birthtime that can't be trusted (zero,
  * or the ctime on a filesystem without one) never passes, nor does a first record that can't be told. With no
  * record at all, nothing can be inherited, so it passes. Worked out once per judgement (`walk`).
+ * Issue 2042 (D3): true when it passes, false when it fails for good, null when the deadline came first.
  */
 function bornBefore(scan, walk) {
   if (walk.oldest === undefined) walk.oldest = oldestRecordMs();
+  if (walk.oldest === "late") return null;
   if (walk.oldest === Infinity) return true;
   return walk.oldest !== null && scan.birthOk && scan.birth < walk.oldest;
 }
 
 /**
- * Judge where a session with no record came from (C3 to C6, E3, E4, F1 to F7): "tainted", "untainted" or "pending".
- * Untainted needs a readable transcript with a line of its own, no ancestor that is tainted or can't be
+ * Judge where a session with no record came from (C3 to C6, E3, E4, F1 to F7): "tainted", "untainted",
+ * "pending" or "unjudgeable" (Issue 2042 D3: tainted > pending > unjudgeable > untainted).
+ * Untainted needs a transcript read to its end with a line of its own, no ancestor that is tainted or can't be
  * judged, and either a link line (C3 i) or a file whose birthtime is at least 3 seconds old (C3 ii).
- *   - A (ii) verdict also needs the birth rule (bornBefore, F1): an older Claude Code writes no link line at
- *     all, so an unlinked session born after the first record can't be told from such a fork, and is pending.
- *     No version is read here: the version gate is the start Read's alone.
+ *   - Issue 2103 (D2): a transcript with Chief of Staff activity (cosActivity), the caller's own or, through
+ *     judgeCopy, an ancestor's, is "tainted" at once, done or partial, and writes the record as an inherited taint.
+ *   - A (ii) verdict needs the birth rule (bornBefore, F1) only when the transcript begins with another
+ *     session's summary (`foreign`, Issue 2103 D3); settled and failing it, that is "unjudgeable". Any other
+ *     unlinked transcript is judged by its content. No version is read here: the version gate is the start Read's alone.
  *   - A younger file with no link line may be a fork whose link lines haven't been written yet, so this
  *     waits until it is 3 seconds old and reads it once more; when the deadline leaves no room, it is pending.
  *   - On a tool call an unterminated last line is never left out (E3): one that isn't a whole JSON object
  *     yet is read once more a moment later, and is pending if it still isn't.
+ *   - A transcript the budget or the deadline stopped is pending, with its place saved (Issue 2042 D2), unless
+ *     what was read so far already names a tainted session. No transcript, a missing one, one that can never
+ *     be read, or no line of its own once read to the end: "unjudgeable".
  * Tainted writes the session's record ("inherited": true, no cap). On a tool call (`onToolCall`), untainted
  * writes the session's cos-checked entry, but a (ii) verdict only once the transcript is a minute old
  * (E3): a fork's link line can land late, and a remembered verdict skips every later check. When that
  * entry can't be written the answer is "unwritable" (G1): the member is told to fix the folder rather than
- * being judged again on every call. Pending writes nothing.
+ * being judged again on every call. Pending and unjudgeable write nothing.
  */
 async function judgeLineage(sid, tp, onToolCall) {
   const judge = () => {
     let scan = scanTranscript(tp, sid, onToolCall);
-    if (scan !== null && scan.cut && timeLeft() > 800) {
+    if (scan.status === "done" && scan.cut && timeLeft() > 800) {
       sleepMs(300);
       scan = scanTranscript(tp, sid, onToolCall);
     }
-    if (scan === null || scan.cut || !scan.own) return { st: "pending", scan };
-    // A fresh walk for each read of the transcript; the first record's time is looked up once.
-    walk = { known: new Map(), files: 0, strict: onToolCall, oldest: walk.oldest };
-    return { st: judgeNamed(scan.ids, dirname(tp), 1, walk), scan };
+    // A fresh walk for each read of the transcript; the first record's time and the project folders are looked up once.
+    walk = { known: new Map(), files: 0, strict: onToolCall, oldest: walk.oldest, projDirs: walk.projDirs, projPartial: walk.projPartial };
+    if (scan.status === "never") return { st: "unjudgeable", scan };
+    // Issue 2103 (D2): Chief of Staff activity in the caller's own transcript, read to its end or not, is tainted.
+    if (scan.cos) return { st: "tainted", scan };
+    if (scan.status === "partial") {
+      // Issue 2042 (D2): what was read so far may already name a tainted session; anything else waits for the rest.
+      const st = scan.own ? judgeNamed(scan.ids, dirname(tp), 1, walk, scan.launch) : "pending";
+      return { st: st === "tainted" ? "tainted" : "pending", scan };
+    }
+    if (scan.cut) return { st: "pending", scan };
+    if (!scan.own) return { st: "unjudgeable", scan };
+    return { st: judgeNamed(scan.ids, dirname(tp), 1, walk, scan.launch), scan };
   };
-  let walk = { known: new Map(), files: 0, strict: onToolCall, oldest: undefined };
+  let walk = { known: new Map(), files: 0, strict: onToolCall, oldest: undefined, projDirs: undefined };
   const ageOf = (r) => Date.now() - r.scan.birth;
+  // The birth rule, once the file is settled: pending while it is young or the deadline came first.
+  // Issue 2103 (D3): it applies only to a transcript that begins with another session's summary.
+  const birthVerdict = (r) => {
+    if (!r.scan.foreign) return "untainted";
+    const born = bornBefore(r.scan, walk);
+    if (born === true) return "untainted";
+    return born === false && ageOf(r) >= SETTLE_MS ? "unjudgeable" : "pending";
+  };
   let r = judge();
   if (r.st === "untainted" && !r.scan.linked) {
-    if (!bornBefore(r.scan, walk)) return "pending";
+    const b = birthVerdict(r);
+    if (b !== "untainted") return b;
     if (ageOf(r) < SETTLE_MS) {
       const wait = SETTLE_MS - ageOf(r);
       // Room is kept for the second read; a birthtime in the future can never be waited out.
       if (wait > timeLeft() - 250) return "pending";
       sleepMs(wait + 50);
       r = judge();
-      if (r.st === "untainted" && !r.scan.linked && (ageOf(r) < SETTLE_MS || !bornBefore(r.scan, walk))) return "pending";
+      if (r.st === "untainted" && !r.scan.linked) {
+        if (ageOf(r) < SETTLE_MS) return "pending";
+        const b2 = birthVerdict(r);
+        if (b2 !== "untainted") return b2;
+      }
     }
   }
   if (r.st === "tainted") {
@@ -1673,6 +2146,8 @@ async function judgeLineage(sid, tp, onToolCall) {
     }
   } else if (r.st === "untainted" && onToolCall && (r.scan.linked || ageOf(r) >= REMEMBER_AFTER_MS)) {
     if (writeChecked(sid) === "failed") return "unwritable";
+    // Issue 2042 (D2): a session with its cos-checked entry is never scanned again.
+    dropScanState(tp);
   }
   return r.st;
 }
@@ -1697,6 +2172,7 @@ async function lineage() {
   if (event.source === "startup" || event.source === "clear") return;
   const look = lookUp(sid);
   if (look.found || look.failed || there(checkedPath(sid)) || !anyRecord()) return;
+  scanSaves = false;
   await judgeLineage(sid, event.transcript_path, false);
 }
 
