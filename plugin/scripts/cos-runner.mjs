@@ -45,13 +45,14 @@ const BOARD_PATH = "/dashboard/chief-of-staff";
 const CANARY_REASON = "BuildPartner.ai guard canary: the check ran.";
 const COOKIE = "bp_runner";
 
-// The member's read tools only. The mcp__ patterns name a connector by its usual id and a read verb: nothing here can send, post or change.
+// The member's read tools only, by exact name on the claude.ai connectors. A permission rule cannot glob inside a tool name, so a pattern like mcp__*Gmail__search_* matches nothing and headless runs deny every connector call. Nothing here can send, post or change.
 const ALLOWED_TOOLS = [
-  "mcp__*Gmail__search_*", "mcp__*Gmail__read_*", "mcp__*Gmail__get_*", "mcp__*Gmail__list_*",
-  "mcp__*Calendar__list_*", "mcp__*Calendar__get_*", "mcp__*Calendar__search_*",
-  "mcp__*Slack__search_*", "mcp__*Slack__read_*", "mcp__*Slack__get_*", "mcp__*Slack__list_*",
-  "mcp__*Drive__search_*", "mcp__*Drive__read_*", "mcp__*Drive__get_*", "mcp__*Drive__list_*",
-  "mcp__*Notion__search*", "mcp__*Notion__fetch*", "mcp__*Notion__get-*", "mcp__*Notion__query-*",
+  "mcp__claude_ai_Gmail__search_threads", "mcp__claude_ai_Gmail__get_thread", "mcp__claude_ai_Gmail__get_message", "mcp__claude_ai_Gmail__list_labels", "mcp__claude_ai_Gmail__list_drafts", "mcp__claude_ai_Gmail__get_draft",
+  "mcp__claude_ai_Google_Calendar__list_events", "mcp__claude_ai_Google_Calendar__get_event", "mcp__claude_ai_Google_Calendar__search_events", "mcp__claude_ai_Google_Calendar__list_calendars",
+  "mcp__claude_ai_Slack__slack_search_public", "mcp__claude_ai_Slack__slack_search_public_and_private", "mcp__claude_ai_Slack__slack_read_channel", "mcp__claude_ai_Slack__slack_read_thread", "mcp__claude_ai_Slack__slack_read_user_profile", "mcp__claude_ai_Slack__slack_search_users", "mcp__claude_ai_Slack__slack_search_channels",
+  "mcp__claude_ai_Google_Drive__search_files", "mcp__claude_ai_Google_Drive__read_file_content", "mcp__claude_ai_Google_Drive__get_file_metadata", "mcp__claude_ai_Google_Drive__list_recent_files",
+  "mcp__claude_ai_Notion__notion-search", "mcp__claude_ai_Notion__notion-fetch", "mcp__claude_ai_Notion__notion-query-data-sources", "mcp__claude_ai_Notion__notion-get-comments", "mcp__claude_ai_Notion__notion-get-users",
+  "mcp__claude_ai_Granola__search_meetings", "mcp__claude_ai_Granola__get_meetings", "mcp__claude_ai_Granola__get_meeting_transcript", "mcp__claude_ai_Granola__search_transcripts",
 ];
 const DENIED_TOOLS = ["Bash", "Write", "Edit", "MultiEdit", "NotebookEdit", "WebFetch", "WebSearch", "Read", "Grep", "Glob"];
 // Issue 2128 (Amendment 2, R5b): the guard lets a tainted session use the BuildPartner.ai feed tools, so the run denies all five servers outright.
