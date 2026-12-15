@@ -100,16 +100,22 @@ born() {
   return 0
 }
 
+check() {
+  printf '%s' "$INPUT" | sh "$ROOT/bin/bp-node" "$ROOT/hooks/cos-guard.mjs" lineage >/dev/null 2>&1
+  exit 0
+}
+
+# Issue 2124 (G2): BP_COS_TAINT set to anything but empty means this session is
+# tainted by its environment, whatever its source: Node writes its permanent
+# record (startup and clear included). Add only: unset or empty changes nothing
+# below, byte for byte.
+[ -n "${BP_COS_TAINT:-}" ] && check
+
 KEYS=$(printf '%s' "$INPUT" | tr '\r\n\t' '   ' | grep -o '"source" *:' | wc -l | tr -d ' ')
 VALS=$(printf '%s' "$INPUT" | tr '\r\n\t' '   ' | grep -o '"source" *: *"[a-z]*"' | sed 's/^"source" *: *"//; s/"$//' | sort -u)
 case $KEYS:$VALS in
   1:startup|1:clear) born; exit 0 ;;
 esac
-
-check() {
-  printf '%s' "$INPUT" | sh "$ROOT/bin/bp-node" "$ROOT/hooks/cos-guard.mjs" lineage >/dev/null 2>&1
-  exit 0
-}
 
 [ -n "${HOME:-}" ] || check
 

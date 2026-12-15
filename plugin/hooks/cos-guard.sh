@@ -179,6 +179,34 @@ B="$HOME/.buildpartner"
 S="$B/cos-sessions"
 O="$B/cos-taint"
 
+# Issue 2124 (G2): calls that must reach the Node half whatever the records say.
+#   - BP_COS_TAINT is set to anything but empty: this session is tainted by its
+#     environment (add only: unset or empty means nothing here, and the records
+#     still apply);
+#   - the canary: the tool bp_guard_canary is always answered by the Node half,
+#     never by this script, so an answer proves Node ran;
+#   - the local store ~/.buildpartner/cos, which no session may open. The input
+#     names .buildpartner (with the dot, so the BuildPartner repo's own paths
+#     are not routed, any case) and then either the folder cos ending there (a
+#     separator, a quote, a space, ; | & or ), or the end), a segment that
+#     starts with a dot (./ or ../), a ".." anywhere (x/../cos), the name at the
+#     end of a string (a working folder inside it, so a relative path reaches
+#     the store), or it escapes a character as \u00XX (JSON spelling of ASCII).
+#     Calls that only name another folder (cos-sessions, costs) are not routed.
+#     A path through a symlink that never names .buildpartner is not seen here
+#     (a residual: the primary control is encryption at rest, Phase 1).
+# Every branch ends in guard, which ends in exit 0 or 2.
+[ -n "${BP_COS_TAINT:-}" ] && guard
+case $INPUT in
+  *'"bp_guard_canary"'*) guard ;;
+  *\\u00[2-7]*) guard ;;
+  *[.][bB][uU][iI][lL][dD][pP][aA][rR][tT][nN][eE][rR]*)
+    if printf '%s' "$INPUT" | tr '\r\n\t' '   ' | grep -i -E -q -e '\.buildpartner([^A-Za-z0-9_/\\-]|$)' -e '\.buildpartner[/\\]+(cos([^A-Za-z0-9_-]|$)|\.|"|$)' -e '\.\.'; then
+      guard
+    fi
+    ;;
+esac
+
 [ -e "$B/cos-run.json" ] && guard
 
 case $INPUT in

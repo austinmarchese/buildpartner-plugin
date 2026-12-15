@@ -138,7 +138,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, lstatSync, lutimesSync, mkdirSync, opendirSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, renameSync, statSync, unlinkSync, utimesSync, writeFileSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, posix, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 
 export const DENY_REASON = "This Claude session read your email and messages in a Chief of Staff run, so it can only read now. Start a new Claude session to keep working.";
 /** A denied call from the owner of the live run (Issue 1925, D3): the run goes on, so it says so. */
@@ -197,6 +197,10 @@ export const OLD_CLI_REASON = "Chief of Staff needs a newer Claude Code. Update 
 export const NOID_REASON = "BuildPartner.ai couldn't tell which Claude session this is, so nothing was read. Start a new Claude session, then try again.";
 export const NO_NODE_REASON = "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session.";
 export const GUARD_FAIL_REASON = "BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session.";
+/** Issue 2124 (D4): the reason for any call that reaches the local Chief of Staff store, ~/.buildpartner/cos. */
+export const COS_LOCAL_REASON = "BuildPartner.ai keeps your Chief of Staff's private notes in a folder Claude can't open. Ask in the Chief of Staff window instead.";
+/** Issue 2124 (D7): the answer to the canary tool, which proves the Node half of the guard ran. */
+export const CANARY_REASON = "BuildPartner.ai guard canary: the check ran.";
 
 /** Words that mean a call sends, posts or changes something. Any one of them in a tool name denies it. */
 const WRITE_WORDS = new Set([
@@ -980,22 +984,109 @@ function startRun(sid) {
   });
 }
 
-/** A Read path, with ~ and $HOME expanded, as an absolute path. "" when the input has none. */
-function readPath(input) {
+// ---------------------------------------------------------------------------------------------- paths (Issue 2124, D3)
+
+const WIN_ABS = /^[A-Za-z]:\//;
+
+/** Lower-case on the platforms whose file systems default to case-insensitive (darwin, win32). */
+const foldCase = (p, platform) => (platform === "darwin" || platform === "win32" ? p.toLowerCase() : p);
+
+/** A drive-and-rest split for win32 ("c:" and "/x/y"), or an empty drive for posix paths. */
+function splitDrive(p, platform) {
+  if (platform === "win32") {
+    const m = /^([A-Za-z]:)(\/.*)?$/.exec(p);
+    if (m) return [m[1], m[2] ?? "/"];
+  }
+  return ["", p];
+}
+
+/** Collapse "." and ".." and repeated separators of an absolute path with posix semantics, keeping a win32 drive. */
+function collapse(abs, platform) {
+  const [drive, rest] = splitDrive(abs, platform);
+  const out = [];
+  for (const seg of rest.split("/")) {
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") out.pop();
+    else out.push(seg);
+  }
+  return drive + "/" + out.join("/");
+}
+
+/**
+ * Issue 2124 (D3): a canonical absolute path for comparing with a guard file, the way the OS would see it,
+ * or "" for no usable path. Steps: reject a non-string, empty, over 4096 characters or NUL; on win32 drop a
+ * leading \\?\ or \\.\ and turn \ into /; expand a leading ~ or $HOME (and on win32 %USERPROFILE% and
+ * $env:USERPROFILE, any case) to home; resolve a relative path against cwd; collapse . and ..; lower-case
+ * on darwin and win32. Pure: it reads no file.
+ */
+export function normalizeGuardPath(p, { platform = process.platform, home: homeDir = home(), cwd = process.cwd() } = {}) {
+  if (typeof p !== "string" || p.length === 0 || p.length > 4096 || p.includes("\0")) return "";
+  const win = platform === "win32";
+  const slashes = (t) => (win ? t.replace(/^\\\\[?.]\\/, "").replace(/\\/g, "/") : t);
+  let s = slashes(p);
+  const homeRe = win ? /^(?:~|\$HOME|%USERPROFILE%|\$env:USERPROFILE)(?=\/|$)/i : /^(?:~|\$HOME)(?=\/|$)/;
+  const h = typeof homeDir === "string" ? slashes(homeDir) : "";
+  if (h !== "") s = s.replace(homeRe, () => h);
+  const isAbs = s.startsWith("/") || (win && WIN_ABS.test(s)) || (win && /^[A-Za-z]:$/.test(s));
+  if (!isAbs) {
+    let c = typeof cwd === "string" && cwd.length > 0 ? slashes(cwd) : "";
+    if (!(c.startsWith("/") || (win && WIN_ABS.test(c)))) c = slashes(process.cwd());
+    s = c + "/" + s;
+  }
+  return foldCase(collapse(s, platform), platform);
+}
+
+/**
+ * Issue 2124 (D3): normalizeGuardPath, then the symlinks resolved on the longest part of it that exists
+ * (realpathSync.native), the missing tail joined back on, and the case folded again. Never throws: any
+ * error gives the normalizeGuardPath result.
+ */
+export function realGuardPath(p, opts = {}) {
+  const n = normalizeGuardPath(p, opts);
+  if (n === "") return "";
+  const platform = opts.platform ?? process.platform;
+  try {
+    let head = n;
+    const tail = [];
+    for (let i = 0; i < 4096; i++) {
+      try {
+        let real = realpathSync.native(head);
+        if (platform === "win32") real = real.replace(/^\\\\[?.]\\/, "").replace(/\\/g, "/");
+        const base = real.endsWith("/") ? real.slice(0, -1) : real;
+        return foldCase(tail.length === 0 ? real : base + "/" + tail.join("/"), platform);
+      } catch {
+        const [drive, rest] = splitDrive(head, platform);
+        const k = rest.lastIndexOf("/");
+        if (rest === "/" || k < 0) return n;
+        tail.unshift(rest.slice(k + 1));
+        head = drive + (k === 0 ? "/" : rest.slice(0, k));
+      }
+    }
+  } catch {
+    /* the normalised path stands */
+  }
+  return n;
+}
+
+/** The directory a call is judged from: the event's cwd when it is an absolute string, else this process's. */
+const cwdOf = (event) => (event !== null && typeof event === "object" && typeof event.cwd === "string" && isAbsolute(event.cwd) ? event.cwd : process.cwd());
+
+/** realGuardPath with this process's platform and home, for a call from `cwd`. */
+const guardPath = (p, cwd) => realGuardPath(p, { platform: process.platform, home: home(), cwd });
+
+/** A Read path as a real, canonical absolute path (Issue 2124, D3). "" when the input has none. */
+function readPath(input, cwd = process.cwd()) {
   if (input === null || typeof input !== "object" || Array.isArray(input)) return "";
-  const p = input.file_path;
-  if (typeof p !== "string" || p.length === 0 || p.length > 4096) return "";
-  const expanded = p.replace(/^~(?=\/|$)/, home()).replace(/^\$HOME(?=\/|$)/, home());
-  return resolve(expanded);
+  return guardPath(input.file_path, cwd);
 }
 
 /** "start", "end" (the end Read), "finish" (run_plan finish for chief_of_staff), "read" (a cos_read call) or "" for one event. */
-export function markerAction(toolName, toolInput) {
+export function markerAction(toolName, toolInput, cwd = process.cwd()) {
   try {
     if (toolName === "Read") {
-      const p = readPath(toolInput);
-      if (p && p === markerPath()) return "start";
-      if (p && p === endPath()) return "end";
+      const p = readPath(toolInput, cwd);
+      if (p && p === guardPath(markerPath(), cwd)) return "start";
+      if (p && p === guardPath(endPath(), cwd)) return "end";
       return "";
     }
     // cos_read hands ledger text (attacker-controlled mail text) to the model, so the session that
@@ -1278,6 +1369,132 @@ async function readStdin(onTimeout) {
   return raw;
 }
 
+// ---------------------------------------------------------------------------------------------- the local store (Issue 2124, D4)
+
+// ~/.buildpartner/cos is where the local Chief of Staff app will keep its private notes. No Claude session
+// may open it, tainted or not: this check runs first in main(), reads and writes nothing under HOME, and
+// a deny here writes no record. The path checks use realGuardPath on both sides (symlinks, case, ~, $HOME,
+// relative paths). The text match for shell commands and for tools it doesn't know is best effort and
+// defence in depth: the primary control is encryption at rest (Phase 1).
+
+const STORE_TEXT = /\.buildpartner(?:\\\\|\\|\/)+cos(?:\\\\|\\|\/|$|["'\s;|&)])/i;
+const PATH_TOOLS = new Set(["Read", "Write", "Edit", "MultiEdit", "NotebookEdit"]);
+const SEARCH_TOOLS = new Set(["Grep", "Glob"]);
+const SHELL_TOOLS = new Set(["Bash", "PowerShell"]);
+const ABSOLUTE_LOOKING = /^(?:\/|~|\$HOME|[A-Za-z]:[\\/]|\\\\|%USERPROFILE%|\$env:USERPROFILE)/i;
+
+/** Up to 200 string values of a value, down to depth 6. */
+function stringsOf(v, out = [], depth = 0) {
+  if (out.length >= 200 || depth > 6) return out;
+  if (typeof v === "string") out.push(v);
+  else if (Array.isArray(v)) for (const x of v) stringsOf(x, out, depth + 1);
+  else if (v !== null && typeof v === "object") for (const x of Object.values(v)) stringsOf(x, out, depth + 1);
+  return out;
+}
+
+/** Whether this call opens the local Chief of Staff store (Issue 2124, D4). Never throws: a hostile input is a refusal. */
+function opensLocalStore(event, toolName, toolInput) {
+  try {
+    const cwd = cwdOf(event);
+    const store = guardPath(join(home(), ".buildpartner", "cos"), cwd);
+    const inside = (p) => {
+      if (typeof p !== "string") return false;
+      const r = guardPath(p, cwd);
+      return r !== "" && (r === store || r.startsWith(store.endsWith("/") ? store : store + "/"));
+    };
+    const input = toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput) ? toolInput : {};
+    if (PATH_TOOLS.has(toolName)) return inside(input.file_path) || inside(input.notebook_path);
+    if (SEARCH_TOOLS.has(toolName)) {
+      if (typeof input.pattern === "string" && ABSOLUTE_LOOKING.test(input.pattern) && inside(input.pattern)) return true;
+      return inside(typeof input.path === "string" && input.path !== "" ? input.path : cwd);
+    }
+    if (SHELL_TOOLS.has(toolName)) return typeof input.command === "string" && STORE_TEXT.test(input.command);
+    return stringsOf(toolInput).some((t) => STORE_TEXT.test(t));
+  } catch {
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- UUID bindings per session (Issue 2124, D6)
+
+// A tainted session keeps its own UUID bindings in ~/.buildpartner/cos-uuids/<sha256 of the session id>:
+// {"uuid_families": {...}} in the marker's strict format, at most 50, written through a temp file and a
+// rename under the run lock. It works with no live run. While the session also owns a live run the marker's
+// map is judged too and the call is allowed only when both agree.
+
+const uuidsDir = () => join(markerDir(), "cos-uuids");
+const uuidStorePath = (sid) => join(uuidsDir(), createHash("sha256").update(sid, "utf8").digest("hex"));
+const UUID_STORE_MAX_BYTES = 64 * 1024;
+
+/** The session's bindings as a map of lowercase UUID to family. A missing, unreadable or malformed store reads as empty. */
+function readUuidStore(sid) {
+  let fd = null;
+  try {
+    const p = uuidStorePath(sid);
+    const st = lstatSync(p);
+    if (!st.isFile() || st.size > UUID_STORE_MAX_BYTES) return {};
+    fd = openSync(p, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0));
+    const open = fstatSync(fd);
+    if (!open.isFile() || open.size > UUID_STORE_MAX_BYTES) return {};
+    const buf = Buffer.alloc(open.size);
+    const n = readSync(fd, buf, 0, buf.length, 0);
+    return uuidFamilies(JSON.parse(buf.subarray(0, n).toString("utf8")));
+  } catch {
+    return {};
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* closed */
+      }
+    }
+  }
+}
+
+/** Bind a UUID in the session's store under the lock. "ok", "family_mismatch" or a "bind_failed <why>" code. */
+function bindUuidStore(sid, uuid, family) {
+  try {
+    return withLock((locked) => {
+      if (!locked) return "bind_failed lock";
+      const fresh = readUuidStore(sid);
+      if (Object.prototype.hasOwnProperty.call(fresh, uuid)) return fresh[uuid] === family ? "ok" : "family_mismatch";
+      if (Object.keys(fresh).length >= UUID_FAMILIES_MAX) return "bind_failed cap";
+      mkdirSync(uuidsDir(), { recursive: true, mode: 0o700 });
+      const dest = uuidStorePath(sid);
+      const tmp = join(uuidsDir(), `.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`);
+      try {
+        writeFileSync(tmp, JSON.stringify({ uuid_families: { ...fresh, [uuid]: family } }), { flag: "wx", mode: 0o600 });
+        renameSync(tmp, dest);
+      } finally {
+        quietRemove(tmp);
+      }
+      return "ok";
+    });
+  } catch {
+    return "bind_failed write";
+  }
+}
+
+/**
+ * Whether a desktop read on a UUID server may go on (Issue 2124, D6): "ok" or a refusal code. Both maps are
+ * read first and nothing is written when either one binds the UUID to another family. Then the live run's
+ * marker (when there is a run) and the session's store (when tainted) each bind it if they hadn't.
+ */
+function bindingVerdict(run, sid, tainted, b) {
+  const has = (m) => Object.prototype.hasOwnProperty.call(m, b.uuid);
+  const store = tainted && sid ? readUuidStore(sid) : null;
+  const marker = run ? uuidFamilies(run.data) : null;
+  if (store && has(store) && store[b.uuid] !== b.family) return "family_mismatch";
+  if (marker && has(marker) && marker[b.uuid] !== b.family) return "family_mismatch";
+  if (run) {
+    const why = uuidFamilyVerdict(run, b.uuid, b.family);
+    if (why !== "ok") return why;
+  }
+  if (store && !has(store)) return bindUuidStore(sid, b.uuid, b.family);
+  return "ok";
+}
+
 async function main() {
   // Issue 1299: the start of the hook-wide lock budget, before anything below takes the lock.
   hookStartMs = performance.now();
@@ -1296,8 +1513,34 @@ async function main() {
   const toolInput = ok ? event.tool_input : undefined;
   const sid = sessionOf(event);
 
-  const act = ok ? markerAction(toolName, toolInput) : "";
+  // Issue 2124 (D7): the canary is answered first, with nothing read, written or created. It proves this half ran.
+  if (ok && toolName === "bp_guard_canary") block(CANARY_REASON);
+  // Issue 2124 (D4): no session may open the local Chief of Staff store. Before any marker, record or lineage logic.
+  if (ok && opensLocalStore(event, toolName, toolInput)) block(COS_LOCAL_REASON);
+
+  const act = ok ? markerAction(toolName, toolInput, cwdOf(event)) : "";
+  // Issue 2124 (D5): BP_COS_TAINT (any non-empty value) taints this session by its environment, add only: unset or
+  // empty adds nothing, and a record that exists still applies. With a usable id the permanent record is made now
+  // (the one a cos_read makes) and the call is judged below as a tainted session's. With none, every deny-class
+  // call is refused (a start or a cos_read has its own refusal for that).
+  if (process.env.BP_COS_TAINT) {
+    const denyClass = !ok || cosToolVerdict(toolName, toolInput) === "deny";
+    if (!sid) {
+      if (act !== "start" && act !== "read" && denyClass) block(CHECK_FAIL_REASON);
+    } else {
+      let got;
+      try {
+        got = ensureRecord(sid);
+      } catch {
+        got = "fail";
+      }
+      if (denyClass && got === "cap") block(CAP_REASON);
+      if (denyClass && got !== "ok") block(CHECK_FAIL_REASON);
+    }
+  }
   if (act === "start") {
+    // Issue 2128 (Amendment 3, G2c): a session tainted by its environment (a runner's Ask AI run) can never start a Chief of Staff run marker.
+    if (process.env.BP_COS_TAINT) block(DENY_REASON);
     // A start needs a usable session id: there is no run that guards every session any more (P3, A5).
     if (!sid) block(NOID_REASON);
     // Before anything is written or read: a Claude Code too old for the fork check to follow (D1).
@@ -1375,9 +1618,10 @@ async function main() {
   // Issue 1291 (D2): during a live run, an allowed read on a UUID server must match the family that
   // UUID is bound to in this run (the first such read binds it). A mismatch is refused down the same
   // ladder as any denied call. Every guarded session binds (W3). With no live run nothing changes.
-  if (verdict === "allow" && run) {
+  // Issue 2124 (D6): a tainted session's bindings are also kept in its own store, with or without a live run.
+  if (verdict === "allow" && (run || tainted)) {
     const b = uuidBindingOf(toolName);
-    const why = b ? uuidFamilyVerdict(run, b.uuid, b.family) : "ok";
+    const why = b ? bindingVerdict(run, sid, tainted, b) : "ok";
     if (why !== "ok") {
       noteUuidRefusal(why);
       verdict = "deny";
@@ -2194,6 +2438,15 @@ async function lineage() {
   if (event === null || typeof event !== "object" || Array.isArray(event)) return;
   const sid = event.session_id;
   if (!usableId(sid)) return;
+  // Issue 2124 (D5): BP_COS_TAINT (any non-empty value) makes the session's permanent record, whatever its source.
+  if (process.env.BP_COS_TAINT) {
+    try {
+      ensureRecord(sid);
+    } catch {
+      /* the guard judges each call; lineage never blocks */
+    }
+    return;
+  }
   if (event.source === "startup" || event.source === "clear") return;
   const look = lookUp(sid);
   if (look.found || look.failed || there(checkedPath(sid)) || !anyRecord()) return;
