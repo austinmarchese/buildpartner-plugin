@@ -267,7 +267,7 @@ const DESKTOP_WRAP_UP = "mcp__ccd_turn__wrap_up";
 const DESKTOP_UPDATE_PLAN = "mcp__ccd_turn__update_plan";
 
 /** The BuildPartner.ai tools a run uses, allowed by exact name and only on our own servers. */
-const BP_TOOLS = new Set(["cos_read", "cos_save_items", "run_plan"]);
+const BP_TOOLS = new Set(["cos_read", "cos_save_items", "cos_save_brief", "run_plan"]);
 const BP_SERVERS = new Set(["plugin_buildpartner_tools", "plugin_buildpartner_hosted", "plugin_bp-dev_tools", "plugin_bp-dev_hosted", "claude_ai_BuildPartner"]);
 
 /** A tool name split into lowercase words: on _ and - (so __ too), then camelCase. "sendMessage" is send, message. */
@@ -1750,7 +1750,7 @@ const partial = (ids = new Set(), own = false, linked = false, cos = false, laun
 /**
  * Issue 2103 (D1): does this parsed transcript line show Chief of Staff activity? Only structure counts, never
  * words in text, so a false taint (which locks a session for good) can't come from a mention:
- *   - a tool_use block for cos_read or cos_save_items (on any server), for run_plan with job "chief_of_staff",
+ *   - a tool_use block for cos_read, cos_save_items or cos_save_brief (on any server), for run_plan with job "chief_of_staff",
  *     for a Read of a path holding ".buildpartner/cos-run", or for the Skill chief-of-staff;
  *   - a typed slash command: a user line holding <command-name>chief-of-staff</command-name> (any plugin prefix).
  * The line's own sessionId is not looked at: lines copied into a fork count.
@@ -1782,7 +1782,7 @@ function cosActivity(o) {
     const n = b.name;
     const tool = mcpParts(n)?.tool;
     const input = b.input !== null && typeof b.input === "object" ? b.input : {};
-    if (n === "cos_read" || n === "cos_save_items" || tool === "cos_read" || tool === "cos_save_items") return true;
+    if (n === "cos_read" || n === "cos_save_items" || n === "cos_save_brief" || tool === "cos_read" || tool === "cos_save_items" || tool === "cos_save_brief") return true;
     if ((n === "run_plan" || tool === "run_plan") && input.job === "chief_of_staff") return true;
     if (n === "Read" && typeof input.file_path === "string") {
       // Issue 2103 (HSR F4): backslashes folded and the path normalized, so "\\", "//" and "/./" can't hide the file.

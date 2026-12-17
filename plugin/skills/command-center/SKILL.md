@@ -1,11 +1,13 @@
 ---
 name: command-center
-description: "See your whole system on one page: every skill by department, what runs on a routine, and where your company goals stand. Reads this project's skills and publishes them to your Command Center on BuildPartner.ai. Use when the user says 'set up my Command Center', 'update my Command Center', or 'refresh my Command Center'. Part of the Executive AI Program."
+description: "See your whole system on one page: every skill by department, what runs on a routine, and where your company goals stand. Publishes your skill layout to your Command Center on your BuildPartner.ai dashboard, and teammates need BuildPartner.ai accounts to see it. Can't share data with BuildPartner.ai? Use Command Center (private) instead: https://buildpartner.ai/dashboard/builds/command-center. Use when the user says 'set up my Command Center', 'update my Command Center', or 'refresh my Command Center'. Part of the Executive AI Program."
 ---
 
 # /buildpartner:command-center
 
 See your whole system on one page: every skill by department, what runs on a routine, and where your company goals stand.
+
+This publishes your skill layout to your BuildPartner.ai dashboard, and teammates need BuildPartner.ai accounts to see it. Can't share data with BuildPartner.ai? Use Command Center (private) instead: https://buildpartner.ai/dashboard/builds/command-center
 
 You read this project, write ONE file, make ONE tool call (`publish_command_center`) and open the page. Each run replaces the last one, so the user runs it again whenever a skill or a routine changes.
 
