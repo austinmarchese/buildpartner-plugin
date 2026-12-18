@@ -5722,6 +5722,9 @@
   .text-\[1\.15em\] {
     font-size: 1.15em;
   }
+  .text-\[1rem\] {
+    font-size: 1rem;
+  }
   .text-\[2\.1rem\] {
     font-size: 2.1rem;
   }
@@ -5754,6 +5757,9 @@
   }
   .text-\[15px\] {
     font-size: 15px;
+  }
+  .text-\[16px\] {
+    font-size: 16px;
   }
   .text-\[22px\] {
     font-size: 22px;
@@ -7157,6 +7163,12 @@
     &::before {
       content: var(--tw-content);
       inset-block: calc(var(--spacing) * -2.5);
+    }
+  }
+  .before\:-inset-y-3 {
+    &::before {
+      content: var(--tw-content);
+      inset-block: calc(var(--spacing) * -3);
     }
   }
   .before\:top-3 {

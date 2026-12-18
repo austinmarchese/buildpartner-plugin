@@ -2,6 +2,8 @@
 // Issue 2209: opens the local Chief of Staff app in its own window.
 // Starts the bundled local server on 127.0.0.1, reads its URL line, and opens that address with openAppWindow.
 // No credential, no file written, no shell string, and no network call of its own.
+// Directive 2275 N10: it also starts the local runner through cos-open's ensureRunner. The window never waits on it,
+// so a runner that fails or is slow never stops the window from opening.
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -144,10 +146,28 @@ async function openWindow(url) {
 }
 
 function emit(line, code) {
-  process.stdout.write(line + "\n", () => process.exit(code));
+  process.stdout.write(line + "\n", () => {
+    const grace = new Promise((done) => setTimeout(done, RUNNER_GRACE_MS));
+    Promise.race([runnerSettled, grace]).then(() => process.exit(code));
+  });
+}
+
+// Directive 2275 N10: how long the process may stay up after its one line, so a runner start already under way gets to spawn its
+// detached child. The window and the line never wait on it.
+const RUNNER_GRACE_MS = 2000;
+let runnerSettled = Promise.resolve();
+
+/**
+ * Starts the runner once, in the background, through cos-open's ensureRunner. Loaded on demand, so a copy of this launcher
+ * without cos-open.mjs still opens the window. A throw, a rejection or a missing module is dropped; a dry run starts nothing.
+ */
+function startRunnerInBackground() {
+  if (process.env.COS_APP_DRY_RUN === "1") return;
+  runnerSettled = import("./cos-open.mjs").then((mod) => mod.ensureRunner(ROOT)).then(() => {}, () => {});
 }
 
 async function main() {
+  startRunnerInBackground();
   const serverPath = join(ROOT, "cos-local", "server.mjs");
   const bundleDir = join(ROOT, "cos-local", "bundle");
   const started = await startServer(serverPath, bundleDir);

@@ -132,8 +132,8 @@
 // holds only its start time; the session id is only in the hashed file name.
 //
 // The one built-in tool beyond Read and ToolSearch: PushNotification (Issue 2180), by its exact name, only
-// with cosPushVerdict's fixed sentence (a count and nothing else), for the run's owner and a session guarded
-// after a run. A guest session is denied every push with GUEST_DENY_REASON.
+// with cosPushVerdict's fixed sentence (a count and nothing else) or the fixed start sentence (spec 2276A),
+// for the run's owner and a session guarded after a run. A guest session is denied every push with GUEST_DENY_REASON.
 //
 // Exported for the tests: cosToolVerdict(toolName, toolInput) -> "allow" | "deny", and
 // cosPushVerdict(input) -> "allow" | "deny".
@@ -362,6 +362,8 @@ function notionFetchInputOk(input) {
 }
 
 // Issue 2180: the only push a run may send. The message is one of two fixed sentences with a count from 1 to 999.
+// Spec 2276A: or the fixed start sentence of the daily routine, exactly.
+const PUSH_START = "Claude started: Daily routine";
 const PUSH_ONE = /^1 new item needs you on your BuildPartner\.ai Chief of Staff\.$/;
 const PUSH_MANY = /^(?:[2-9]|[1-9][0-9]{1,2}) new items need you on your BuildPartner\.ai Chief of Staff\.$/;
 
@@ -381,21 +383,33 @@ export function cosPushVerdict(raw) {
     if ("status" in input && input.status !== "proactive") return "deny";
     const m = input.message;
     if (typeof m !== "string" || m.length > 200) return "deny";
-    return PUSH_ONE.test(m) || PUSH_MANY.test(m) ? "allow" : "deny";
+    return m === PUSH_START || PUSH_ONE.test(m) || PUSH_MANY.test(m) ? "allow" : "deny";
   } catch {
     return "deny";
   }
 }
 
-/** Issue 1464: claims the one push of this session (run owner or not). False means deny. */
-function takePushSlot(run, sid) {
+/**
+ * Issue 1464: claims the one push of this session (run owner or not). False means deny.
+ * Spec 2276A: the start sentence takes its own slot, keyed apart from the end push, so neither blocks the other.
+ */
+function takePushSlot(run, sid, start = false) {
   try {
     if (!sid) return false;
     // Keyed by the session id alone: the owner's own start Read rewrites started_at, so a run id is not a cap.
-    const key = createHash("sha256").update(`session\0${sid}`).digest("hex");
-    const fd = openSync(join(markerDir(), `cos-pushed-${key}`), "wx", 0o600);
+    const key = createHash("sha256").update(`${start ? "session-start" : "session"}\0${sid}`).digest("hex");
+    const fd = openSync(join(markerDir(), start ? `cos-pushed-start-${key}` : `cos-pushed-${key}`), "wx", 0o600);
     closeSync(fd);
     return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Spec 2276A: whether an allowed push is the start sentence (judged on its JSON form, as cosPushVerdict is). */
+function isStartPush(raw) {
+  try {
+    return JSON.parse(JSON.stringify(raw)).message === PUSH_START;
   } catch {
     return false;
   }
@@ -1679,7 +1693,8 @@ async function main() {
   // Issue 1464: one push per session. The record is made with an exclusive create (mode 0600) BEFORE the
   // push is answered allow; if it already exists or can't be made, the push is denied (fail closed).
   // Only an allowed push uses it up. The key is the session id alone, run owner or not.
-  if (verdict === "allow" && toolName === "PushNotification" && !takePushSlot(run, sid)) verdict = "deny";
+  // Spec 2276A: the start sentence takes the start slot instead, one per session as well.
+  if (verdict === "allow" && toolName === "PushNotification" && !takePushSlot(run, sid, isStartPush(toolInput))) verdict = "deny";
   if (verdict === "deny") {
     // The live run's owner comes first: it is told the call was refused and the run goes on (Issue 1925, D3).
     // Then a record wins; then a failed look; a listed guest read nothing, so it gets its own reason (B2);

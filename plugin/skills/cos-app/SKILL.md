@@ -13,6 +13,6 @@ allowed-tools:
 # /buildpartner:cos-app
 
 1. Call `cos_app_status` with `{}`.
-2. If the tool is missing, errors, or answers anything other than `{ "local_app": true }`, say exactly: "The Chief of Staff window on this computer isn't turned on for your account yet. /buildpartner:cos opens your board in the browser." Then stop and run nothing.
+2. If the tool is missing, errors, or answers anything other than `{ "local_app": true }`, run nothing. Say exactly: "Your Chief of Staff board is at https://www.buildpartner.ai/dashboard/chief-of-staff", as a plain link the member opens in a normal tab. Then stop.
 3. If `local_app` is true, run the launcher once: `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-app"`, or on Windows `"${CLAUDE_PLUGIN_ROOT}/bin/cos-app.cmd"`.
-4. If the output starts with `OPENED`, say "Your Chief of Staff is open in its own window." If it starts with `FAILED`, say the window could not open, quote the reason after `FAILED`, and point to `/buildpartner:cos`.
+4. If the output starts with `OPENED`, say "Your Chief of Staff is open in its own window." If it starts with `FAILED`, say the window could not open and quote the reason after `FAILED`.

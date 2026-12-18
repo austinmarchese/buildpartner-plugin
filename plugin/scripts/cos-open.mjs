@@ -1,13 +1,13 @@
 #!/usr/bin/env node
-// Issue 2128: opens the hosted Chief of Staff board in an app window of the member's own browser.
+// Issue 2128: opens the hosted Chief of Staff board in the member's own browser, as a normal tab (directive 2275: never an app window).
 // A pure planner plus a thin runner. No credential, no file written, no shell string, and no call but to 127.0.0.1.
 // With the local runner (cos-runner.mjs) it opens the runner's pair url, which sets the pairing cookie and redirects to the board.
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { request } from "node:http";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HOSTS = ["https://www.buildpartner.ai", "https://dev.buildpartner.ai"];
@@ -24,6 +24,7 @@ function checkUrl(u) {
   throw new Error("bad url");
 }
 
+// Kept as an export for its parser tests. Since directive 2275 the launcher no longer calls it: every plan is a normal tab.
 export function detectDefaultBrowser(platform, run) {
   try {
     let out = "";
@@ -61,38 +62,14 @@ export function detectDefaultBrowser(platform, run) {
   return "other";
 }
 
-export function planLaunch({ platform, defaultBrowser, boardUrl, exists }) {
+/**
+ * Directive 2275: the board, or the runner's pair url, always opens as a normal tab of the default browser. Never an app window.
+ * defaultBrowser and exists are accepted and ignored, so callers written for the old planner still work.
+ */
+export function planLaunch({ platform, boardUrl }) {
   const url = checkUrl(boardUrl);
-  const app = "--app=" + url;
-  const env = process.env;
-  const first = (paths) => paths.find((p) => p && exists(p));
-  if (platform === "darwin") {
-    const name = defaultBrowser === "chrome" ? "Google Chrome" : defaultBrowser === "edge" ? "Microsoft Edge" : null;
-    if (name && (exists(`/Applications/${name}.app`) || exists(join(homedir(), "Applications", `${name}.app`)))) {
-      return { kind: "app", argv: ["open", "-na", name, "--args", app] };
-    }
-    return { kind: "default", argv: ["open", url] };
-  }
-  if (platform === "win32") {
-    const j = (base, rel) => (base ? base + "\\" + rel : null);
-    let found;
-    if (defaultBrowser === "chrome") {
-      const rel = "Google\\Chrome\\Application\\chrome.exe";
-      found = first([j(env.ProgramFiles, rel), j(env["ProgramFiles(x86)"], rel), j(env.LOCALAPPDATA, rel)]);
-    } else if (defaultBrowser === "edge") {
-      const rel = "Microsoft\\Edge\\Application\\msedge.exe";
-      found = first([j(env["ProgramFiles(x86)"], rel), j(env.ProgramFiles, rel)]);
-    }
-    if (found) return { kind: "app", argv: [found, app] };
-    return { kind: "default", argv: ["rundll32", "url.dll,FileProtocolHandler", url] };
-  }
-  const names = defaultBrowser === "chrome" ? ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
-    : defaultBrowser === "edge" ? ["microsoft-edge", "microsoft-edge-stable"] : [];
-  const dirs = String(env.PATH || "").split(delimiter).filter(Boolean);
-  for (const n of names) {
-    const dir = dirs.find((d) => exists(join(d, n)));
-    if (dir) return { kind: "app", argv: [join(dir, n), app] };
-  }
+  if (platform === "darwin") return { kind: "default", argv: ["open", url] };
+  if (platform === "win32") return { kind: "default", argv: ["rundll32", "url.dll,FileProtocolHandler", url] };
   return { kind: "default", argv: ["xdg-open", url] };
 }
 
@@ -205,9 +182,17 @@ function macOk(proof, c, nonce, mac) {
   return timingSafeEqual(Buffer.from(want), Buffer.from(mac));
 }
 
+/**
+ * Directive 2275 N10: a live runner of this plugin's version, or a freshly started one. Resolves its record, or null.
+ * cos-app.mjs calls it too, so the local window's launcher starts the runner the same way.
+ */
+export async function ensureRunner(root) {
+  return (await liveRunner(root)) || (await startRunner(root));
+}
+
 /** The pair url for a live or freshly started runner, or null (the caller then falls back to printing the board url). */
 async function pairUrl(root) {
-  const rec = (await liveRunner(root)) || (await startRunner(root));
+  const rec = await ensureRunner(root);
   if (!rec) return null;
   const ch = challenge(rec.proof, "nonce");
   const r = await ask(rec.port, "POST", "/v1/nonce", ch.body);
@@ -235,14 +220,9 @@ async function main() {
     return;
   }
   const platform = process.platform;
-  const run = (cmd, args) => {
-    const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 5000 });
-    if (r.error) throw r.error;
-    return { status: r.status, stdout: String(r.stdout || "") };
-  };
   let p;
   try {
-    p = planLaunch({ platform, defaultBrowser: detectDefaultBrowser(platform, run), boardUrl: target, exists: existsSync });
+    p = planLaunch({ platform, boardUrl: target });
   } catch {
     console.log("FALLBACK " + boardUrl);
     return;

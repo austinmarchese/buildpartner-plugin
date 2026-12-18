@@ -13,7 +13,7 @@
 //   run       "idle" <-> "busy": one claude at a time.                                          start of runApi()
 import { spawn } from "node:child_process";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
+import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
@@ -125,7 +125,9 @@ const ORIGIN = (() => {
 // Spec 2250B, RN2 and RN2b: the fixed prompt, the fixed tool set and the status lifetime for Run now.
 const PLUGIN_NAME = typeof PLUGIN.name === "string" && PLUGIN.name ? PLUGIN.name : "buildpartner";
 const COS_SAVE_TOOL = `mcp__plugin_${PLUGIN_NAME}_hosted__cos_save_items`;
-const RUN_ALLOWED_TOOLS = [
+// Spec 1571 Amendment 1 (B4): a saved daily brief means the run did real work, so it is never shown as read-nothing.
+const COS_BRIEF_TOOL = `mcp__plugin_${PLUGIN_NAME}_hosted__cos_save_brief`;
+export const RUN_ALLOWED_TOOLS = [
   ...ALLOWED_TOOLS,
   "Skill",
   `mcp__plugin_${PLUGIN_NAME}_tools__run_plan`,
@@ -133,6 +135,11 @@ const RUN_ALLOWED_TOOLS = [
   COS_SAVE_TOOL,
 ];
 const RUN_PROMPT = `/${PLUGIN_NAME}:run chief-of-staff`;
+// Spec 1571 R2: Run now may Read (the routine reads its run marker); every other built-in tool the ask run denies stays denied.
+export const RUN_DENIED_TOOLS = DENIED_TOOLS.filter((t) => t !== "Read");
+// Spec 1571 Amendment 1 (B1): the fixed PreToolUse hook for Run now. run_plan is on the allowed list, so this hook refuses every
+// run_plan call whose action is not start or finish (consent included). The script takes no arguments.
+export const RUN_NOW_CHECK_SCRIPT = join(ROOT, "scripts", "cos-run-now-check.mjs");
 const RUN_RETENTION_MS = 600_000;
 const SOURCE_PREFIXES = [
   ["mcp__claude_ai_Gmail__", "Gmail"],
@@ -208,8 +215,21 @@ function shutdown() {
   state.secrets.length = 0;
   state.nonces.clear();
   killChild("SIGKILL");
+  endLiveRunMarker();
   removeRunFiles();
   process.exit(0);
+}
+
+/**
+ * Spec 1571 Amendment 1 (B2): when the runner ends while a Run now child is live, kill its process group and end the guard run
+ * marker it owns, so a dead runner never leaves a live marker behind. Safe to call more than once.
+ */
+function endLiveRunMarker() {
+  const run = state.run;
+  if (!run || run.closed || !run.child || run.markerEnded) return;
+  run.markerEnded = true;
+  killGroupOnly(run.child.pid, "SIGKILL");
+  endOwnMarker(run);
 }
 
 function touchIdle() {
@@ -649,6 +669,45 @@ function sourceOfTool(name) {
   return null;
 }
 
+/**
+ * Spec 1571 Amendment 1 (B4): the skill reads Claude history and Command Center goals with the Read tool, so a Read's file path
+ * names the source: ~/.claude/history.jsonl is Claude history, and a file named goals.md is Goals. Only the fixed label is kept,
+ * never the path or what was read.
+ */
+function sourceOfRead(name, input) {
+  if (name !== "Read" || !isObject(input) || typeof input.file_path !== "string") return null;
+  const file = input.file_path.replace(/\\/g, "/");
+  if (file === join(homedir(), ".claude", "history.jsonl").replace(/\\/g, "/") || file.endsWith("/.claude/history.jsonl")) return "Claude history";
+  if (/(^|\/)goals\.md$/i.test(file)) return "Goals";
+  return null;
+}
+
+/** Spec 1571 Amendment 1 (B3): a tool_result that reports an error, by its is_error flag. */
+function isErrorResult(block) {
+  return block.is_error === true;
+}
+
+/** Spec 1571 Amendment 1 (B4): a cos_save_brief tool_result without an error saved the brief, unless it answered { saved: false }. */
+function briefSaved(content) {
+  let text = null;
+  if (typeof content === "string") text = content;
+  else if (Array.isArray(content)) {
+    for (const block of content) {
+      if (isObject(block) && typeof block.text === "string") {
+        text = block.text;
+        break;
+      }
+    }
+  }
+  if (text === null) return true;
+  try {
+    const obj = JSON.parse(text);
+    return !(isObject(obj) && obj.saved === false);
+  } catch {
+    return true;
+  }
+}
+
 const isCount = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
 
 /** The parsed counts object from a cos_save_items tool_result content, or null. */
@@ -694,10 +753,11 @@ function parseRunLine(run, line) {
     for (const block of msg.message.content) {
       if (!isObject(block) || block.type !== "tool_use" || typeof block.name !== "string") continue;
       if (typeof block.id === "string") run.toolNames.set(block.id, block.name);
-      const source = sourceOfTool(block.name);
+      const source = sourceOfTool(block.name) || sourceOfRead(block.name, block.input);
       if (source) {
         run.step = "Reading " + source;
-        if (!run.sources_read.includes(source)) run.sources_read.push(source);
+        // Spec 1571 Amendment 1 (B3): the source counts as read only when its tool result comes back without an error.
+        if (typeof block.id === "string") run.toolSources.set(block.id, source);
       }
     }
     return;
@@ -706,6 +766,9 @@ function parseRunLine(run, line) {
     for (const block of msg.message.content) {
       if (!isObject(block) || block.type !== "tool_result") continue;
       const name = typeof block.tool_use_id === "string" ? run.toolNames.get(block.tool_use_id) : null;
+      const source = typeof block.tool_use_id === "string" ? run.toolSources.get(block.tool_use_id) : undefined;
+      if (source && !isErrorResult(block) && !run.sources_read.includes(source)) run.sources_read.push(source);
+      if (name === COS_BRIEF_TOOL && !isErrorResult(block) && briefSaved(block.content)) run.briefSaved = true;
       if (name !== COS_SAVE_TOOL) continue;
       const counts = saveCounts(block.content);
       if (!counts) continue;
@@ -725,6 +788,8 @@ function publicStatus(run) {
     step: run.step,
     sources_read: run.sources_read.slice(),
     counts: { new: run.counts.new, updated: run.counts.updated },
+    // Spec 1571 Amendment 1 (B4): present only once a brief was saved, so every other status answer keeps its exact fields.
+    ...(run.briefSaved ? { brief_saved: true } : {}),
     started_at: new Date(run.startedMs).toISOString(),
     ended_at: run.endedMs === null ? null : new Date(run.endedMs).toISOString(),
     error: run.error,
@@ -809,6 +874,9 @@ function createRun(requestId) {
     request_id: requestId,
     sessionId: null,
     toolNames: new Map(),
+    toolSources: new Map(),
+    briefSaved: false,
+    markerEnded: false,
     sawErrorResult: false,
     timedOut: false,
     stopped: false,
@@ -903,8 +971,10 @@ async function startRunApi(req, res, cors) {
     const dir = mkdtempSync(join(tmpdir(), "bp-cos-run-"));
     run.dir = dir;
     state.runDir = dir;
-    const args = ["-p", "--no-session-persistence", "--output-format", "stream-json", "--verbose", RUN_PROMPT, "--allowedTools", RUN_ALLOWED_TOOLS.join(","), "--disallowedTools", DENIED_TOOLS.join(",")];
-    const child = spawn(claude, args, { cwd: dir, env: runEnv(), stdio: ["pipe", "pipe", "pipe"], detached: true });
+    const settingsPath = writeRunNowSettings(dir);
+    const args = ["-p", "--no-session-persistence", "--output-format", "stream-json", "--verbose", RUN_PROMPT, "--allowedTools", RUN_ALLOWED_TOOLS.join(","), "--disallowedTools", RUN_DENIED_TOOLS.join(","), "--permission-mode", "default", "--settings", settingsPath];
+    // Spec 1571 R1 and R2: the routine runs untainted, as the daily routine does, so cos-guard gives it the routine's verdicts.
+    const child = spawn(claude, args, { cwd: dir, env: runEnv(false), stdio: ["pipe", "pipe", "pipe"], detached: true });
     run.child = child;
     state.kids.add(child);
     let partial = "";
@@ -956,6 +1026,35 @@ async function startRunApi(req, res, cors) {
     endRun(run, "failed", "spawn_failed");
     return refuse(res, 503, "spawn_failed", cors);
   }
+}
+
+/**
+ * Spec 1571 Amendment 1 (B1): the Run now settings file, in the run's own fresh temp folder (the child's cwd), never in the plugin
+ * folder. Its bytes come only from constants (this node binary and the fixed hook script path), never from the request. It is
+ * written 0600 to a fresh name and then renamed into place.
+ */
+function writeRunNowSettings(runDir) {
+  const settingsPath = join(runDir, "settings.json");
+  const fresh = join(runDir, `.settings-${hex(8)}.json`);
+  writeFileSync(fresh, runNowSettingsText(), { mode: 0o600, flag: "wx" });
+  chmodSync(fresh, 0o600);
+  renameSync(fresh, settingsPath);
+  return settingsPath;
+}
+
+function runNowSettingsText() {
+  const settings = {
+    disableAllHooks: false,
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: ".*",
+          hooks: [{ type: "command", command: [shellQuote(process.execPath), shellQuote(RUN_NOW_CHECK_SCRIPT)].join(" "), timeout: 10, onFailure: "block" }],
+        },
+      ],
+    },
+  };
+  return JSON.stringify(settings);
 }
 
 /** POST /v1/run/stop: signal only the running child's process group, wait for its close, and end the marker only when it is this run's. */
@@ -1746,7 +1845,10 @@ const server = createServer((req, res) => {
 });
 server.requestTimeout = 15_000;
 for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(sig, shutdown);
-process.on("exit", removeRunFiles);
+process.on("exit", () => {
+  endLiveRunMarker();
+  removeRunFiles();
+});
 server.on("error", () => process.exit(1));
 state.proof = hex(32);
 server.listen(0, "127.0.0.1", () => {

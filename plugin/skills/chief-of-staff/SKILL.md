@@ -36,6 +36,7 @@ Never ask the member a question. This usually runs with nobody watching.
    Then call `cos_read({ what: "open_items" })` and `cos_read({ what: "decisions" })`. Keep both lists for this run: open items are how you spot duplicates, and decisions are things the member already settled, so they are never proposed again. Then call `cos_read({ what: "briefs" })` for the last 7 briefs; that read is never fatal: if briefs is not offered or the read is missing, empty or errors, go on with step 2 silently, with no brief context, and never mention it.
    If `cos_read` answers with the line that starts "Your 2 free Chief of Staff runs are used", print that line exactly as it came, read nothing else, and go to step 6.
    If `cos_read` is not in this session, or the open_items or decisions read answers with any other error, say so in one line and stop at step 6.
+   When the open_items answer has `push_start` true and the `PushNotification` tool is in this session, call it once with exactly "Claude started: Daily routine" and nothing else. If that call is denied or the tool is missing, the run goes on.
 
 2. **Connector check.** Look at the tools in this session and find which sources have a connector, by tool-name prefix:
    - Email: a prefix with `Gmail` (Gmail) or `Microsoft_365` / `Outlook` (Outlook).
