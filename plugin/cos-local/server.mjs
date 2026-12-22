@@ -1,5 +1,5 @@
 // Issue 2180 piece 3: local server for the Chief of Staff bundle.
-// Serves three bundled files on 127.0.0.1 only. Plain ESM, Node built-ins only.
+// Serves the bundled files (page, script, style, two fonts and the icon) on 127.0.0.1 only. Plain ESM, Node built-ins only.
 // Spec 2277: it also signs the window in with the member's passkey (a loopback PKCE flow against the hosted authorize page),
 // holds the hosted tokens in memory, forwards the three Chief of Staff routes, and reaches the local runner for Run now.
 // This file writes nothing to disk: it reads the bundle, the plugin manifest (for the hosted origin) and the runner record. One helper,
@@ -23,9 +23,27 @@ const STATIC_ROUTES = new Map([
   ["/index.html", { name: "index.html", type: "text/html; charset=utf-8" }],
   ["/app.js", { name: "app.js", type: "text/javascript; charset=utf-8" }],
   ["/app.css", { name: "app.css", type: "text/css; charset=utf-8" }],
+  ["/bricolage-grotesque.woff2", { name: "bricolage-grotesque.woff2", type: "font/woff2" }],
+  ["/inter.woff2", { name: "inter.woff2", type: "font/woff2" }],
+  ["/bp-icon.png", { name: "bp-icon.png", type: "image/png" }],
 ]);
 
-const BUNDLE_NAMES = ["index.html", "app.js", "app.css"];
+const BUNDLE_NAMES = ["index.html", "app.js", "app.css", "bricolage-grotesque.woff2", "inter.woff2", "bp-icon.png"];
+
+// The window's rail links. The bundle names no host: it links to /go/<name> here, which redirects to one fixed page on the hosted
+// origin. Exact paths only, and nothing from the request goes on. A department is a view of the Command Center.
+const department = (id) => `/dashboard/executive?part=command-center&view=dept%3A${id}`;
+const GO_ROUTES = new Map([
+  ["/go/marketing", department("marketing")],
+  ["/go/sales", department("sales")],
+  ["/go/operations", department("operations")],
+  ["/go/leadership", department("leadership")],
+  ["/go/social-tools", "/dashboard/social"],
+  ["/go/web-research", "/dashboard/web"],
+  ["/go/warm-outreach", "/dashboard/warm-outreach"],
+  ["/go/buildpad", "/dashboard/build-pad"],
+  ["/go/expert-advice", "/dashboard/expert-advice"],
+]);
 
 const bundleFiles = new Map();
 
@@ -76,11 +94,12 @@ const RUNNER_ROUTES = new Map([
   ["/runner/v1/ask", ["POST"]],
   ["/runner/v1/recheck", ["POST"]],
 ]);
-// Spec 2462 Amendment 1: in local mode only these runner routes are forwarded to the local runner, with no session and no hosted call.
+// Spec 2462 Amendment 1, plus Ask: in local mode only these runner routes are forwarded to the local runner, with no session and no hosted call.
 const LOCAL_RUNNER_ROUTES = new Map([
   ["/runner/v1/hello", ["GET"]],
   ["/runner/v1/run", ["GET", "POST"]],
   ["/runner/v1/run/stop", ["POST"]],
+  ["/runner/v1/ask", ["POST"]],
 ]);
 const TOKEN_PATH = "/api/buildpartner/cos-local/token";
 const AUTHORIZE_PATH = "/cos-local/authorize";
@@ -253,6 +272,11 @@ async function handleRequestWith(req, res, ctx) {
     send(res, isHead, 200, "application/json", ctx.local ? '{"local":true}' : '{"local":false}');
     return;
   }
+  const go = method === "GET" ? GO_ROUTES.get(pathname) : undefined;
+  if (go) {
+    send(res, isHead, 302, "text/plain; charset=utf-8", "", { Location: `${HOSTED}${go}` });
+    return;
+  }
   const route = STATIC_ROUTES.get(pathname);
   if (route) {
     const file = ctx.files.get(route.name);
@@ -269,7 +293,7 @@ async function handleRequestWith(req, res, ctx) {
 // ------------------------------------------------------------------------------------------------------------------ local mode
 const LOCAL_NOT_YET = '{"code":"local_not_yet"}';
 
-/** Spec 2462 Amendment 1: in local mode, forward only hello, run and run/stop to the local runner through the shared forwarding. Any other runner path stays 501 local_not_yet. */
+/** Spec 2462 Amendment 1: in local mode, forward only hello, run, run/stop and ask to the local runner through the shared forwarding. Any other runner path stays 501 local_not_yet. */
 async function localRunnerApi(req, res, ctx, pathname, rawQuery, method) {
   const methods = LOCAL_RUNNER_ROUTES.get(pathname);
   if (!methods || !methods.includes(method)) {
@@ -511,7 +535,7 @@ async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
   const runs = typeof L.readRuns === "function" ? L.readRuns() : null;
   const goals = typeof L.readGoals === "function" ? L.readGoals() : null;
   const extra = { runs: runs && Array.isArray(runs.runs) ? runs.runs : [], goals: goals && Array.isArray(goals.goals) ? goals.goals : [] };
-  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, new URLSearchParams(rawQuery).get("tab") || "needs_you", extra), local_only: true, last_run: lastRun(L) }));
+  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, new URLSearchParams(rawQuery).get("tab") || "needs_you", extra), local_only: true, local_ai: true, last_run: lastRun(L) }));
 }
 
 /** Issue 2437 A3: the newest finished run of the routine (status done, failed or ended, with a finish time), or null. Never a token. */

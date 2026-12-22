@@ -335,11 +335,18 @@ var HOUR_MS = 36e5;
 var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var uuidOf = (v) => typeof v === "string" && UUID_RE.test(v) ? v.toLowerCase() : null;
 var LATER_MAX_MS = 26 * HOUR_MS;
+var withoutDays = (row) => {
+  const { snooze_days: _days, ...rest } = row;
+  return rest;
+};
+var laterMaxMs = (row) => LATER_DAYS.includes(row.snooze_days) ? (Number(row.snooze_days) * 24 + 10) * HOUR_MS : LATER_MAX_MS;
 function awakeRows(rows, nowMs) {
   return rows.map((r) => {
     if (!r || r.state !== "snoozed") return r;
     const until = typeof r.snooze_until === "string" ? Date.parse(r.snooze_until) : NaN;
-    return until > nowMs && until - nowMs <= LATER_MAX_MS ? r : { ...r, state: "open", snooze_until: null };
+    if (until > nowMs && until - nowMs <= laterMaxMs(r)) return r;
+    if (r.snooze_days !== void 0) return withoutDays({ ...r, state: "open", state_reason: BROUGHT_BACK, snooze_until: null });
+    return { ...r, state: "open", snooze_until: null };
   });
 }
 var ITEM_ACTIONS = {
@@ -354,7 +361,8 @@ var ITEM_ACTIONS = {
 };
 var REASON_MAX = 500;
 var SIGNAL_AT_MAX = 64;
-function nextLocalEight(now, tz) {
+var LATER_DAYS = [1, 7, 14, 30, 90, 180];
+function nextLocalEight(now, tz, days) {
   const fmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
   const parts = (t) => Object.fromEntries(fmt.formatToParts(new Date(t)).map((p) => [p.type, Number(p.value)]));
   const offset = (t) => {
@@ -368,6 +376,7 @@ function nextLocalEight(now, tz) {
   };
   const nowMs = now.getTime();
   const today = parts(nowMs);
+  if (days !== void 0) return new Date(eightOn(today.year, today.month, today.day + days)).toISOString();
   let at2 = eightOn(today.year, today.month, today.day);
   if (at2 <= nowMs) {
     const next = new Date(Date.UTC(today.year, today.month - 1, today.day + 1));
@@ -384,9 +393,11 @@ function validZone(tz) {
     return null;
   }
 }
+var BROUGHT_BACK = "brought_back";
+var broughtBack = (row) => row.state === "open" && (row.state_reason === BROUGHT_BACK || row.state_reason === "reopened");
 function move(item, to, now, reason, snoozeUntil) {
   const r = applyTransition({ ...item, state: String(item.state) }, { to, actor: "exec", reason, snoozeUntil, now });
-  return r.ok ? { ok: true, item: r.item } : { ok: false, code: r.code };
+  return r.ok ? { ok: true, item: withoutDays(r.item) } : { ok: false, code: r.code };
 }
 function applyItemAction(item, action, opts) {
   if (!Object.prototype.hasOwnProperty.call(ITEM_ACTIONS, action)) return { ok: false, code: "illegal_transition" };
@@ -397,8 +408,9 @@ function applyItemAction(item, action, opts) {
   const reason = spec.reason ? typed || spec.reason : void 0;
   let claimed = item;
   if (!(action === "done" && from === "done_claimed")) {
-    const first = move(item, spec.to, opts.now, reason, action === "later" ? nextLocalEight(opts.now, opts.tz || "UTC") : void 0);
+    const first = move(item, spec.to, opts.now, reason, action === "later" ? nextLocalEight(opts.now, opts.tz || "UTC", opts.days) : void 0);
     if (!first.ok) return { ok: false, code: first.code };
+    if (action === "later" && opts.days !== void 0) return { ok: true, item: { ...first.item, snooze_days: opts.days } };
     if (action !== "done") return { ok: true, item: first.item };
     claimed = first.item;
   }
@@ -524,7 +536,7 @@ function bulkGuard(ctx, item, action, tzRaw) {
   if (state === "handed_off" || state === "proposed") return conflict("bulk_skipped");
   const due = typeof item.due_at === "string" ? Date.parse(item.due_at) : NaN;
   const tomorrow = Date.parse(tabEdges(ctx.now, zoneOrUtc(tzRaw)).tomorrow);
-  const needsYou = state === "done_claimed" || state === "open" && due < tomorrow;
+  const needsYou = state === "done_claimed" || state === "open" && (broughtBack(item) || due < tomorrow);
   if (!needsYou) return conflict("bulk_skipped");
   if (typeof item.handed_off_to === "string" && item.handed_off_to || typeof item.handed_off_to_ref === "string" && item.handed_off_to_ref) return conflict("bulk_skipped");
   if (item.card_type === "decision" || cardOf(item, ctx.now).card_type === "decision") return conflict("bulk_skipped");
@@ -560,7 +572,7 @@ function handTo(ctx, item, body) {
 function undoHandoff(ctx, item) {
   if (String(item.state) !== "handed_off") return conflict("illegal_transition");
   const back = item.handed_off_from === "in_progress" ? "in_progress" : "open";
-  const row = { ...item, state: back, state_reason: null, handed_off_to: null, handed_off_to_ref: null, handed_off_from: null, updated_at: ctx.now.toISOString() };
+  const row = { ...item, state: back, state_reason: back === "open" ? BROUGHT_BACK : null, handed_off_to: null, handed_off_to_ref: null, handed_off_from: null, updated_at: ctx.now.toISOString() };
   return done(ctx, row, "undo_handoff", String(item.id));
 }
 function gotIt(ctx, item) {
@@ -603,6 +615,11 @@ function planItems(stored, body) {
   if (!UUID_RE.test(id)) return fail(400, "An item id is required.");
   const known = typeof action === "string" && (Object.prototype.hasOwnProperty.call(ITEM_ACTIONS, action) || ["got_it", "choose", "hand_to", "undo_handoff"].includes(action));
   if (!known) return fail(400, "Unknown action.");
+  let days;
+  if (action === "later" && body.days !== void 0) {
+    if (!LATER_DAYS.includes(body.days)) return fail(400, "Pick one of the Later choices.");
+    days = body.days;
+  }
   const item = (action === "wake" ? stored : ctx).items.find((r2) => String(r2.id).toLowerCase() === id);
   if (body.bulk === true) {
     if (!item) return fail(404, "Not found");
@@ -637,12 +654,12 @@ function planItems(stored, body) {
   const name = action;
   const first = ["done", "later"].includes(name) ? confirmFirst(item, ctx.now) : { ok: true, item };
   if (!first.ok) return conflict(first.code);
-  const r = applyItemAction(first.item, name, { now: ctx.now, tz, reason: typed, signalAt });
+  const r = applyItemAction(first.item, name, { now: ctx.now, tz, days, reason: typed, signalAt });
   if (!r.ok) {
     if (r.code === "signal_changed" && r.item) return { ...conflict("signal_changed"), items: replaceRow(ctx.items, r.item), itemsEvent: { action: "done", id: rowId } };
     return conflict(r.code);
   }
-  return done(ctx, r.item, name, rowId);
+  return done(ctx, name === "wake" ? { ...r.item, state_reason: BROUGHT_BACK } : r.item, name, rowId);
 }
 var COS_RULE_DAILY_CAP = 10;
 var COS_ONE_ITEM_DAILY_CAP = 100;
@@ -1894,7 +1911,10 @@ function localItemsResponse(rows, nowMs, rules = [], tab = "needs_you", extra = 
   const list = withoutHidden(awakeRows(rows, nowMs).filter((r) => r && typeof r === "object" && typeof r.id === "string"), rules);
   const state = (r) => str6(r.state) ?? "";
   const dueBeforeTomorrow = (r) => state(r) === "open" && at(r.due_at) < tomorrowMs;
-  const needs = list.filter((r) => state(r) === "proposed" || state(r) === "done_claimed" || dueBeforeTomorrow(r));
+  const inNeeds = (r) => state(r) === "proposed" || state(r) === "done_claimed" || dueBeforeTomorrow(r) || broughtBack(r);
+  const needs = list.filter(inNeeds);
+  const asleep = list.filter((r) => state(r) === "snoozed").sort((a, b) => at(a.snooze_until) - at(b.snooze_until));
+  const laterCount = asleep.length + list.filter((r) => state(r) === "open" && !inNeeds(r)).length;
   const closedSince = (r, since) => DONE_STATES.includes(state(r)) && at(r.closed_at) >= since;
   const counts = {
     needs_you: needs.length,
@@ -1918,7 +1938,6 @@ function localItemsResponse(rows, nowMs, rules = [], tab = "needs_you", extra = 
   };
   const all = [...byId.values()].map(toCard);
   all.sort(byPriority);
-  const asleep = list.filter((r) => state(r) === "snoozed").sort((a, b) => at(a.snooze_until) - at(b.snooze_until));
   const isBelow = (c) => c.state !== "done_claimed" && c.score !== null && c.score < BAR;
   const needsTab = shown === needs;
   const below_bar = needsTab ? all.filter(isBelow) : [];
@@ -1935,6 +1954,7 @@ function localItemsResponse(rows, nowMs, rules = [], tab = "needs_you", extra = 
     snoozed_count: asleep.length,
     ...tab === "pending" ? { snoozed: asleep.slice(0, SNOOZED_SHOWN).map((r) => ({ ...toCard(r), snooze_until: str6(r.snooze_until) })) } : {},
     today,
+    later_count: laterCount,
     ...oldest ? { oldest_opened_at: oldest } : {},
     goals: bar.goals,
     goals_more: bar.goals_more,

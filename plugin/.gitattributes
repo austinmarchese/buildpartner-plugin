@@ -1,3 +1,5 @@
 * text eol=lf
 *.cmd text eol=crlf
 cos-local/icon-512.png binary
+cos-local/bundle/*.png binary
+cos-local/bundle/*.woff2 binary
