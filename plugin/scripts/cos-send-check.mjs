@@ -20,6 +20,43 @@ const SEND_USER_ID_RE = /^[UW][A-Z0-9]{2,30}$/;
 const SEND_MENTION_RE = /^<@([UW][A-Z0-9]{2,30})> /;
 export const DENY_REASON = "cos-send-check: refused the Slack tool call because it did not match the approved call for this run.";
 
+// Spec 2539: Slack's connector takes a search in one of two forms, { query } or { keywords, natural_language_query }, depending on the
+// account. The check and the runner judge both with the functions below, so they can't disagree about which call was the approved one.
+const has = (input, key) => Object.prototype.hasOwnProperty.call(input, key);
+
+/** K3: in the keywords form a word that starts with "-" means "exclude" and a double quote starts a phrase, so such a value can't be searched. */
+export function isSearchable(value) {
+  return typeof value === "string" && value !== "" && !value.includes('"') && !value.split(/\s+/).some((word) => word.startsWith("-"));
+}
+
+/** K1 / K2: the search term is exactly the confirmed value, in one form and never a mix: the query, or one keywords entry holding the value, plain or in one pair of double quotes. */
+function searchTermMatches(input, value) {
+  if (typeof value !== "string" || value === "") return false;
+  if (has(input, "query")) return input.query === value && !has(input, "keywords") && !has(input, "natural_language_query");
+  if (!isSearchable(value)) return false;
+  if (!Array.isArray(input.keywords) || input.keywords.length !== 1) return false;
+  if (input.keywords[0] !== value && input.keywords[0] !== `"${value}"`) return false;
+  return !has(input, "natural_language_query") || input.natural_language_query === "" || input.natural_language_query === value;
+}
+
+const onlyKeys = (input, keys) => Object.keys(input).every((key) => keys.includes(key));
+const isInput = (input) => !!input && typeof input === "object" && !Array.isArray(input);
+const limitOk = (limit) => limit === undefined || (typeof limit === "number" && Number.isInteger(limit) && limit >= 1 && limit <= 20);
+
+/** The exact input a lookup run may search people with. Amendment 24 G4: besides the term, only response_format and a limit up to 20. */
+export function lookupSearchInputMatches(input, handle) {
+  if (!isInput(input) || !onlyKeys(input, ["query", "keywords", "natural_language_query", "response_format", "limit"])) return false;
+  if (input.response_format !== undefined && input.response_format !== "concise" && input.response_format !== "detailed") return false;
+  return searchTermMatches(input, handle) && limitOk(input.limit);
+}
+
+/** The exact input a channels run may search with: the term, public_channel, concise, and an optional limit up to 20. */
+export function channelsSearchInputMatches(input, query) {
+  if (!isInput(input) || !onlyKeys(input, ["query", "keywords", "natural_language_query", "channel_types", "response_format", "limit"])) return false;
+  if (input.channel_types !== "public_channel" || input.response_format !== "concise") return false;
+  return searchTermMatches(input, query) && limitOk(input.limit);
+}
+
 function deny() {
   try {
     process.stderr.on("error", () => {});
@@ -87,36 +124,12 @@ function main() {
   if (hook.tool_name === "ToolSearch") process.exit(0);
 
   if (mode === "lookup") {
-    if (hook.tool_name !== LOOKUP_TOOL) deny();
-    const input = hook.tool_input;
-    if (!input || typeof input !== "object" || Array.isArray(input)) deny();
-    // Amendment 24 G4: lookup input allows only query, response_format and limit.
-    for (const key of Object.keys(input)) {
-      if (key === "query" || key === "response_format" || key === "limit") continue;
-      deny();
-    }
-    if (typeof input.query !== "string" || input.query !== expected.to_handle) deny();
-    if (input.response_format !== undefined && input.response_format !== "concise" && input.response_format !== "detailed") deny();
-    if (input.limit !== undefined) {
-      if (typeof input.limit !== "number" || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 20) deny();
-    }
+    if (hook.tool_name !== LOOKUP_TOOL || !lookupSearchInputMatches(hook.tool_input, expected.to_handle)) deny();
     claimSlot(expectedPath);
   }
 
   if (mode === "channels") {
-    if (hook.tool_name !== CHANNELS_TOOL) deny();
-    const input = hook.tool_input;
-    if (!input || typeof input !== "object" || Array.isArray(input)) deny();
-    for (const key of Object.keys(input)) {
-      if (key === "query" || key === "channel_types" || key === "response_format" || key === "limit") continue;
-      deny();
-    }
-    if (typeof input.query !== "string" || input.query !== expected.query) deny();
-    if (input.channel_types !== "public_channel") deny();
-    if (input.response_format !== "concise") deny();
-    if (input.limit !== undefined) {
-      if (typeof input.limit !== "number" || !Number.isInteger(input.limit) || input.limit < 1 || input.limit > 20) deny();
-    }
+    if (hook.tool_name !== CHANNELS_TOOL || !channelsSearchInputMatches(hook.tool_input, expected.query)) deny();
     claimSlot(expectedPath);
   }
 
@@ -136,7 +149,7 @@ function main() {
   claimSlot(expectedPath);
 }
 
-// The runner imports DENY_REASON from this module, so main runs only when this file is the entry point.
+// The runner imports from this module, so main runs only when this file is the entry point.
 // S27: compare real paths on both sides so a symlink still runs main, and never exit 0 when an expected-file argument was passed.
 function isEntryPoint() {
   try {

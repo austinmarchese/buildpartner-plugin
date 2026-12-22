@@ -1,16 +1,34 @@
 #!/usr/bin/env node
 // Issue 2209: opens the local Chief of Staff app in its own window.
 // Starts the bundled local server on 127.0.0.1, reads its URL line, and opens that address with openAppWindow.
-// No credential, no file written, no shell string, and no network call of its own.
+// No credential, no shell string, and no network call of its own. The only file written is a local window's launch file (below).
 // Directive 2275 N10: it also starts the local runner through cos-open's ensureRunner. The window never waits on it,
 // so a runner that fails or is slow never stops the window from opening.
+// Local slice 1c K1 and K8: a local window's line carries a one-time code. That code never reaches a command line or this
+// launcher's output: launch.mjs writes it into a 0600 launch file in a 0700 folder, and the browser is handed that file's URL.
 import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const URL_RE = /^COS_LOCAL_URL=(http:\/\/127\.0\.0\.1:(4782[3-9]|4783[0-2])\/)$/;
+// The hosted window's bare root, or a local window's one-time launch URL (local slice 1b K3), nothing else.
+const URL_RE = /^COS_LOCAL_URL=(http:\/\/127\.0\.0\.1:(4782[3-9]|4783[0-2])\/(?:__cos_local\/open\?code=[0-9a-f]{64})?)$/;
+const OPEN_RE = /^http:\/\/127\.0\.0\.1:(\d+)\/__cos_local\/open\?code=([0-9a-f]{64})$/;
+
+/** The URL to open: the hosted root unchanged, or for a local window the file URL of a fresh launch file. Null when that file can't be written. */
+async function launchTarget(url) {
+  const m = OPEN_RE.exec(url);
+  if (!m) return url;
+  try {
+    const mod = await import(pathToFileURL(join(ROOT, "cos-local", "launch.mjs")).href);
+    const f = mod.writeLaunchFile(join(homedir(), ".buildpartner", "cos"), Number(m[1]), m[2]);
+    return f && typeof f.url === "string" ? f.url : null;
+  } catch {
+    return null;
+  }
+}
 const TIMEOUT_MS = 5000;
 
 function stopChild(child) {
@@ -167,6 +185,19 @@ function startRunnerInBackground() {
 }
 
 async function main() {
+  if (process.argv.includes("--mark-ok")) {
+    const { markOk } = await import("./cos-app-mark.mjs");
+    const line = markOk();
+    process.stdout.write(line + "\n", () => process.exit(line.startsWith("FAILED") ? 1 : 0));
+    return;
+  }
+  // D7b: --make-app builds the Dock launcher and does nothing else: no server, no window, no runner.
+  if (process.argv.includes("--make-app")) {
+    const { makeApp } = await import("./cos-app-make.mjs");
+    const line = makeApp();
+    process.stdout.write(line + "\n", () => process.exit(line.startsWith("FAILED") ? 1 : 0));
+    return;
+  }
   startRunnerInBackground();
   const serverPath = join(ROOT, "cos-local", "server.mjs");
   const bundleDir = join(ROOT, "cos-local", "bundle");
@@ -175,9 +206,14 @@ async function main() {
     emit("FAILED " + started.reason, 1);
     return;
   }
+  const target = await launchTarget(started.url);
+  if (!target) {
+    emit("FAILED open-failed", 1);
+    return;
+  }
   let line;
   try {
-    line = await openWindow(started.url);
+    line = await openWindow(target);
   } catch {
     emit("FAILED open-failed", 1);
     return;

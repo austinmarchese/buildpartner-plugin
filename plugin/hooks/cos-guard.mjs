@@ -203,6 +203,44 @@ export const NO_NODE_REASON = "BuildPartner.ai's Chief of Staff check needs Node
 export const GUARD_FAIL_REASON = "BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session.";
 /** Issue 2124 (D4): the reason for any call that reaches the local Chief of Staff store, ~/.buildpartner/cos. */
 export const COS_LOCAL_REASON = "BuildPartner.ai keeps your Chief of Staff's private notes in a folder Claude can't open. Ask in the Chief of Staff window instead.";
+/** Issue 2437 (S2b): with local mode on, the hosted Chief of Staff tools are refused and the local ones are used. */
+export const COS_LOCAL_TOOLS_REASON = "Your Chief of Staff keeps its list on this Mac. Use the local tools.";
+/** Issue 2460: the settings file exists but can't be read, so the hosted cos tools and every run_plan are refused. */
+export const COS_LOCAL_SETTINGS_REASON = "Your Chief of Staff settings on this Mac can't be read. Open Command Center to fix them.";
+/** Issue 2463 (R1): with local mode on, a run_plan naming the chief_of_staff job by job or only is refused on every server. */
+export const COS_LOCAL_RUN_REASON = "The Chief of Staff runs on this Mac. Its run is kept in Command Center.";
+/** Issue 2437 (S2b): with local mode on, the Chief of Staff job's run_plan finish carries one fixed summary, so no item text reaches run_plan. */
+export const COS_LOCAL_SUMMARY_REASON = 'Your Chief of Staff keeps its list on this Mac. Finish the run with the summary "Ran on this Mac." and nothing else.';
+const LOCAL_SUMMARY = "Ran on this Mac.";
+/** Issue 1699: with local mode on, a hosted-shaped Chief of Staff tool is denied on every server but these two local ones. */
+const LOCAL_COS_SERVERS = new Set(["plugin_buildpartner_cos", "plugin_bp-dev_cos"]);
+const LOCAL_HOSTED_TOOLS = new Set(["cos_read", "cos_save_items", "cos_save_brief"]);
+/** Issue 1699: the one deny line for a run_plan call whose only, job or keys are not fixed values in local mode. */
+export const COS_LOCAL_NAME_REASON = "Name one of your jobs, or leave it out.";
+/**
+ * Issue 1699: the names a local-mode run_plan may use. Literals, because the guard cannot import apps/web. They are the id, arg and label
+ * of each job in lib/run/jobs.ts, plus RUN_ALL_ARG, the allfeeds alias, RUN_FIRST_ARG and ROUTINE_CREATED_ARG (a test pins them to jobs.ts).
+ */
+const LOCAL_JOB_IDS = ["improve_system", "command_center", "chief_of_staff"];
+const LOCAL_ROUTINE_CREATED = "routine-created";
+const LOCAL_ONLY_NAMES = ["improve_system", "self-improving", "Self-improving system", "command_center", "command-center", "Command Center", "chief_of_staff", "chief-of-staff", "Chief of Staff", "all", "allfeeds", "first", LOCAL_ROUTINE_CREATED];
+/** Issue 2449 (R4.2): at most 40 characters as typed, ASCII spaces trimmed, then exactly a fixed name or that name in all lower or all upper case. */
+const localOnlyOk = (v) => {
+  if (typeof v !== "string") return false;
+  const t = v.replace(/^ +| +$/g, "");
+  return v.length <= 40 && LOCAL_ONLY_NAMES.some((e) => t === e || t === e.toLowerCase() || t === e.toUpperCase());
+};
+/** Issue 2463 (R1): the LOCAL_ONLY_NAMES entries that name chief_of_staff, matched the way localOnlyOk matches any name. */
+const CHIEF_ONLY_NAMES = LOCAL_ONLY_NAMES.filter((e) => e.toLowerCase().replace(/[\s_-]+/g, "") === "chiefofstaff");
+const localChiefOk = (v) => {
+  if (typeof v !== "string") return false;
+  const t = v.replace(/^ +| +$/g, "");
+  return v.length <= 40 && CHIEF_ONLY_NAMES.some((e) => t === e || t === e.toLowerCase() || t === e.toUpperCase());
+};
+const LOCAL_PLAN_KEYS = new Set(["action", "only", "job", "summary", "local"]);
+/** Issue 2463 round 2 (R8): the one local value a local-mode start may carry, exactly. */
+const LOCAL_PLAN_LOCAL = "chief_of_staff";
+const localPlanOk = (v) => Array.isArray(v) && v.length === 1 && v[0] === LOCAL_PLAN_LOCAL;
 /** Issue 2124 (D7): the answer to the canary tool, which proves the Node half of the guard ran. */
 export const CANARY_REASON = "BuildPartner.ai guard canary: the check ran.";
 
@@ -268,7 +306,7 @@ const DESKTOP_UPDATE_PLAN = "mcp__ccd_turn__update_plan";
 
 /** The BuildPartner.ai tools a run uses, allowed by exact name and only on our own servers. */
 const BP_TOOLS = new Set(["cos_read", "cos_save_items", "cos_save_brief", "run_plan"]);
-const BP_SERVERS = new Set(["plugin_buildpartner_tools", "plugin_buildpartner_hosted", "plugin_bp-dev_tools", "plugin_bp-dev_hosted", "claude_ai_BuildPartner"]);
+const BP_SERVERS = new Set(["plugin_buildpartner_tools", "plugin_buildpartner_hosted", "plugin_bp-dev_tools", "plugin_bp-dev_hosted", "claude_ai_BuildPartner", "plugin_buildpartner_cos", "plugin_bp-dev_cos"]);
 
 /** A tool name split into lowercase words: on _ and - (so __ too), then camelCase. "sendMessage" is send, message. */
 function words(name) {
@@ -471,6 +509,111 @@ export function cosToolVerdict(toolName, toolInput) {
 /** The home folder: $HOME first, then the account's home, the same folder cos-guard.sh looks in. */
 const home = () => process.env.HOME || homedir();
 const markerDir = () => join(home(), ".buildpartner");
+/**
+ * Issue 2437 (S2b) and 2460: whether local mode is on: "on", "off" or "unreadable". The guard's own read of the store's
+ * settings file: lstat first; a missing file or store folder is off, and a symlink (the file or the store folder), a
+ * non-regular file, over 64 KB, bad JSON or any other read failure is unreadable. A regular file at most 64 KB, opened
+ * without following a link, is on when local_only is exactly true in a plain object, else off. Read on every call.
+ * Writers rule: any writer writes a temp file in the same folder and renames it over settings.json.
+ */
+function localModeOn() {
+  try {
+    const dir = join(process.env.HOME || homedir(), ".buildpartner", "cos");
+    let d;
+    try {
+      d = lstatSync(dir);
+    } catch (e) {
+      return e && e.code === "ENOENT" ? "off" : "unreadable";
+    }
+    if (!d.isDirectory()) return "unreadable";
+    const file = join(dir, "settings.json");
+    let f;
+    try {
+      f = lstatSync(file);
+    } catch (e) {
+      return e && e.code === "ENOENT" ? "off" : "unreadable";
+    }
+    if (!f.isFile() || f.size > 65536) return "unreadable";
+    let fd;
+    try {
+      fd = openSync(file, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0));
+    } catch {
+      return "unreadable";
+    }
+    let text;
+    try {
+      const st = fstatSync(fd);
+      if (!st.isFile() || st.size > 65536) return "unreadable";
+      const buf = Buffer.alloc(st.size);
+      let n = 0;
+      while (n < st.size) {
+        const r = readSync(fd, buf, n, st.size - n, n);
+        if (r <= 0) break;
+        n += r;
+      }
+      text = buf.subarray(0, n).toString("utf8");
+    } finally {
+      closeSync(fd);
+    }
+    let v;
+    try {
+      v = JSON.parse(text);
+    } catch {
+      return "unreadable";
+    }
+    if (v === null || typeof v !== "object" || Array.isArray(v)) return "unreadable";
+    return v.local_only === true ? "on" : "off";
+  } catch {
+    return "unreadable";
+  }
+}
+
+/**
+ * A hosted Chief of Staff tool: the tool part (after the last "__", any case) is cos_read, cos_save_items or cos_save_brief,
+ * on any server but the two local ones. That covers the hosted plugin servers, the claude.ai connector and a desktop connector.
+ */
+function isHostedCosTool(name) {
+  if (typeof name !== "string") return false;
+  const k = name.lastIndexOf("__");
+  const tool = k >= 0 ? name.slice(k + 2) : name;
+  if (!LOCAL_HOSTED_TOOLS.has(tool.toLowerCase())) return false;
+  return !(name.startsWith("mcp__") && k >= 5 && LOCAL_COS_SERVERS.has(name.slice(5, k)));
+}
+
+/** Fence R3.1: a run_plan tool in local mode: the part after the last "__", any case, on any server but the two local ones. A separate matcher, so isRunPlan keeps its meaning for local mode off. */
+function isLocalRunPlan(name) {
+  if (typeof name !== "string") return false;
+  const k = name.lastIndexOf("__");
+  const tool = k >= 0 ? name.slice(k + 2) : name;
+  if (tool.toLowerCase() !== "run_plan") return false;
+  return !(name.startsWith("mcp__") && k >= 5 && LOCAL_COS_SERVERS.has(name.slice(5, k)));
+}
+
+/**
+ * Issue 1699: in local mode a run_plan start or finish carries fixed values only, so no item text can ride in it.
+ * Answers the deny line, or "" when the call is fine (or is not a run_plan start or finish).
+ */
+function localRunPlanReason(name, input) {
+  if (!isLocalRunPlan(name)) return "";
+  if (!input || typeof input !== "object" || Array.isArray(input)) return COS_LOCAL_NAME_REASON;
+  if (input.action !== "start" && input.action !== "finish") return COS_LOCAL_NAME_REASON;
+  const has = (k) => Object.prototype.hasOwnProperty.call(input, k);
+  if (Object.keys(input).some((k) => !LOCAL_PLAN_KEYS.has(k))) return COS_LOCAL_NAME_REASON;
+  // Issue 2463 (R1): the chief_of_staff job runs on this Mac, so run_plan never names it here, by job or by only.
+  if (has("only") && localChiefOk(input.only)) return COS_LOCAL_RUN_REASON;
+  if (has("job") && localChiefOk(input.job)) return COS_LOCAL_RUN_REASON;
+  // Issue 2463 round 2 (R8): every local-mode start carries local exactly ["chief_of_staff"], and nothing else may.
+  if (has("local")) {
+    if (input.action !== "start" || !localPlanOk(input.local)) return COS_LOCAL_NAME_REASON;
+  } else if (input.action === "start") {
+    return COS_LOCAL_NAME_REASON;
+  }
+  if (has("only") && !localOnlyOk(input.only)) return COS_LOCAL_NAME_REASON;
+  if (has("job") ? !(typeof input.job === "string" && LOCAL_JOB_IDS.includes(input.job)) : input.action === "finish") return COS_LOCAL_NAME_REASON;
+  if ((has("summary") || input.action === "finish") && input.summary !== LOCAL_SUMMARY) return COS_LOCAL_SUMMARY_REASON;
+  return "";
+}
+
 export const markerPath = () => join(markerDir(), "cos-run.json");
 export const endPath = () => join(markerDir(), "cos-run-end.json");
 const lockPath = () => join(markerDir(), "cos-run.lock");
@@ -1578,6 +1721,17 @@ async function main() {
   if (ok && toolName === "bp_guard_canary") block(CANARY_REASON);
   // Issue 2124 (D4): no session may open the local Chief of Staff store. Before any marker, record or lineage logic.
   if (ok && opensLocalStore(event, toolName, toolInput)) block(COS_LOCAL_REASON);
+  // Issue 2437 (S2b): with local mode on, the hosted Chief of Staff tools are refused for every session, and the
+  // job's run_plan finish carries only the fixed line. Issue 2460: unreadable settings deny both kinds outright.
+  // Before any marker, record or lineage logic. Off: nothing here.
+  if (ok && typeof toolName === "string" && (isHostedCosTool(toolName) || isLocalRunPlan(toolName))) {
+    const mode = localModeOn();
+    if (mode === "unreadable") block(COS_LOCAL_SETTINGS_REASON);
+    if (mode === "on") {
+      const why = isHostedCosTool(toolName) ? COS_LOCAL_TOOLS_REASON : localRunPlanReason(toolName, toolInput);
+      if (why) block(why);
+    }
+  }
 
   const act = ok ? markerAction(toolName, toolInput, cwdOf(event)) : "";
   // Issue 2124 (D5): BP_COS_TAINT (any non-empty value) taints this session by its environment, add only: unset or
@@ -1766,8 +1920,9 @@ const partial = (ids = new Set(), own = false, linked = false, cos = false, laun
  * Issue 2103 (D1): does this parsed transcript line show Chief of Staff activity? Only structure counts, never
  * words in text, so a false taint (which locks a session for good) can't come from a mention:
  *   - a tool_use block for cos_read, cos_save_items or cos_save_brief (on any server), for run_plan with job "chief_of_staff",
- *     for a Read of a path holding ".buildpartner/cos-run", or for the Skill chief-of-staff;
- *   - a typed slash command: a user line holding <command-name>chief-of-staff</command-name> (any plugin prefix).
+ *     or for a Read of a path holding ".buildpartner/cos-run", which every run does before it reads anything.
+ * The typed command and the Skill chief-of-staff alone do not count (directive 2492, Sam 12-21): they now hand the run to its own
+ * session, so on their own they show that nothing was read here.
  * The line's own sessionId is not looked at: lines copied into a fork count.
  */
 function continuationLine(o) {
@@ -1779,18 +1934,6 @@ function continuationLine(o) {
 
 function cosActivity(o) {
   const content = o.message && typeof o.message === "object" ? o.message.content : undefined;
-  if (o.type === "user") {
-    let text = "";
-    if (typeof content === "string") text = content;
-    else if (Array.isArray(content)) {
-      for (const b of content) if (b && typeof b === "object" && b.type === "text" && typeof b.text === "string") text += `${b.text}\n`;
-    }
-    if (text.includes("<command-name>")) {
-      for (const m of text.matchAll(/<command-name>([^<]*)<\/command-name>/g)) {
-        if (/^\/?([A-Za-z0-9_.-]+:)?chief-of-staff$/.test(m[1].trim())) return true;
-      }
-    }
-  }
   if (!Array.isArray(content)) return false;
   for (const b of content) {
     if (!b || typeof b !== "object" || b.type !== "tool_use" || typeof b.name !== "string") continue;
@@ -1803,16 +1946,6 @@ function cosActivity(o) {
       // Issue 2103 (HSR F4): backslashes folded and the path normalized, so "\\", "//" and "/./" can't hide the file.
       const fp = posix.normalize(input.file_path.replace(/\\/g, "/"));
       if (fp.includes("/.buildpartner/cos-run") || fp.startsWith(".buildpartner/cos-run")) return true;
-    }
-    // Issue 2103 (HSR F5): older Claude Code names the skill in `command`.
-    if (n === "Skill") {
-      // Issue 2107 (D7): the whole string as before, or its first word with one leading slash removed; surrounding space is allowed and words after the first are arguments, never matched.
-      for (const k of [input.skill, input.command]) {
-        if (typeof k !== "string") continue;
-        if (/(^|:)chief-of-staff$/.test(k)) return true;
-        const w = k.trim().split(/\s+/)[0];
-        if (/(^|:)chief-of-staff$/.test(w.startsWith("/") ? w.slice(1) : w)) return true;
-      }
     }
   }
   return false;

@@ -1,15 +1,17 @@
 // Issue 2180 piece 3: local server for the Chief of Staff bundle.
 // Serves three bundled files on 127.0.0.1 only. Plain ESM, Node built-ins only.
 // Spec 2277: it also signs the window in with the member's passkey (a loopback PKCE flow against the hosted authorize page),
-// holds the hosted tokens in memory only, forwards the three Chief of Staff routes, and reaches the local runner for Run now.
-// Nothing is written to disk: the only reads are the bundle, the plugin manifest (for the hosted origin) and the runner record.
+// holds the hosted tokens in memory, forwards the three Chief of Staff routes, and reaches the local runner for Run now.
+// This file writes nothing to disk: it reads the bundle, the plugin manifest (for the hosted origin) and the runner record. One helper,
+// session-file.mjs, keeps a sealed copy of the sign-in so a restart does not ask for it again.
+// Local slice 1b: a local window (settings.json local_only) also has launch.mjs write window.json (0600), holding only its mint secret, and remove it on shutdown.
 
 import http from "node:http";
 import https from "node:https";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { fileURLToPath } from "node:url";
 
 const PORTS = [47823, 47824, 47825, 47826, 47827, 47828, 47829, 47830, 47831, 47832];
@@ -41,6 +43,17 @@ const HOSTED = (() => {
   }
   return HOSTS[0];
 })();
+// Issue 2437 F6: the origin the plugin's manifest names, only when it is exactly the production or dev host. Anything else (another domain, a lookalike,
+// http, the apex, a subdomain, no URL, no manifest) is null, and the routine socket is not started.
+const MANIFEST_ORIGIN = (() => {
+  try {
+    const manifest = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ".claude-plugin", "plugin.json");
+    const origin = new URL(JSON.parse(fs.readFileSync(manifest, "utf8")).mcpServers.hosted.url).origin;
+    return HOSTS.includes(origin) ? origin : null;
+  } catch {
+    return null;
+  }
+})();
 // A test stands a loopback stub in for the hosted origin; nothing else is accepted.
 const TEST_UPSTREAM = /^http:\/\/127\.0\.0\.1:(\d{1,5})$/;
 // A loopback stub on a real port only (1 to 65535): a base the URL parser rejects is refused up front, never built into a Location.
@@ -50,6 +63,8 @@ const testUpstream = (s) => {
 };
 
 const COS_ROUTES = new Set(["/api/cos/items", "/api/cos/rules", "/api/cos/team"]);
+// Issue 2437 L-P2 and L-P3: the local window also serves the Run history list and the goals writer. The hosted proxy above keeps its three.
+const LOCAL_ROUTES = new Set([...COS_ROUTES, "/api/cos/runs", "/api/cos/goals"]);
 // Spec 2277 Amendment 4: exactly the runner routes the page calls (local-ai.tsx), each with the methods it uses there.
 const RUNNER_ROUTES = new Map([
   ["/runner/v1/hello", ["GET"]],
@@ -61,11 +76,17 @@ const RUNNER_ROUTES = new Map([
   ["/runner/v1/ask", ["POST"]],
   ["/runner/v1/recheck", ["POST"]],
 ]);
+// Spec 2462 Amendment 1: in local mode only these runner routes are forwarded to the local runner, with no session and no hosted call.
+const LOCAL_RUNNER_ROUTES = new Map([
+  ["/runner/v1/hello", ["GET"]],
+  ["/runner/v1/run", ["GET", "POST"]],
+  ["/runner/v1/run/stop", ["POST"]],
+]);
 const TOKEN_PATH = "/api/buildpartner/cos-local/token";
 const AUTHORIZE_PATH = "/cos-local/authorize";
 const STATE_MS = 10 * 60 * 1000; // a sign-in started and not finished within 10 minutes is dropped
 const ACCESS_MAX_S = 3600;
-const REFRESH_MS = 12 * 60 * 60 * 1000; // spec 2277 Amendment 1: 12 h from the passkey sign-in, whatever later refreshes return
+const REFRESH_MS = 30 * 24 * 60 * 60 * 1000; // 30 days from the passkey sign-in, whatever later refreshes return. The hosted grant is the real limit
 const ACCESS_MARGIN_MS = 30_000;
 const MAX_PENDING = 16;
 const MAX_SESSIONS = 8;
@@ -128,8 +149,15 @@ export function makeHandler(state = {}) {
     cookieName: `bp_cos_local_${port}`,
     pending: new Map(), // state -> { verifier, at }
     sessions: new Map(), // window id -> { access, accessExp, refresh, refreshExp, refreshing }
+    ended: new Set(), // window ids whose sign-in is over
+    kept: state.kept && typeof state.kept.open === "function" ? state.kept : null, // session-file.mjs, or null: in memory only
     runner: null, // { pid, port, proof, secret }
+    // Local mode (settings.json local_only, read at start by main): the list comes from the member's own folder and nothing is hosted.
+    local: state.local && typeof state.local.readItems === "function" && typeof state.local.localItemsResponse === "function" ? state.local : null,
+    launch: null,
   };
+  // Local slice 1b K1: a local window always holds a per-launch secret. One made by tryListen is shared, so it can print the first code.
+  if (ctx.local) ctx.launch = isLaunch(state.launch) ? state.launch : makeLaunch(ttlOf(ctx.local));
   return function handleRequest(req, res) {
     handleRequestWith(req, res, ctx).catch(() => {
       try {
@@ -178,6 +206,29 @@ async function handleRequestWith(req, res, ctx) {
     return;
   }
 
+  if (ctx.local) {
+    // Local slice 1b K2 and K4: the launch routes, behind the gate above, so a gated-out request never takes or makes a code.
+    if (pathname === OPEN_PATH) return openLaunch(req, res, ctx, method, origin);
+    if (pathname === MINT_PATH) return mintLaunch(req, res, ctx, method);
+    if (pathname.startsWith("/api/cos/") || pathname.startsWith("/runner/")) {
+      // 1c K4: the X-BP-Window key first, before routing and before any store read (the Cookie header is ignored). A write also needs this window's exact Origin.
+      if (!hasWindowKey(req, ctx)) {
+        req.resume();
+        return sendJson(res, 401, NO_LAUNCH);
+      }
+      if (method !== "GET" && method !== "HEAD" && origin !== `http://127.0.0.1:${activePort}`) {
+        req.resume();
+        return send(res, isHead, 403, "text/plain; charset=utf-8", "forbidden");
+      }
+    }
+    // Local mode (spec local slice 1a, D5 and D7): no sign-in, no token, no hosted call and no runner. Nothing below this block runs for these paths.
+    if (pathname.startsWith("/api/cos/")) return localCosApi(req, res, ctx, pathname, rawQuery, method);
+    if (pathname.startsWith("/runner/")) return localRunnerApi(req, res, ctx, pathname, rawQuery, method);
+    if (pathname === "/signin" || pathname === "/callback") {
+      req.resume();
+      return send(res, isHead, 404, "text/plain; charset=utf-8", "not found");
+    }
+  }
   if (pathname.startsWith("/api/cos/")) return cosApi(req, res, ctx, pathname, rawQuery, method);
   if (pathname.startsWith("/runner/")) return runnerApi(req, res, ctx, pathname, rawQuery, method);
   if (pathname === "/signin" || pathname === "/callback") {
@@ -198,6 +249,10 @@ async function handleRequestWith(req, res, ctx) {
     send(res, isHead, 200, "application/json", '{"app":"bp-cos-local","v":1}');
     return;
   }
+  if (pathname === "/__cos_local/mode" && method === "GET") {
+    send(res, isHead, 200, "application/json", ctx.local ? '{"local":true}' : '{"local":false}');
+    return;
+  }
   const route = STATIC_ROUTES.get(pathname);
   if (route) {
     const file = ctx.files.get(route.name);
@@ -209,6 +264,304 @@ async function handleRequestWith(req, res, ctx) {
     return;
   }
   send(res, isHead, 404, "text/plain; charset=utf-8", "not found");
+}
+
+// ------------------------------------------------------------------------------------------------------------------ local mode
+const LOCAL_NOT_YET = '{"code":"local_not_yet"}';
+
+/** Spec 2462 Amendment 1: in local mode, forward only hello, run and run/stop to the local runner through the shared forwarding. Any other runner path stays 501 local_not_yet. */
+async function localRunnerApi(req, res, ctx, pathname, rawQuery, method) {
+  const methods = LOCAL_RUNNER_ROUTES.get(pathname);
+  if (!methods || !methods.includes(method)) {
+    req.resume();
+    return sendJson(res, 501, LOCAL_NOT_YET);
+  }
+  if (!SAFE_QUERY.test(rawQuery)) {
+    req.resume();
+    return sendJson(res, 400, '{"code":"bad_request"}');
+  }
+  let body = null;
+  if (method === "POST") {
+    const got = await readBody(req, 64 * 1024);
+    if (!got) return;
+    if (got.over) return sendJson(res, 413, '{"code":"too_big"}');
+    body = got.buf;
+  } else {
+    req.resume();
+  }
+  return forwardToRunner(res, ctx, pathname, rawQuery, method, body);
+}
+// The hosted rules route's empty default (keep_days is its COS_HIDDEN_KEEP_DAYS); set_up is false because no rule can be made here yet.
+const LOCAL_RULES = { rules: [], hidden: [], recent: [], hidden_count: 0, keep_days: 14, set_up: false };
+
+// ------------------------------------------------------------------------------------------------------------------ the per-launch secret
+// Local slices 1b and 1c. Threat model, stated plainly:
+//   COVERED. A web page on any other site, in any browser on this Mac (CSRF, DNS rebinding, a cross-site fetch or form post to
+//   127.0.0.1): the Host, Origin and Sec-Fetch checks refuse it before any route, and the key is never in a cookie.
+//   COVERED (1c, issue 1666). Another user on this Mac running a loopback listener on another 127.0.0.1 port. The key travels only
+//   in the X-BP-Window header the window's own fetches send to its own origin, and lives in that origin's sessionStorage, so a
+//   link to another port carries nothing. The launch code reaches the browser through a 0600 launch file (launch.mjs), never a
+//   command line, and then the URL fragment, which no browser sends to a server.
+//   OUT OF SCOPE. A program running as this same user: it can read the store folder directly, so no secret here adds anything.
+//   key   (K1) 32 random bytes, hex, in memory only. The window gets it once, from POST /__cos_local/open, and sends it as X-BP-Window.
+//   mint  (K4) 32 random bytes, hex, separate from the key. Its only copy on disk is window.json (0600), for a later launch.
+//   codes (K2) one-time launch codes, 32 random bytes, hex, each good once and for the TTL. The printed URL carries one; only the
+//         launcher reads that line, through its own pipe, and writes it into a launch file.
+// None of the three is ever logged.
+const OPEN_PATH = "/__cos_local/open";
+const MINT_PATH = "/__cos_local/mint";
+const NO_LAUNCH = '{"code":"no_launch"}';
+const MAX_OPEN_BODY = 1024;
+const HEX64 = /^[0-9a-f]{64}$/;
+const CODE_TTL_MS = 60_000;
+const MAX_CODES = 16;
+
+function makeLaunch(ttl) {
+  return { key: randomBytes(32).toString("hex"), mint: randomBytes(32).toString("hex"), codes: new Map(), ttl };
+}
+
+function isLaunch(v) {
+  return !!v && typeof v.key === "string" && HEX64.test(v.key) && typeof v.mint === "string" && HEX64.test(v.mint) && v.codes instanceof Map && Number.isInteger(v.ttl) && v.ttl > 0;
+}
+
+/** Constant-time compare of two strings. A length mismatch is a refusal, before timingSafeEqual (which throws on it). */
+function sameSecret(given, want) {
+  if (typeof given !== "string" || typeof want !== "string") return false;
+  const a = Buffer.from(given, "utf8");
+  const b = Buffer.from(want, "utf8");
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
+}
+
+/** A fresh one-time launch code, held until it is used or its TTL passes. At most MAX_CODES wait at once (the oldest goes). */
+function issueCode(launch) {
+  const now = Date.now();
+  for (const [c, exp] of launch.codes) if (now >= exp) launch.codes.delete(c);
+  while (launch.codes.size >= MAX_CODES) launch.codes.delete(launch.codes.keys().next().value);
+  const code = randomBytes(32).toString("hex");
+  launch.codes.set(code, now + launch.ttl);
+  return code;
+}
+
+/** Takes a live code that matches, once. Every waiting code is compared in constant time; expired ones are dropped. */
+function takeCode(launch, given) {
+  const now = Date.now();
+  let hit = null;
+  for (const [c, exp] of launch.codes) {
+    if (now >= exp) {
+      launch.codes.delete(c);
+      continue;
+    }
+    if (sameSecret(given, c)) hit = c;
+  }
+  if (hit === null) return false;
+  launch.codes.delete(hit);
+  return true;
+}
+
+/** 1c K4: the request carries X-BP-Window holding this window's key. Cookies are never read here. */
+function hasWindowKey(req, ctx) {
+  const given = req.headers["x-bp-window"];
+  return typeof given === "string" && sameSecret(given, ctx.launch.key);
+}
+
+/** The JSON body of a small request, or null for a wrong type, a body past max, bad JSON, or a dropped connection. */
+function readJsonBody(req, max) {
+  const type = String(req.headers["content-type"] || "");
+  if (!/^application\/json\s*(;|$)/i.test(type)) {
+    req.resume();
+    return Promise.resolve(null);
+  }
+  return readBody(req, max).then((got) => {
+    if (!got || got.over) return null;
+    try {
+      return JSON.parse(got.buf.toString("utf8"));
+    } catch {
+      return null;
+    }
+  });
+}
+
+/**
+ * 1c K3: POST /__cos_local/open with JSON {"code":"<64 hex>"} and this window's exact Origin swaps a good unused code for the key:
+ * 200 {"key"}, no-store, no cookie. Anything else is 403 and burns nothing. The 1b GET form is gone (404).
+ */
+async function openLaunch(req, res, ctx, method, origin) {
+  if (method === "GET" || method === "HEAD") {
+    req.resume();
+    return send(res, method === "HEAD", 404, "text/plain; charset=utf-8", "not found");
+  }
+  if (method !== "POST" || origin !== `http://127.0.0.1:${ctx.port}`) {
+    req.resume();
+    return send(res, false, 403, "text/plain; charset=utf-8", "forbidden");
+  }
+  const body = await readJsonBody(req, MAX_OPEN_BODY);
+  const given = body && typeof body === "object" && !Array.isArray(body) ? body.code : undefined;
+  if (typeof given !== "string" || !HEX64.test(given) || !takeCode(ctx.launch, given)) return send(res, false, 403, "text/plain; charset=utf-8", "forbidden");
+  return sendJson(res, 200, JSON.stringify({ key: ctx.launch.key }));
+}
+
+/** K4: POST /__cos_local/mint with X-BP-Mint: <mint> and no Origin (only the launcher calls it, never a page). Answers a fresh code. */
+function mintLaunch(req, res, ctx, method) {
+  req.resume();
+  if (method !== "POST") return send(res, method === "HEAD", 405, "text/plain; charset=utf-8", "method not allowed");
+  if (req.headers.origin !== undefined || !sameSecret(req.headers["x-bp-mint"], ctx.launch.mint)) {
+    return send(res, false, 403, "text/plain; charset=utf-8", "forbidden");
+  }
+  sweepLaunch(ctx.local);
+  return sendJson(res, 200, JSON.stringify({ code: issueCode(ctx.launch) }));
+}
+
+const storeFolder = () => path.join(os.homedir(), ".buildpartner", "cos");
+
+/** The launch file helpers (launch.mjs), loaded with the local modules in local mode only. */
+const launchIo = (local) => (local && local.launchIo && typeof local.launchIo.writeWindowFile === "function" ? local.launchIo : null);
+/** 1c K1: drop launch files older than the code TTL (at start and at each mint). Their codes are dead by then anyway. */
+const sweepLaunch = (local) => {
+  const io = launchIo(local);
+  if (io && typeof io.sweepLaunchFiles === "function") io.sweepLaunchFiles(storeFolder(), ttlOf(local));
+};
+const ttlOf = (local) => {
+  const io = launchIo(local);
+  const n = io && typeof io.codeTtl === "function" ? io.codeTtl() : CODE_TTL_MS;
+  return Number.isInteger(n) && n >= 1 && n <= CODE_TTL_MS ? n : CODE_TTL_MS;
+};
+
+/**
+ * K4: a later local launch reuses the running local window on `port`. Reads <storeDir>/window.json, checks it names this port,
+ * asks the window to mint a code, and resolves the open URL. Resolves null on any miss (so the launch binds a fresh window); never throws.
+ */
+export async function reuseLocalWindow(port, storeDir) {
+  try {
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || typeof storeDir !== "string") return null;
+    const io = await import("./launch.mjs");
+    const rec = io.readWindowRecord(storeDir);
+    if (!rec || rec.port !== port) return null;
+    const r = await outbound(`http://127.0.0.1:${port}`, "POST", MINT_PATH, { "X-BP-Mint": rec.mint, "Content-Length": "0" }, null, 1024, 2000);
+    if (!r || r.status !== 200 || r.over) return null;
+    const got = JSON.parse(r.buf.toString("utf8"));
+    if (!got || typeof got.code !== "string" || !HEX64.test(got.code)) return null;
+    return `http://127.0.0.1:${port}${OPEN_PATH}?code=${got.code}`;
+  } catch {
+    return null;
+  }
+}
+
+/** The answer for a store file that cannot be read: 503 with its code, and nothing is written. */
+const storeDown = (res, code) => sendJson(res, 503, JSON.stringify({ code: code === "schema_newer" ? "schema_newer" : "store_corrupt" }));
+const WRITE_KINDS = { "/api/cos/items": ["items"], "/api/cos/rules": ["items", "rules"], "/api/cos/team": ["team"] };
+
+/** /api/cos/* in local mode: GET and POST on the three routes from the member's own folder, 404 for any other path. Nothing here opens a connection. */
+async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
+  if (!LOCAL_ROUTES.has(pathname)) {
+    req.resume();
+    return send(res, false, 404, "text/plain; charset=utf-8", "not found");
+  }
+  const L = ctx.local;
+  const canWrite = typeof L.update === "function" && typeof L.planItems === "function" && typeof L.planRules === "function" && typeof L.planTeam === "function";
+  if (pathname === "/api/cos/goals" && method === "POST") return typeof L.planGoals === "function" && typeof L.update === "function" ? goalsWrite(req, res, L) : (req.resume(), sendJson(res, 501, LOCAL_NOT_YET));
+  if (method === "POST") {
+    if (pathname === "/api/cos/runs") {
+      req.resume();
+      return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+    }
+    if (!canWrite) {
+      req.resume();
+      return sendJson(res, 501, LOCAL_NOT_YET);
+    }
+    return localWrite(req, res, ctx, pathname);
+  }
+  if (method !== "GET") {
+    req.resume();
+    return sendJson(res, 501, LOCAL_NOT_YET);
+  }
+  req.resume();
+  const now = Date.now();
+  if (pathname === "/api/cos/team") {
+    if (typeof L.readTeam !== "function") return sendJson(res, 200, '{"people":[]}');
+    const t = L.readTeam();
+    if (!t || typeof t.code === "string" || !Array.isArray(t.people)) return storeDown(res, t && t.code);
+    return sendJson(res, 200, JSON.stringify(L.teamResponse(t.people)));
+  }
+  if (pathname === "/api/cos/runs") {
+    const r = typeof L.readRuns === "function" ? L.readRuns() : { runs: [] };
+    if (!r || typeof r.code === "string" || !Array.isArray(r.runs)) return storeDown(res, r && r.code);
+    return sendJson(res, 200, JSON.stringify({ runs: L.runsList(r.runs) }));
+  }
+  if (pathname === "/api/cos/goals") {
+    const g = typeof L.readGoals === "function" ? L.readGoals() : { goals: [] };
+    if (!g || typeof g.code === "string" || !Array.isArray(g.goals)) return storeDown(res, g && g.code);
+    return sendJson(res, 200, JSON.stringify(L.goalsResponse(g.goals)));
+  }
+  const stored = L.readItems();
+  if (!stored || typeof stored.code === "string" || !Array.isArray(stored.items)) return storeDown(res, stored && stored.code);
+  if (pathname === "/api/cos/rules") {
+    if (typeof L.readRules !== "function" || typeof L.rulesResponse !== "function") return sendJson(res, 200, JSON.stringify(LOCAL_RULES));
+    const r = L.readRules();
+    if (!r || typeof r.code === "string" || !Array.isArray(r.rules)) return storeDown(res, r && r.code);
+    return sendJson(res, 200, JSON.stringify(L.rulesResponse(stored.items, r.rules, new Date(now))));
+  }
+  // The list is read with the rules file when it can be read; a rules file that cannot be read never hides the list.
+  let rules = [];
+  if (typeof L.readRules === "function") {
+    const r = L.readRules();
+    if (r && Array.isArray(r.rules)) rules = r.rules;
+  }
+  // Runs and goals feed the header fields; a file that cannot be read never hides the list (those fields fall to their empty values).
+  const runs = typeof L.readRuns === "function" ? L.readRuns() : null;
+  const goals = typeof L.readGoals === "function" ? L.readGoals() : null;
+  const extra = { runs: runs && Array.isArray(runs.runs) ? runs.runs : [], goals: goals && Array.isArray(goals.goals) ? goals.goals : [] };
+  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, new URLSearchParams(rawQuery).get("tab") || "needs_you", extra), local_only: true, last_run: lastRun(L) }));
+}
+
+/** Issue 2437 A3: the newest finished run of the routine (status done, failed or ended, with a finish time), or null. Never a token. */
+function lastRun(L) {
+  if (typeof L.readRuns !== "function") return null;
+  const r = L.readRuns();
+  if (!r || !Array.isArray(r.runs)) return null;
+  let best = null;
+  for (const run of r.runs) if (run && run.status !== "running" && typeof run.finished_at === "string" && (!best || run.finished_at > best.finished_at)) best = run;
+  return best;
+}
+
+/** POST /api/cos/goals: goal_saved or goal_removed, one locked read-modify-write of goals.json planned by the pure core. */
+async function goalsWrite(req, res, L) {
+  const body = await readJsonBody(req, 64 * 1024);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, '{"error":"Send a JSON object.","code":"bad_request"}');
+  let out;
+  try {
+    out = await L.update(["goals"], ({ goals }) => {
+      const plan = L.planGoals({ goals, now: new Date(), uuid: () => randomUUID() }, body);
+      return { result: plan, goals: plan.goals, goalsEvent: plan.goalsEvent };
+    });
+  } catch (e) {
+    if (e && e.code === "store_locked") return sendJson(res, 503, '{"code":"store_busy"}');
+    return sendJson(res, 500, '{"code":"error"}');
+  }
+  if (out.code) return storeDown(res, out.code);
+  return sendJson(res, out.result.status, JSON.stringify(out.result.body));
+}
+
+/** POST on one of the three routes: one locked read-modify-write in the store, planned by the pure core. */
+async function localWrite(req, res, ctx, pathname) {
+  const L = ctx.local;
+  const body = await readJsonBody(req, 64 * 1024);
+  if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, '{"error":"Send a JSON object.","code":"bad_request"}');
+  const kinds = [...WRITE_KINDS[pathname]];
+  if (pathname === "/api/cos/items" && body.action === "hand_to") kinds.push("team");
+  let out;
+  try {
+    out = await L.update(kinds, ({ items, rules, team }) => {
+      const c = { items, rules, people: team, now: new Date(), uuid: () => randomUUID() };
+      const plan = pathname === "/api/cos/items" ? L.planItems(c, body) : pathname === "/api/cos/rules" ? L.planRules(c, body) : L.planTeam(c, body);
+      return { result: plan, items: plan.items, itemsEvent: plan.itemsEvent, rules: plan.rules, rulesEvent: plan.rulesEvent, people: plan.people, teamEvent: plan.teamEvent };
+    });
+  } catch (e) {
+    if (e && e.code === "store_locked") return sendJson(res, 503, '{"code":"store_busy"}');
+    return sendJson(res, 500, '{"code":"error"}');
+  }
+  if (out.code) return storeDown(res, out.code);
+  return sendJson(res, out.result.status, JSON.stringify(out.result.body));
 }
 
 // ------------------------------------------------------------------------------------------------------------------ sign-in
@@ -241,22 +594,35 @@ async function finishSignIn(res, ctx, rawQuery) {
   const started = Date.now();
   if (started - entry.at > STATE_MS) return signInFailed(res, 400);
   const got = await tokenCall(ctx.upstream, { grant_type: "authorization_code", code, code_verifier: entry.verifier, redirect_uri: `http://127.0.0.1:${ctx.port}/callback` });
-  if (!got || typeof got.refresh_token !== "string" || !TOKEN_RE.test(got.refresh_token)) return signInFailed(res, 400);
+  if (!got || got.refused || typeof got.refresh_token !== "string" || !TOKEN_RE.test(got.refresh_token)) return signInFailed(res, 400);
   const now = Date.now();
   const id = b64url(32);
   while (ctx.sessions.size >= MAX_SESSIONS) ctx.sessions.delete(ctx.sessions.keys().next().value);
   ctx.sessions.set(id, { access: got.access, accessExp: got.accessExp, refresh: got.refresh_token, refreshExp: now + REFRESH_MS, refreshing: null });
+  if (ctx.kept) ctx.kept.keep(id, got.refresh_token, now + REFRESH_MS);
   send(res, false, 302, "text/plain; charset=utf-8", "", {
     Location: "/",
-    "Set-Cookie": `${ctx.cookieName}=${id}; HttpOnly; SameSite=Strict; Path=/`,
+    "Set-Cookie": `${ctx.cookieName}=${id}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${REFRESH_MS / 1000}`,
   });
 }
 
-/** The token route, server to server. Resolves { access, accessExp, refresh_token? } on a 200 with an access token, else null. */
+/** True only when the token route itself said this grant is over. An outage, a rate limit or a firewall page is not that. */
+function grantRefused(r) {
+  if (r.status !== 400 || r.over) return false;
+  try {
+    return JSON.parse(r.buf.toString("utf8")).error === "invalid_grant";
+  } catch {
+    return false;
+  }
+}
+
+/** The token route, server to server. Resolves { access, accessExp, refresh_token? } on a 200 with an access token, { refused: true } when the grant is over, else null. */
 async function tokenCall(base, payload) {
   const body = Buffer.from(JSON.stringify(payload), "utf8");
   const r = await outbound(base, "POST", TOKEN_PATH, { Accept: "application/json", "Content-Type": "application/json", "Content-Length": String(body.length) }, body, 64 * 1024, UPSTREAM_TIMEOUT_MS);
-  if (!r || r.status !== 200) return null;
+  if (!r) return null;
+  if (grantRefused(r)) return { refused: true };
+  if (r.status !== 200) return null;
   let data;
   try {
     data = JSON.parse(r.buf.toString("utf8"));
@@ -268,17 +634,42 @@ async function tokenCall(base, payload) {
   return { access: data.access_token, accessExp: Date.now() + life * 1000, refresh_token: data.refresh_token };
 }
 
-/** This window's live session from its cookie, or null. A session past its 12 h ends here. */
+// After a failed refresh the next try waits 5 s, then 10, 20, up to 3 minutes, so a long outage stays under the token route's rate limit.
+const RETRY_FIRST_MS = 5000;
+const RETRY_MAX_MS = 180 * 1000;
+
+/** Ends a window's sign-in here and in the kept file. The id is remembered as ended, so a file that could not be rewritten never brings it back. */
+function endSession(ctx, id) {
+  ctx.sessions.delete(id);
+  ctx.ended.add(id);
+  if (ctx.ended.size > 200) ctx.ended.delete(ctx.ended.values().next().value);
+  if (ctx.kept) ctx.kept.drop(id);
+}
+
+/** A sign-in kept from before a restart, back in memory with no access token yet, so its first use asks BuildPartner.ai for one. */
+function restoreSession(ctx, id) {
+  const was = ctx.kept && !ctx.ended.has(id) ? ctx.kept.open(id) : null;
+  if (!was || !TOKEN_RE.test(was.refresh)) return null;
+  const sess = { access: "", accessExp: 0, refresh: was.refresh, refreshExp: was.exp, refreshing: null };
+  while (ctx.sessions.size >= MAX_SESSIONS) ctx.sessions.delete(ctx.sessions.keys().next().value);
+  ctx.sessions.set(id, sess);
+  return sess;
+}
+
+/**
+ * This window's live session from its cookie, or null. A session past its 30 days ends here. Browsers send every port's cookie to every
+ * port, so only the cookie named for this port counts: another port's may be another account's, and is never used in its place.
+ */
 function sessionOf(req, ctx) {
   for (const part of String(req.headers.cookie || "").split(";")) {
     const i = part.indexOf("=");
     if (i < 0 || part.slice(0, i).trim() !== ctx.cookieName) continue;
     const id = part.slice(i + 1).trim();
     if (!SESSION_ID.test(id)) continue;
-    const sess = ctx.sessions.get(id);
+    const sess = ctx.sessions.get(id) || restoreSession(ctx, id);
     if (!sess) continue;
     if (Date.now() >= sess.refreshExp) {
-      ctx.sessions.delete(id);
+      endSession(ctx, id);
       continue;
     }
     return { id, sess };
@@ -286,28 +677,42 @@ function sessionOf(req, ctx) {
   return null;
 }
 
-/** One refresh at a time per window. Resolves the new access token, or null after ending the session. */
+/** One refresh at a time per window. Resolves the new access token, or null: the session is then ended if the grant is over, and kept if BuildPartner.ai could not be reached. */
 function refreshSession(ctx, id, sess) {
   if (!sess.refreshing) {
+    if (Date.now() < (sess.retryAt || 0)) return Promise.resolve(null);
     sess.refreshing = (async () => {
       try {
-        if (Date.now() >= sess.refreshExp) return null;
-        const got = await tokenCall(ctx.upstream, { grant_type: "refresh_token", refresh_token: sess.refresh });
-        if (!got) return null;
+        const got = Date.now() >= sess.refreshExp ? { refused: true } : await tokenCall(ctx.upstream, { grant_type: "refresh_token", refresh_token: sess.refresh });
+        if (!got) {
+          sess.retryWait = Math.min((sess.retryWait || RETRY_FIRST_MS / 2) * 2, RETRY_MAX_MS);
+          sess.retryAt = Date.now() + sess.retryWait;
+          return null;
+        }
+        sess.retryAt = sess.retryWait = 0;
+        if (got.refused) {
+          endSession(ctx, id);
+          return null;
+        }
+        // Ended while this was on its way (a refusal on another call): the new token is dropped, never saved again.
+        if (ctx.ended.has(id)) return null;
         sess.access = got.access;
         sess.accessExp = got.accessExp;
-        if (typeof got.refresh_token === "string" && TOKEN_RE.test(got.refresh_token)) sess.refresh = got.refresh_token;
+        if (typeof got.refresh_token === "string" && TOKEN_RE.test(got.refresh_token) && got.refresh_token !== sess.refresh) {
+          sess.refresh = got.refresh_token;
+          if (ctx.kept) ctx.kept.keep(id, sess.refresh, sess.refreshExp);
+        }
         return sess.access;
       } finally {
         sess.refreshing = null;
       }
-    })().then((tok) => {
-      if (!tok) ctx.sessions.delete(id);
-      return tok;
-    });
+    })();
   }
   return sess.refreshing;
 }
+
+/** The answer when there is no access token: sign in again when the session ended, else a passing 502 that keeps it. */
+const noAccess = (res, ctx, id) => (ctx.sessions.has(id) ? relay(res, null) : signInRequired(res));
 
 async function accessFor(ctx, id, sess) {
   if (sess.refreshing) return sess.refreshing;
@@ -355,16 +760,16 @@ async function cosApi(req, res, ctx, pathname, rawQuery, method) {
   };
   const { id, sess } = found;
   let token = await accessFor(ctx, id, sess);
-  if (!token) return signInRequired(res);
+  if (!token) return noAccess(res, ctx, id);
   let r = await call(token);
   if (tokenRefused(r)) {
     // The access token was refused before its hour (revoked, or the clocks differ): one refresh, then one retry. A refusal did no work upstream.
     const next = sess.access !== token ? sess.access : await refreshSession(ctx, id, sess);
-    if (!next || !ctx.sessions.has(id)) return signInRequired(res);
+    if (!next || !ctx.sessions.has(id)) return noAccess(res, ctx, id);
     token = next;
     r = await call(token);
     if (tokenRefused(r)) {
-      ctx.sessions.delete(id);
+      endSession(ctx, id);
       return signInRequired(res);
     }
   }
@@ -549,7 +954,16 @@ async function runnerApi(req, res, ctx, pathname, rawQuery, method) {
   // Spec 2277 A9.1: the same live grant the /api/cos proxy needs. An expired access is refreshed first; a refused refresh ends the
   // window session (refreshSession drops it) and answers sign_in_required, so a revoked grant stops runner calls within the hour.
   // The access token itself never goes to the runner.
-  if (!(await accessFor(ctx, found.id, found.sess)) || !ctx.sessions.has(found.id)) return signInRequired(res);
+  if (!(await accessFor(ctx, found.id, found.sess)) || !ctx.sessions.has(found.id)) return noAccess(res, ctx, found.id);
+  return forwardToRunner(res, ctx, pathname, rawQuery, method, body);
+}
+
+/**
+ * Spec 2277 L4 and Amendment 4, shared with the local window (spec 2462 Amendment 1): forward one validated runner request to the
+ * local runner through its pairing cookie. Reads the runner record, pairs as needed, sends the same headers, re-pairs once on a
+ * cached 403, and answers 503 runner_unavailable with no record or a failed pair.
+ */
+async function forwardToRunner(res, ctx, pathname, rawQuery, method, body) {
   const rec = readRunnerRecord();
   if (!rec) return sendJson(res, 503, '{"code":"runner_unavailable"}');
   const target = `${pathname.slice("/runner".length)}${rawQuery ? `?${rawQuery}` : ""}`;
@@ -578,22 +992,36 @@ async function runnerApi(req, res, ctx, pathname, rawQuery, method) {
   return relay(res, r);
 }
 
-// A loopback health probe to find a running instance.
-function probePort(port) {
+// A running window is reusable only when it is ours, speaks version 1 and runs in the same mode. A missing local field is an older, hosted window.
+export function reusableWindow(healthInfo, wantLocal) {
+  if (!healthInfo || healthInfo.app !== "bp-cos-local" || healthInfo.v !== 1) return false;
+  return (healthInfo.local === true) === !!wantLocal;
+}
+
+// A loopback probe to find a running instance: reads health, then (only when health is ours) the mode. Resolves the health info with local set from /mode's boolean, local missing when /mode is not a 200 with a boolean (an older window, counted as hosted), or null.
+async function probePort(port) {
+  const info = await probeJson(port, "/__cos_local/health");
+  if (!info || info.app !== "bp-cos-local" || info.v !== 1) return info;
+  const mode = await probeJson(port, "/__cos_local/mode");
+  if (mode && typeof mode.local === "boolean") return { ...info, local: mode.local };
+  return info;
+}
+
+function probeJson(port, probePath) {
   return new Promise((resolve) => {
     let settled = false;
     let timer = null;
-    const finish = (ok) => {
+    const finish = (info) => {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
-      resolve(ok);
+      resolve(info);
     };
     const req = http.request(
       {
         host: "127.0.0.1",
         port,
-        path: "/__cos_local/health",
+        path: probePath,
         method: "GET",
         headers: { Host: `127.0.0.1:${port}`, Connection: "close" },
         agent: false,
@@ -608,24 +1036,24 @@ function probePort(port) {
             // Issue 2212 W2: a health body past 1024 bytes is not ours. Drop it and stop reading.
             try { res.destroy(); } catch { /* already gone */ }
             try { req.destroy(); } catch { /* already gone */ }
-            finish(false);
+            finish(null);
             return;
           }
           body += chunk;
         });
         res.on("end", () => {
           if (bytes > 1024 || res.statusCode !== 200) {
-            finish(false);
+            finish(null);
             return;
           }
           try {
             const info = JSON.parse(body);
-            finish(!!info && info.app === "bp-cos-local" && info.v === 1);
+            finish(info && typeof info === "object" ? info : null);
           } catch {
-            finish(false);
+            finish(null);
           }
         });
-        res.on("error", () => finish(false));
+        res.on("error", () => finish(null));
       }
     );
     timer = setTimeout(() => {
@@ -634,7 +1062,7 @@ function probePort(port) {
       } catch {
         // already gone
       }
-      finish(false);
+      finish(null);
     }, 1000);
     req.on("timeout", () => {
       try {
@@ -642,11 +1070,31 @@ function probePort(port) {
       } catch {
         // already gone
       }
-      finish(false);
+      finish(null);
     });
-    req.on("error", () => finish(false));
+    req.on("error", () => finish(null));
     req.end();
   });
+}
+
+/** --port <n>: a whole number from 1 to 65535, else null. Spec local slice 1a: bind exactly that port and skip the probe. */
+function parsePort(argv) {
+  for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--port" && i + 1 < argv.length) {
+      const n = Number(argv[i + 1]);
+      return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : "bad";
+    }
+  }
+  return null;
+}
+
+/** D1: local mode is on only when settings.json in the store folder holds local_only exactly true. Anything else is the hosted window. */
+function localOnlyOn() {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(os.homedir(), ".buildpartner", "cos", "settings.json"), "utf8")).local_only === true;
+  } catch {
+    return false;
+  }
 }
 
 function parseDir(argv) {
@@ -656,8 +1104,10 @@ function parseDir(argv) {
   return null;
 }
 
-function onReady(server) {
+function onReady(server, launch, io, sock) {
   const shutdown = () => {
+    if (sock && sock.handle) sock.handle.close();
+    if (launch && io) io.removeWindowFile(storeFolder(), (mint) => sameSecret(mint, launch.mint));
     server.close(() => process.exit(0));
     if (typeof server.closeAllConnections === "function") server.closeAllConnections();
   };
@@ -665,17 +1115,25 @@ function onReady(server) {
   process.once("SIGTERM", shutdown);
 }
 
-function tryListen(i) {
-  if (i >= PORTS.length) {
+/** --routine (issue 1752): started by tools-server.mjs for the socket alone, so without one it lets go of its window file and port and exits. */
+const ROUTINE = process.argv.slice(2).includes("--routine");
+const NO_SOCKET_EXIT = 4;
+
+// The hosted window's saved sign-ins (session-file.mjs), set once by main(). Null in local mode, or without the helper file: in memory only.
+let savedSignIns = null;
+
+function tryListen(i, local, only) {
+  if (only === undefined && i >= PORTS.length) {
     writeThenExit(process.stderr, "cos-local: no free port in 47823-47832\n", 2);
     return;
   }
-  const port = PORTS[i];
-  // Issue 2212 W1: the handler gates on this server's own port.
-  const server = http.createServer(makeHandler({ port, bundleFiles }));
+  const port = only === undefined ? PORTS[i] : only;
+  // Issue 2212 W1: the handler gates on this server's own port. Local slice 1b: a local window's secret is made here, so it can print the first code.
+  const launch = local ? makeLaunch(ttlOf(local)) : null;
+  const server = http.createServer(makeHandler(launch ? { port, bundleFiles, local, launch } : { port, bundleFiles, local, kept: savedSignIns }));
   const onError = (err) => {
-    if (err && err.code === "EADDRINUSE") {
-      tryListen(i + 1);
+    if (only === undefined && err && err.code === "EADDRINUSE") {
+      tryListen(i + 1, local);
       return;
     }
     writeThenExit(process.stderr, "cos-local: listen failed\n", 2);
@@ -683,8 +1141,27 @@ function tryListen(i) {
   server.once("error", onError);
   server.listen(port, "127.0.0.1", () => {
     server.removeListener("error", onError);
-    process.stdout.write(`COS_LOCAL_URL=http://127.0.0.1:${port}/\n`);
-    onReady(server);
+    if (launch) {
+      if (launchIo(local)) launchIo(local).writeWindowFile(storeFolder(), port, launch.mint);
+      sweepLaunch(local);
+      process.stdout.write(`COS_LOCAL_URL=http://127.0.0.1:${port}${OPEN_PATH}?code=${issueCode(launch)}\n`);
+    } else {
+      process.stdout.write(`COS_LOCAL_URL=http://127.0.0.1:${port}/\n`);
+    }
+    // Issue 2437 A3: a local window also listens on server.sock for the routine's tools. A refusal is one line on stderr and never stops the window.
+    const sock = { handle: null };
+    if (local && typeof local.startSocket === "function") {
+      local.startSocket(local.sock).then((got) => {
+        if (got && got.skipped) {
+          const line = `cos-local: no routine socket: ${got.skipped}\n`;
+          if (!ROUTINE) return void process.stderr.write(line);
+          const io = launchIo(local);
+          if (io) io.removeWindowFile(storeFolder(), (mint) => sameSecret(mint, launch.mint));
+          writeThenExit(process.stderr, line, NO_SOCKET_EXIT);
+        } else sock.handle = got;
+      });
+    }
+    onReady(server, launch, launchIo(local), sock);
   });
 }
 
@@ -707,15 +1184,72 @@ async function main() {
     return;
   }
 
-  for (const port of PORTS) {
-    const existing = await probePort(port);
-    if (existing) {
-      writeThenExit(process.stdout, `COS_LOCAL_URL=http://127.0.0.1:${port}/\n`, 0);
+  const argv = process.argv.slice(2);
+  const wantedPort = parsePort(argv);
+  if (wantedPort === "bad") {
+    writeThenExit(process.stderr, "cos-local: --port needs a number from 1 to 65535\n", 2);
+    return;
+  }
+
+  // D1: the two local modules load only when the switch is on, so the hosted window reads and runs exactly what it did.
+  let local = null;
+  if (localOnlyOn()) {
+    try {
+      const [store, core, launchFiles, socketFiles] = await Promise.all([import("./store.mjs"), import("./core.mjs"), import("./launch.mjs"), import("./socket.mjs")]);
+      // Issue 2437: the source link rules name the product's own domain, taken here from the manifest's hosted URL (its last two labels).
+      if (MANIFEST_ORIGIN) core.setOwnHost(new URL(MANIFEST_ORIGIN).hostname.split(".").slice(-2).join("."));
+      else process.stderr.write("cos-local: the plugin's hosted URL is not the product's, so the routine socket is not started\n");
+      local = {
+        startSocket: MANIFEST_ORIGIN ? socketFiles.startSocket : undefined,
+        readItems: store.readItems, localItemsResponse: core.localItemsResponse, launchIo: launchFiles,
+        readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, readGoals: store.readGoals, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
+        sock: { storeDir: store.storeDir, update: store.update, core: { localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED } },
+        planItems: core.planItems, planRules: core.planRules, planTeam: core.planTeam, rulesResponse: core.rulesResponse, teamResponse: core.teamResponse,
+      };
+    } catch {
+      writeThenExit(process.stderr, "cos-local: local mode files not found\n", 3);
       return;
     }
   }
 
-  tryListen(0);
+  // Known before a port is taken: a routine start that can have no socket ends here, unless a window below can be reused.
+  const noSocket = ROUTINE && !(local && typeof local.startSocket === "function");
+  const refuse = () => writeThenExit(process.stderr, "cos-local: no routine socket\n", NO_SOCKET_EXIT);
+
+  // The signed-in window keeps its sign-in across restarts. Without the helper file it still works, in memory only.
+  if (!local) {
+    try {
+      savedSignIns = (await import("./session-file.mjs")).sessionFile(storeFolder(), HOSTED);
+    } catch {
+      savedSignIns = null;
+    }
+  }
+
+  if (wantedPort !== null) {
+    if (noSocket) refuse();
+    else tryListen(0, local, wantedPort);
+    return;
+  }
+
+  // As before, a window already running on these ports is reused. Local slice 1b K4: a local window only when it mints a launch code
+  // through window.json; otherwise this launch goes on to bind a fresh window.
+  for (const port of PORTS) {
+    const existing = await probePort(port);
+    if (reusableWindow(existing, !!local)) {
+      if (!local) {
+        writeThenExit(process.stdout, `COS_LOCAL_URL=http://127.0.0.1:${port}/\n`, 0);
+        return;
+      }
+      const opened = await reuseLocalWindow(port, storeFolder());
+      if (opened) {
+        writeThenExit(process.stdout, `COS_LOCAL_URL=${opened}\n`, 0);
+        return;
+      }
+    }
+  }
+
+  if (noSocket) refuse();
+  else tryListen(0, local);
 }
 
 // Run only when started as a script, so importing this file (as the bundle suite does with every file here) starts nothing.

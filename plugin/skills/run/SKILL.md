@@ -7,6 +7,8 @@ allowed-tools:
   - Read
   - Read(~/.buildpartner/auth.json)
   - Bash(open:*)
+  - Bash(sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-run")
+  - Bash("${CLAUDE_PLUGIN_ROOT}/bin/cos-run.cmd")
 ---
 
 # /buildpartner:run
@@ -24,9 +26,19 @@ The one routine. A Local Routine runs this every day; the server says what today
    - Otherwise `jobs` is the list to run, in order. It may be empty. `asked` says what the server understood: `due` (the routine's own run), `first` (the first run, from the setup prompt), `all`, `job` (one feed), `routine_created` (the setup prompt reporting that the routine now exists; nothing runs) or `unknown`. `note`, when there is one, is why nothing will run for what was asked. `open_url`, when it is there, is the page to open at the end (step 6): the server sends it only when a person asked for this run, never for the routine's own. `page_url` is sent instead of `open_url` (which is then null) when a person asked for a run that included the Chief of Staff: that session stays read-only, so never open it; it is only the address to print. `feeds` is every feed that is on, each with `next_due_at` and `run_now` (the command that runs it by hand); `run_all` is the command that runs them all.
    - `skipped`, when it is there, lists feeds that are on but were left out of this run, each with `id`, `label` and `reason` (for example, the Chief of Staff's free runs are used). They are not in `jobs`: never run them. Print each `reason` line exactly as given, once, in step 2 (when the `note` is the same line, print it only once), and run the rest as usual.
 
-2. **Say what this run will do**, in one line, before running anything: "Today: {job labels, in order}" for the routine's own run, "Running all your feeds: {labels}" for `all`, "Running: {label}" for one feed, "Your first run: {labels}" for `first`, or "Nothing is due today." If there is a `note`, say it in one line and go to step 5. When `asked` is `routine_created`, the `note` is the whole answer: print it and stop, with no "To run" lines. No question, no pause. Never ask the user anything in this skill, except the sharing question in step 1 when the server sends one: it usually runs with nobody watching.
+2. **Say what this run will do**, in one line, before running anything: "Today: {job labels, in order}" for the routine's own run, "Running all your feeds: {labels}" for `all`, "Running: {label}" for one feed, "Your first run: {labels}" for `first`, or "Nothing is due today." Name any `local_jobs` labels after the `jobs` labels. If there is a `note`, say it in one line and go to step 5. When `asked` is `routine_created`, the `note` is the whole answer: print it and stop, with no "To run" lines. No question, no pause. Never ask the user anything in this skill, except the sharing question in step 1 when the server sends one: it usually runs with nobody watching.
 
 3. **Run each job, in the order given, one at a time.** For each entry, invoke exactly its `command` (the Skill tool), with every argument it carries passed through unchanged, such as `routine`, `routine first` or `routine activity`. Wait for it to finish before the next one; the next job may depend on what this one changed. Take one line from its output as the summary: the number of suggestions and fixes for the self-improving system, the number of skills for the Command Center. If a job fails, note the error in one line and go on to the next.
+   - Where the Chief of Staff job runs (a `chief_of_staff` job, or `local_jobs` in local mode). Decide it once, before running any job:
+     - In place, without the launcher, when this session's instructions contain the line "BuildPartner.ai: this is the Chief of Staff's own run session. Run the Chief of Staff here."
+     - In place, without the launcher, when `asked` is `due` and the message that started this run is the first message in this session, as in the routine's own session. Run it in its place in the order, like any other job (for `local_jobs`, the chief-of-staff skill with `routine`).
+     - Handed off, every other time: `asked` is not `due`, or an earlier user message came before the one that started this run in this session. Never run it in place then, whatever the launcher answers: it would leave the member's own session read-only for good.
+   - Chief of Staff handoff: when it is handed off, run the other jobs as now and never run the Chief of Staff job's command here. Instead, after the other jobs, run the launcher once: `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-run"`, or on Windows `"${CLAUDE_PLUGIN_ROOT}/bin/cos-run.cmd"`. Act on its one word:
+     - `started`: report "Chief of Staff: running in its own session. Results land in Command Center.".
+     - `busy`: report "Chief of Staff: a run is already going. Results land in Command Center.".
+     - `unavailable`: report "Chief of Staff: couldn't start its own session here. Open Command Center and click Run now.", and run nothing in this session.
+     - Any launcher output other than exactly `started` or `busy`, including empty output (when the launcher prints nothing because it found no Node), counts as `unavailable`, with the same line and nothing run in this session.
+   - Never call `run_plan finish` for the Chief of Staff job unless it ran in this session, whatever the launcher answered. For a handed-off job the runner's own session reports it. This wins over step 4 and the Rules below.
 
 4. **Report each job** as soon as it finishes: `run_plan({ action: "finish", job: "<id>", summary: "<one line>" })`. Once per job. A failed job is reported too, with the error as its summary.
 
@@ -71,3 +83,16 @@ To go there directly: {open_url}
 - Never ask a question, except the sharing question the server sends in step 1, printed as given. What a job needs from the user, that job's skill turns into a suggestion on their dashboard.
 - Never work around a wall to finish a job. A check that fails, a test that won't pass, or a site that wants a sign-up, a login or personal details ends that part of the job, and goes in the job's summary. Never loosen a check and never make up a person, an email or an account.
 - Never print or send the token. The address you open carries it; the address you print never does.
+
+## Local mode
+
+Local mode is on exactly when the plugin's local Chief of Staff server, `cos`, has tools in this session (it lists them only when local mode is on). Never read the settings file yourself.
+
+In local mode, the `chief_of_staff` job runs on this Mac:
+
+- If `only` names the Chief of Staff, call no `run_plan` at all. Run it in place only when this session's instructions contain the line "BuildPartner.ai: this is the Chief of Staff's own run session. Run the Chief of Staff here."; otherwise run the launcher as in step 3 instead of the chief-of-staff skill.
+- Otherwise, every `run_plan` start sends `local: ["chief_of_staff"]` (exactly that array), whether or not `only` is given: `run_plan({ action: "start", local: ["chief_of_staff"] })` with no `only`, or `run_plan({ action: "start", only: "<the argument>", local: ["chief_of_staff"] })` when it is given. It stays allowed, since it plans the other jobs.
+- When this session's instructions contain the line "BuildPartner.ai: this is the Chief of Staff's own run session. Run the Chief of Staff here.", or step 3 says a `due` run goes in place, run each `local_jobs` entry's `command` in order after every job in `jobs` has run and been reported (the chief-of-staff skill with `routine`); otherwise hand it off through the launcher as in step 3. Never call `run_plan finish` for it. Report a run done here in the summary as "Chief of Staff: ran on this Mac".
+- Outside local mode the skill ignores `local_jobs`.
+
+The other jobs follow the steps above unchanged.

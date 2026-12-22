@@ -2,11 +2,27 @@
 // Plain ESM, Node built-ins only. Spawns with argument arrays and shell false.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { spawn as spawnProcess } from "node:child_process";
 
+// Local slice 1c K9: exactly two shapes are opened. The hosted window's bare root, or the file URL of a launch file directly inside
+// the store folder's launch folder. No code goes on a command line: the launch file, which only this user can read, carries it.
 const URL_RE = /^http:\/\/127\.0\.0\.1:(4782[3-9]|4783[0-2])\/$/;
+const LAUNCH_NAME = /^[0-9a-f]{32}\.html$/;
+
+/** True for the file URL of <home>/.buildpartner/cos/launch/<32 hex>.html, with no authority, query, fragment or encoded segment. */
+function isLaunchFileUrl(url) {
+  let prefix;
+  try {
+    prefix = pathToFileURL(path.join(os.homedir(), ".buildpartner", "cos", "launch")).href + "/";
+  } catch {
+    return false;
+  }
+  if (!prefix.startsWith("file:///") || !url.startsWith(prefix)) return false;
+  return LAUNCH_NAME.test(url.slice(prefix.length));
+}
 const MAC_CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const LINUX_CHROME_NAMES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"];
 
@@ -19,7 +35,7 @@ function launch(spawn, command, args) {
 }
 
 export function openAppWindow(url, deps = {}) {
-  if (typeof url !== "string" || !URL_RE.test(url)) {
+  if (typeof url !== "string" || !(URL_RE.test(url) || isLaunchFileUrl(url))) {
     throw new Error("invalid cos-local url");
   }
   const platform = deps.platform ?? process.platform;

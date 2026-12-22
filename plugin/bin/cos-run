@@ -1,0 +1,8 @@
+#!/bin/sh
+# cos-run: the Chief of Staff hand-off launcher. The run skill runs it to hand
+# the Chief of Staff off to its own session. It only hands off to the launcher
+# script through bin/bp-node (the same Node search every plugin script uses),
+# so the skill file names one short command and no other path.
+# Plain POSIX sh. Prints nothing itself; the launcher prints the one line.
+here="$(dirname "$0")"
+exec sh "$here/bp-node" "$here/../scripts/cos-run.mjs" "$@"

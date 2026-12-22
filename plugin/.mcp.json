@@ -5,7 +5,7 @@
       "args": [
         "--npx",
         "-y",
-        "buildpartner@0.15.44",
+        "buildpartner@0.15.51",
         "serve"
       ],
       "env": {
@@ -21,6 +21,12 @@
         "X-BuildPartner-Plugin": "1",
         "X-BuildPartner-Cos-Guard": "2"
       }
+    },
+    "cos": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/bp-node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/cos-local/tools-server.mjs"
+      ]
     }
   }
 }

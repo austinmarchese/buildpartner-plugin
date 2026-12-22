@@ -152,6 +152,33 @@ function buildTag($: Dollar): string {
 
 // ---- the member's sign-in (the same file the skills and CLI use) ----
 
+// The auth folder and file modes (issue 1618): 'due' once a session starts, 'done' once this process
+// has fixed (or tried to fix) them, so it happens once a process and only on the start or sign-in path.
+let authModes: 'idle' | 'due' | 'done' = 'idle'
+
+/**
+ * ~/.buildpartner to 0700 and auth.json to 0600, as `buildpartner login` and install.sh leave them,
+ * so other local users cannot read the account key. Fails soft: a mode that will not change never
+ * fails the sign-in or the session. Skipped on Windows, which has no chmod and advisory modes.
+ * Only these two paths, and never the file's contents.
+ */
+async function isWindows($: Dollar): Promise<boolean> {
+  const platform = await attempt(async () => (await $.session.info()).platform, undefined)
+  if (platform === 'windows') return true
+  return !platform && (await attempt(() => $.env.get('OS'), undefined)) === 'Windows_NT'
+}
+
+async function lockAuthModes($: Dollar, h: string): Promise<void> {
+  const platform = await attempt(async () => (await $.session.info()).platform, undefined)
+  if (platform === 'windows') return
+  // OS=Windows_NT is only a fallback when session.info gave no platform (a Windows env var can leak into a posix shell).
+  if (!platform && (await attempt(() => $.env.get('OS'), undefined)) === 'Windows_NT') return
+  const dir = `${h}/.buildpartner`
+  const authPath = `${dir}/auth.json`
+  await attempt(() => $.process.run(['chmod', '700', dir], { timeoutMs: 5_000 }), null)
+  await attempt(() => $.process.run(['chmod', '600', authPath], { timeoutMs: 5_000 }), null)
+}
+
 async function home($: Dollar): Promise<string | null> {
   return (await attempt(() => $.env.get('HOME'), undefined)) ?? (await attempt(() => $.env.get('USERPROFILE'), undefined)) ?? null
 }
@@ -159,6 +186,11 @@ async function home($: Dollar): Promise<string | null> {
 async function auth($: Dollar): Promise<{ token: string | null; apiBase: string; account: string | null }> {
   const h = await home($)
   const raw = h ? await attempt(() => $.fs.read(`${h}/.buildpartner/auth.json`), '') : ''
+  // The first read after a session starts: an auth.json an older version wrote may be readable by other users.
+  if (h && raw && authModes === 'due') {
+    authModes = 'done'
+    void lockAuthModes($, h)
+  }
   try {
     const j = JSON.parse(typeof raw === 'string' ? raw : '') as { token?: unknown; api_base?: unknown; email?: unknown; username?: unknown }
     const token = typeof j.token === 'string' && j.token ? j.token : null
@@ -210,8 +242,12 @@ async function signInFromInstallCode($: Dollar): Promise<boolean> {
   }
   const dir = `${h}/.buildpartner`
   await attempt(() => $.process.run(['mkdir', '-p', dir], { timeoutMs: 5_000 }), null)
+  // Lock the folder before the key is written, so the file is never readable in a 755 folder. Fails soft.
+  if (!(await isWindows($))) await attempt(() => $.process.run(['chmod', '700', dir], { timeoutMs: 5_000 }), null)
   const saved = await attempt(async () => (await $.fs.write(`${dir}/auth.json`, JSON.stringify(authFile, null, 2) + '\n'), true), false)
   if (!saved) return false
+  authModes = 'done'
+  await lockAuthModes($, h)
   // Same event install.sh and install-code.mjs send, so the dashboard's install step ticks.
   void attempt(
     () => $.http.fetch(`${base}/api/buildpartner/ingest`, {
@@ -3506,6 +3542,8 @@ export const register: Register = on => {
     // Dormant in a headless run until a surface attaches; a reload clears a review it cut off.
     active = e.isInteractive || e.surface !== null
     lastSurface = e.surface ?? ''
+    // The first sign-in read from here on fixes the auth file modes, once a process.
+    if (authModes === 'idle') authModes = 'due'
     // A new session counts its web calls, plans and pasted sites from zero.
     session = null
     usedTools.clear()

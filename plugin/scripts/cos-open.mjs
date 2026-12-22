@@ -3,17 +3,15 @@
 // A pure planner plus a thin runner. No credential, no file written, no shell string, and no call but to 127.0.0.1.
 // With the local runner (cos-runner.mjs) it opens the runner's pair url, which sets the pairing cookie and redirects to the board.
 import { spawn } from "node:child_process";
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { readFileSync, realpathSync } from "node:fs";
-import { request } from "node:http";
-import { homedir, tmpdir } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { ask, challenge, ensureRunner as sharedEnsureRunner, macOk } from "./cos-run-shared.mjs";
 
 const HOSTS = ["https://www.buildpartner.ai", "https://dev.buildpartner.ai"];
 const BOARD_PATH = "/dashboard/chief-of-staff";
 const LOOP = "http://127.0.0.1";
-const LOOP_HOST = "127.0.0.1";
 
 // Issue 2128: strict check. Either https, an allowlisted host and the exact board path, or the runner's pair url on loopback
 // (a port, /pair, one nonce). Nothing else.
@@ -85,109 +83,15 @@ function boardHost(root) {
 }
 
 // ---------------------------------------------------------------------------------------------------- the runner
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-
-/** One request to the runner on loopback. Resolves { status, body } or null on any failure. */
-function ask(port, method, path, payload) {
-  return new Promise((done) => {
-    const data = payload === undefined ? null : JSON.stringify(payload);
-    const headers = data === null ? {} : { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(data) };
-    const rq = request({ host: LOOP_HOST, port, method, path, headers, agent: false, timeout: 2000 }, (res) => {
-      let body = "";
-      res.setEncoding("utf8");
-      res.on("data", (d) => {
-        if (body.length < 4096) body += d;
-      });
-      res.on("end", () => done({ status: res.statusCode, body }));
-      res.on("error", () => done(null));
-    });
-    rq.on("timeout", () => rq.destroy());
-    rq.on("error", () => done(null));
-    rq.end(data === null ? undefined : data);
-  });
-}
-
-/** The runner.json record ({ pid, port, version, proof }) when it is well formed, else null. */
-function readRecord() {
-  try {
-    const j = JSON.parse(readFileSync(join(homedir(), ".buildpartner", "cos", "runner.json"), "utf8"));
-    const ok = Number.isInteger(j.pid) && j.pid > 1 && Number.isInteger(j.port) && j.port >= 1024 && j.port <= 65535 && typeof j.version === "string" && /^[0-9a-f]{64}$/.test(j.proof);
-    return ok ? { pid: j.pid, port: j.port, version: j.version, proof: j.proof } : null;
-  } catch {
-    return null;
-  }
-}
-
-function pidAlive(pid) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return !!e && e.code === "EPERM";
-  }
-}
-
-/** This plugin's version, or "" when plugin.json cannot be read (then no runner counts as the same version). */
-function ownVersion(root) {
-  try {
-    return String(JSON.parse(readFileSync(join(root, ".claude-plugin", "plugin.json"), "utf8")).version || "");
-  } catch {
-    return "";
-  }
-}
-
-/**
- * A live runner of this plugin's version: its pid is alive and a bare GET /v1/hello from loopback answers 401 (alive, not paired for this request).
- * A live runner of another version is stopped (POST /v1/stop { proof }) and null is returned, so a fresh one is started.
- */
-async function liveRunner(root) {
-  const rec = readRecord();
-  if (!rec || !pidAlive(rec.pid)) return null;
-  const r = await ask(rec.port, "GET", "/v1/hello");
-  if (!r || r.status !== 401) return null;
-  if (rec.version === ownVersion(root) && rec.version !== "") return rec;
-  await ask(rec.port, "POST", "/v1/stop", challenge(rec.proof, "stop").body);
-  for (let i = 0; i < 60 && pidAlive(rec.pid); i++) await sleep(50);
-  return null;
-}
-
-/** Starts a runner, detached, and waits for it to write its own runner.json. Returns the record or null. */
-async function startRunner(root) {
-  const child = spawn(process.execPath, [join(root, "scripts", "cos-runner.mjs")], { detached: true, stdio: "ignore", cwd: tmpdir() });
-  let failed = false;
-  child.on("error", () => {
-    failed = true;
-  });
-  child.unref();
-  for (let i = 0; i < 100 && !failed; i++) {
-    await sleep(50);
-    const rec = readRecord();
-    if (rec && rec.pid === child.pid) return rec;
-  }
-  return null;
-}
-
-const hmac = (proof, message) => createHmac("sha256", proof).update(message).digest("hex");
-
-/** A fresh challenge for one request: { c, auth }, auth = HMAC-SHA256(key = the proof, route + "|" + c). The proof itself never leaves runner.json. */
-function challenge(proof, route) {
-  const c = randomBytes(32).toString("hex");
-  return { c, body: { c, auth: hmac(proof, `${route}|${c}`) } };
-}
-
-/** The nonce answer is trusted only when its mac is HMAC-SHA256(proof, "reply|" + c + "|" + nonce) for the c this launcher sent. */
-function macOk(proof, c, nonce, mac) {
-  if (typeof mac !== "string" || !/^[0-9a-f]{64}$/.test(mac)) return false;
-  const want = hmac(proof, `reply|${c}|${nonce}`);
-  return timingSafeEqual(Buffer.from(want), Buffer.from(mac));
-}
+const RUNNER_SCRIPT = "scripts/cos-runner.mjs";
+const RUNNER_RECORD = join(".buildpartner", "cos", "runner.json");
 
 /**
  * Directive 2275 N10: a live runner of this plugin's version, or a freshly started one. Resolves its record, or null.
  * cos-app.mjs calls it too, so the local window's launcher starts the runner the same way.
  */
 export async function ensureRunner(root) {
-  return (await liveRunner(root)) || (await startRunner(root));
+  return sharedEnsureRunner(root, { runnerScript: join(root, RUNNER_SCRIPT), recordPath: join(homedir(), RUNNER_RECORD) });
 }
 
 /** The pair url for a live or freshly started runner, or null (the caller then falls back to printing the board url). */

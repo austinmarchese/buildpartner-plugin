@@ -213,6 +213,15 @@ case $INPUT in
   *cos-run*|*run_plan*|*cos_read*) guard ;;
 esac
 
+# Issue 2437 (S2b): with a local settings file in place, the hosted Chief of Staff tools (any
+# letter case) reach the Node half too (it decides whether local mode is on). Without the file nothing changes.
+if [ -e "$B/cos/settings.json" ] || [ -L "$B/cos/settings.json" ] || [ -L "$B/cos" ]; then
+  case $INPUT in
+    *cos_save_items*|*cos_save_brief*) guard ;;
+    *[cC][oO][sS]_[rR][eE][aA][dD]*|*[cC][oO][sS]_[sS][aA][vV][eE]_[iI][tT][eE][mM][sS]*|*[cC][oO][sS]_[sS][aA][vV][eE]_[bB][rR][iI][eE][fF]*|*[rR][uU][nN]_[pP][lL][aA][nN]*) guard ;;
+  esac
+fi
+
 K="$B/cos-checked"
 
 for D in "$B" "$S" "$O" "$K"; do
