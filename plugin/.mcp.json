@@ -5,7 +5,7 @@
       "args": [
         "--npx",
         "-y",
-        "buildpartner@0.15.53",
+        "buildpartner@0.15.54",
         "serve"
       ],
       "env": {
