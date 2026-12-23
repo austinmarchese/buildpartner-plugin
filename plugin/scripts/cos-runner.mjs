@@ -808,9 +808,12 @@ function parseRunLine(run, line) {
     for (const block of msg.message.content) {
       if (!isObject(block) || block.type !== "tool_use" || typeof block.name !== "string") continue;
       if (typeof block.id === "string") run.toolNames.set(block.id, block.name);
+      // The step only moves forward: once saving has started, a late source read leaves it where it is.
+      if (block.name === COS_BRIEF_TOOL) run.step = "Finishing";
+      else if (block.name === COS_SAVE_TOOL && run.step !== "Finishing") run.step = "Saving what it found";
       const source = sourceOfTool(block.name) || sourceOfRead(block.name, block.input);
       if (source) {
-        run.step = "Reading " + source;
+        if (run.step !== "Saving what it found" && run.step !== "Finishing") run.step = "Reading " + source;
         // Spec 1571 Amendment 1 (B3): the source counts as read only when its tool result comes back without an error.
         if (typeof block.id === "string") run.toolSources.set(block.id, source);
       }

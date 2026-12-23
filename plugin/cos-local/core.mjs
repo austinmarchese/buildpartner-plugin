@@ -326,6 +326,49 @@ var FREE_MAIL_DOMAINS = /* @__PURE__ */ new Set([
   "sbcglobal.net"
 ]);
 
+// lib/cos/later.ts
+var LATER_DAYS = [1, 7, 14, 30, 90, 180];
+var LATER_MAX_DAYS = 365;
+var LATER_ERRORS = {
+  both: "Pick one of the days under Later, or a date.",
+  days: "Pick one of the days under Later, or a date.",
+  date: "That isn't a date we can read. Pick another one.",
+  past: "Pick a day from tomorrow on.",
+  far: "Pick a day within the next year."
+};
+function laterUntil({ now, tz, days, date }) {
+  if (days !== void 0 && date !== void 0) return { ok: false, code: "both" };
+  const fmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  const parts = (t) => Object.fromEntries(fmt.formatToParts(new Date(t)).map((p2) => [p2.type, Number(p2.value)]));
+  const offset = (t) => {
+    const p2 = parts(t);
+    return Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour % 24, p2.minute, p2.second) - Math.floor(t / 1e3) * 1e3;
+  };
+  const eightOn = (day) => {
+    const wall = day + 8 * 36e5;
+    const first = wall - offset(wall);
+    return wall - offset(first);
+  };
+  const at2 = (t) => ({ ok: true, until: new Date(t).toISOString() });
+  const nowMs = now.getTime();
+  const p = parts(nowMs);
+  const dayFrom = (n) => Date.UTC(p.year, p.month - 1, p.day + n);
+  if (days !== void 0) {
+    if (!LATER_DAYS.includes(days)) return { ok: false, code: "days" };
+    return at2(eightOn(dayFrom(days)));
+  }
+  if (date !== void 0) {
+    const m = typeof date === "string" ? /^(\d{4})-(\d{2})-(\d{2})$/.exec(date) : null;
+    const day = m ? Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) : NaN;
+    if (!m || new Date(day).toISOString().slice(0, 10) !== date) return { ok: false, code: "date" };
+    if (day < dayFrom(1)) return { ok: false, code: "past" };
+    if (day > dayFrom(LATER_MAX_DAYS)) return { ok: false, code: "far" };
+    return at2(eightOn(day));
+  }
+  const today = eightOn(dayFrom(0));
+  return at2(today > nowMs ? today : eightOn(dayFrom(1)));
+}
+
 // lib/cos/local-writes.ts
 var str2 = (v) => typeof v === "string" ? v : null;
 var isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
@@ -336,16 +379,20 @@ var UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 var uuidOf = (v) => typeof v === "string" && UUID_RE.test(v) ? v.toLowerCase() : null;
 var LATER_MAX_MS = 26 * HOUR_MS;
 var withoutDays = (row) => {
-  const { snooze_days: _days, ...rest } = row;
+  const { snooze_days: _days, snooze_date: _date, ...rest } = row;
   return rest;
 };
-var laterMaxMs = (row) => LATER_DAYS.includes(row.snooze_days) ? (Number(row.snooze_days) * 24 + 10) * HOUR_MS : LATER_MAX_MS;
+var pickedDays = (row) => typeof row.snooze_date === "string" ? LATER_MAX_DAYS : LATER_DAYS.includes(row.snooze_days) ? Number(row.snooze_days) : null;
+var laterMaxMs = (row) => {
+  const days = pickedDays(row);
+  return days === null ? LATER_MAX_MS : (days * 24 + 10) * HOUR_MS;
+};
 function awakeRows(rows, nowMs) {
   return rows.map((r) => {
     if (!r || r.state !== "snoozed") return r;
     const until = typeof r.snooze_until === "string" ? Date.parse(r.snooze_until) : NaN;
     if (until > nowMs && until - nowMs <= laterMaxMs(r)) return r;
-    if (r.snooze_days !== void 0) return withoutDays({ ...r, state: "open", state_reason: BROUGHT_BACK, snooze_until: null });
+    if (r.snooze_days !== void 0 || r.snooze_date !== void 0) return withoutDays({ ...r, state: "open", state_reason: BROUGHT_BACK, snooze_until: null });
     return { ...r, state: "open", snooze_until: null };
   });
 }
@@ -361,28 +408,8 @@ var ITEM_ACTIONS = {
 };
 var REASON_MAX = 500;
 var SIGNAL_AT_MAX = 64;
-var LATER_DAYS = [1, 7, 14, 30, 90, 180];
-function nextLocalEight(now, tz, days) {
-  const fmt = new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  const parts = (t) => Object.fromEntries(fmt.formatToParts(new Date(t)).map((p) => [p.type, Number(p.value)]));
-  const offset = (t) => {
-    const p = parts(t);
-    return Date.UTC(p.year, p.month - 1, p.day, p.hour % 24, p.minute, p.second) - Math.floor(t / 1e3) * 1e3;
-  };
-  const eightOn = (y, m, d) => {
-    const wall = Date.UTC(y, m - 1, d, 8);
-    const first = wall - offset(wall);
-    return wall - offset(first);
-  };
-  const nowMs = now.getTime();
-  const today = parts(nowMs);
-  if (days !== void 0) return new Date(eightOn(today.year, today.month, today.day + days)).toISOString();
-  let at2 = eightOn(today.year, today.month, today.day);
-  if (at2 <= nowMs) {
-    const next = new Date(Date.UTC(today.year, today.month - 1, today.day + 1));
-    at2 = eightOn(next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate());
-  }
-  return new Date(at2).toISOString();
+function nextLocalEight(now, tz) {
+  return laterUntil({ now, tz }).until;
 }
 function validZone(tz) {
   if (typeof tz !== "string" || tz.length === 0 || tz.length > 64 || !/^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+)*$/.test(tz)) return null;
@@ -408,9 +435,19 @@ function applyItemAction(item, action, opts) {
   const reason = spec.reason ? typed || spec.reason : void 0;
   let claimed = item;
   if (!(action === "done" && from === "done_claimed")) {
-    const first = move(item, spec.to, opts.now, reason, action === "later" ? nextLocalEight(opts.now, opts.tz || "UTC", opts.days) : void 0);
+    let until;
+    if (action === "later") {
+      const picked = laterUntil({ now: opts.now, tz: opts.tz || "UTC", days: opts.days, date: opts.date });
+      if (!picked.ok) return { ok: false, code: `later_${picked.code}` };
+      until = picked.until;
+    }
+    const first = move(item, spec.to, opts.now, reason, until);
     if (!first.ok) return { ok: false, code: first.code };
     if (action === "later" && opts.days !== void 0) return { ok: true, item: { ...first.item, snooze_days: opts.days } };
+    if (action === "later" && opts.date !== void 0) {
+      const days = LATER_DAYS.find((d) => laterUntil({ now: opts.now, tz: opts.tz || "UTC", days: d }).until >= until);
+      return { ok: true, item: { ...first.item, ...days === void 0 ? {} : { snooze_days: days }, snooze_date: opts.date } };
+    }
     if (action !== "done") return { ok: true, item: first.item };
     claimed = first.item;
   }
@@ -543,7 +580,7 @@ function bulkGuard(ctx, item, action, tzRaw) {
   if (item.recommendation !== want) return conflict("bulk_skipped");
   return null;
 }
-var done = (ctx, row, action, id) => ({ status: 200, body: { card: cardOf(row, ctx.now) }, items: replaceRow(ctx.items, row), itemsEvent: { action: EVENT_NAME[action] ?? "changed", id } });
+var done = (ctx, row, action, id) => ({ status: 200, body: { card: { ...cardOf(row, ctx.now), ...action === "later" ? { snooze_until: row.snooze_until } : {} } }, items: replaceRow(ctx.items, row), itemsEvent: { action: EVENT_NAME[action] ?? "changed", id } });
 function confirmFirst(item, now) {
   return String(item.state) === "proposed" ? move(item, "open", now) : { ok: true, item };
 }
@@ -615,10 +652,19 @@ function planItems(stored, body) {
   if (!UUID_RE.test(id)) return fail(400, "An item id is required.");
   const known = typeof action === "string" && (Object.prototype.hasOwnProperty.call(ITEM_ACTIONS, action) || ["got_it", "choose", "hand_to", "undo_handoff"].includes(action));
   if (!known) return fail(400, "Unknown action.");
+  let tz = "UTC";
+  if (action === "later" && body.tz !== void 0 && body.tz !== null) {
+    const z = validZone(body.tz);
+    if (!z) return fail(400, "Unknown time zone.");
+    tz = z;
+  }
   let days;
-  if (action === "later" && body.days !== void 0) {
-    if (!LATER_DAYS.includes(body.days)) return fail(400, "Pick one of the Later choices.");
+  let date;
+  if (action === "later" && (body.days !== void 0 || body.date !== void 0)) {
+    const picked = laterUntil({ now: ctx.now, tz, days: body.days, date: body.date });
+    if (!picked.ok) return fail(400, LATER_ERRORS[picked.code]);
     days = body.days;
+    date = body.date;
   }
   const item = (action === "wake" ? stored : ctx).items.find((r2) => String(r2.id).toLowerCase() === id);
   if (body.bulk === true) {
@@ -630,12 +676,6 @@ function planItems(stored, body) {
   if (body.reason !== void 0 && body.reason !== null && typeof body.reason !== "string") return fail(400, "The reason must be text.");
   const typed = typeof body.reason === "string" ? body.reason.trim() : "";
   if (typed.length > REASON_MAX) return fail(400, `Keep the reason under ${REASON_MAX} characters.`);
-  let tz = "UTC";
-  if (action === "later" && body.tz !== void 0 && body.tz !== null) {
-    const z = validZone(body.tz);
-    if (!z) return fail(400, "Unknown time zone.");
-    tz = z;
-  }
   let signalAt = null;
   if (action === "done") {
     const nested = isObj(body.signal) ? body.signal.at : void 0;
@@ -654,7 +694,7 @@ function planItems(stored, body) {
   const name = action;
   const first = ["done", "later"].includes(name) ? confirmFirst(item, ctx.now) : { ok: true, item };
   if (!first.ok) return conflict(first.code);
-  const r = applyItemAction(first.item, name, { now: ctx.now, tz, days, reason: typed, signalAt });
+  const r = applyItemAction(first.item, name, { now: ctx.now, tz, days, date, reason: typed, signalAt });
   if (!r.ok) {
     if (r.code === "signal_changed" && r.item) return { ...conflict("signal_changed"), items: replaceRow(ctx.items, r.item), itemsEvent: { action: "done", id: rowId } };
     return conflict(r.code);

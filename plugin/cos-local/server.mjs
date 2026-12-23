@@ -122,6 +122,20 @@ const STATE_RE = /^[A-Za-z0-9_-]{43}$/;
 const CODE_RE = /^[A-Za-z0-9._~-]{1,4096}$/;
 const TOKEN_RE = /^[A-Za-z0-9._~+/=-]{1,8192}$/;
 const SIGN_IN_REQUIRED = '{"code":"sign_in_required"}';
+// The window's questions, so a reloaded page finds their answers. In memory only: never written to disk or to a log.
+const JOB_KEY = /^[a-z0-9-]{1,80}$/;
+const JOB_ROUTES = new Set(["/runner/v1/ask", "/runner/v1/recheck", "/runner/v1/lookup"]);
+const MAX_JOBS = 20;
+const JOB_MS = 30 * 60 * 1000; // forgotten this long after it ended
+const LOCAL_OWNER = "local";
+// Runs that failed, kept until the member dismisses them: the runner forgets a finished run after ten minutes. In memory only, and only
+// our own fixed words: a status, a reason from this list, source names from this list, counts and times. Never the runner's text.
+const RUN_ID_RE = /^[A-Za-z0-9-]{1,80}$/;
+const RUN_ERRORS = new Set(["guard_unavailable", "run_timeout", "run_failed", "spawn_failed", "runner_stale"]);
+const RUN_SOURCES = new Set(["Gmail", "Google Calendar", "Slack", "Google Drive", "Notion", "Granola"]);
+const MAX_FAILED = 5;
+const WATCH_MS = 60 * 1000; // how often a run this window started is asked about while it goes
+const WATCH_LIMIT_MS = 2 * 60 * 60 * 1000;
 
 // Write the line, then exit once it is flushed: on a macOS pipe a write is async, and exiting at once can drop it.
 function writeThenExit(stream, line, code) {
@@ -169,6 +183,10 @@ export function makeHandler(state = {}) {
     pending: new Map(), // state -> { verifier, at }
     sessions: new Map(), // window id -> { access, accessExp, refresh, refreshExp, refreshing }
     ended: new Set(), // window ids whose sign-in is over
+    jobs: new Map(), // job key -> { owner, key, kind, started_at, status, request, answer?, code?, ended?, timer? }
+    failed: new Map(), // run id -> { owner, status }, oldest first
+    dismissed: new Set(), // run ids the member dismissed
+    watched: new Map(), // run id -> { owner, timer, since }
     kept: state.kept && typeof state.kept.open === "function" ? state.kept : null, // session-file.mjs, or null: in memory only
     runner: null, // { pid, port, proof, secret }
     // Local mode (settings.json local_only, read at start by main): the list comes from the member's own folder and nothing is hosted.
@@ -241,6 +259,7 @@ async function handleRequestWith(req, res, ctx) {
       }
     }
     // Local mode (spec local slice 1a, D5 and D7): no sign-in, no token, no hosted call and no runner. Nothing below this block runs for these paths.
+    if (pathname === "/api/cos/jobs") return jobsApi(req, res, ctx, method, LOCAL_OWNER);
     if (pathname.startsWith("/api/cos/")) return localCosApi(req, res, ctx, pathname, rawQuery, method);
     if (pathname.startsWith("/runner/")) return localRunnerApi(req, res, ctx, pathname, rawQuery, method);
     if (pathname === "/signin" || pathname === "/callback") {
@@ -248,6 +267,7 @@ async function handleRequestWith(req, res, ctx) {
       return send(res, isHead, 404, "text/plain; charset=utf-8", "not found");
     }
   }
+  if (pathname === "/api/cos/jobs") return signedInJobsApi(req, res, ctx, method);
   if (pathname.startsWith("/api/cos/")) return cosApi(req, res, ctx, pathname, rawQuery, method);
   if (pathname.startsWith("/runner/")) return runnerApi(req, res, ctx, pathname, rawQuery, method);
   if (pathname === "/signin" || pathname === "/callback") {
@@ -313,7 +333,7 @@ async function localRunnerApi(req, res, ctx, pathname, rawQuery, method) {
   } else {
     req.resume();
   }
-  return forwardToRunner(res, ctx, pathname, rawQuery, method, body);
+  return forwardToRunner(res, ctx, pathname, rawQuery, method, body, runHook(ctx, LOCAL_OWNER, pathname, method) ?? startJob(req, ctx, LOCAL_OWNER, pathname, method, body));
 }
 // The hosted rules route's empty default (keep_days is its COS_HIDDEN_KEEP_DAYS); set_up is false because no rule can be made here yet.
 const LOCAL_RULES = { rules: [], hidden: [], recent: [], hidden_count: 0, keep_days: 14, set_up: false };
@@ -622,6 +642,7 @@ async function finishSignIn(res, ctx, rawQuery) {
   const now = Date.now();
   const id = b64url(32);
   while (ctx.sessions.size >= MAX_SESSIONS) ctx.sessions.delete(ctx.sessions.keys().next().value);
+  forgetJobs(ctx);
   ctx.sessions.set(id, { access: got.access, accessExp: got.accessExp, refresh: got.refresh_token, refreshExp: now + REFRESH_MS, refreshing: null });
   if (ctx.kept) ctx.kept.keep(id, got.refresh_token, now + REFRESH_MS);
   send(res, false, 302, "text/plain; charset=utf-8", "", {
@@ -664,6 +685,7 @@ const RETRY_MAX_MS = 180 * 1000;
 
 /** Ends a window's sign-in here and in the kept file. The id is remembered as ended, so a file that could not be rewritten never brings it back. */
 function endSession(ctx, id) {
+  forgetJobs(ctx, id);
   ctx.sessions.delete(id);
   ctx.ended.add(id);
   if (ctx.ended.size > 200) ctx.ended.delete(ctx.ended.values().next().value);
@@ -979,7 +1001,7 @@ async function runnerApi(req, res, ctx, pathname, rawQuery, method) {
   // window session (refreshSession drops it) and answers sign_in_required, so a revoked grant stops runner calls within the hour.
   // The access token itself never goes to the runner.
   if (!(await accessFor(ctx, found.id, found.sess)) || !ctx.sessions.has(found.id)) return noAccess(res, ctx, found.id);
-  return forwardToRunner(res, ctx, pathname, rawQuery, method, body);
+  return forwardToRunner(res, ctx, pathname, rawQuery, method, body, runHook(ctx, found.id, pathname, method) ?? startJob(req, ctx, found.id, pathname, method, body));
 }
 
 /**
@@ -987,9 +1009,20 @@ async function runnerApi(req, res, ctx, pathname, rawQuery, method) {
  * local runner through its pairing cookie. Reads the runner record, pairs as needed, sends the same headers, re-pairs once on a
  * cached 403, and answers 503 runner_unavailable with no record or a failed pair.
  */
-async function forwardToRunner(res, ctx, pathname, rawQuery, method, body) {
+async function forwardToRunner(res, ctx, pathname, rawQuery, method, body, done = () => undefined) {
+  const got = await askRunner(ctx, pathname, rawQuery, method, body);
+  if (!got) {
+    done(null);
+    return sendJson(res, 503, '{"code":"runner_unavailable"}');
+  }
+  // done may give the answer the page gets instead of the runner's.
+  return relay(res, done(got.r) ?? got.r);
+}
+
+/** One call to the runner, paired as needed. null: no runner to call. { r: null }: it did not answer. */
+async function askRunner(ctx, pathname, rawQuery, method, body) {
   const rec = readRunnerRecord();
-  if (!rec) return sendJson(res, 503, '{"code":"runner_unavailable"}');
+  if (!rec) return null;
   const target = `${pathname.slice("/runner".length)}${rawQuery ? `?${rawQuery}` : ""}`;
   const call = (secret) => {
     const headers = { Accept: "application/json", Origin: HOSTED, "X-BP-Runner": "1", Cookie: `${RUNNER_COOKIE}=${secret}` };
@@ -1002,18 +1035,193 @@ async function forwardToRunner(res, ctx, pathname, rawQuery, method, body) {
   };
   const cached = ctx.runner && ctx.runner.pid === rec.pid && ctx.runner.port === rec.port && ctx.runner.proof === rec.proof ? ctx.runner.secret : null;
   let secret = cached || (await pairRunner(rec));
-  if (!secret) return sendJson(res, 503, '{"code":"runner_unavailable"}');
+  if (!secret) return null;
   ctx.runner = { pid: rec.pid, port: rec.port, proof: rec.proof, secret };
   let r = await call(secret);
   if (r && r.status === 403 && cached) {
     // The runner let the old pairing go (it keeps a few): pair once more. A 403 did no work on the runner.
     ctx.runner = null;
     secret = await pairRunner(rec);
-    if (!secret) return sendJson(res, 503, '{"code":"runner_unavailable"}');
+    if (!secret) return null;
     ctx.runner = { pid: rec.pid, port: rec.port, proof: rec.proof, secret };
     r = await call(secret);
   }
-  return relay(res, r);
+  return { r };
+}
+
+function runData(r) {
+  if (!r || r.over) return null;
+  try {
+    return JSON.parse(r.buf.toString("utf8"));
+  } catch {
+    return null;
+  }
+}
+
+/** A failed run in our own words only, or null when this status is no failure. A run that read nothing is a failure too. */
+function failedRun(data) {
+  if (!data || typeof data.run_id !== "string" || !RUN_ID_RE.test(data.run_id)) return null;
+  const count = (v) => (typeof v === "number" && Number.isFinite(v) && v > 0 ? Math.floor(v) : 0);
+  const time = (v) => (typeof v === "string" && Number.isFinite(Date.parse(v)) ? new Date(Date.parse(v)).toISOString() : null);
+  const sources = Array.isArray(data.sources_read) ? data.sources_read.filter((x) => RUN_SOURCES.has(x)) : [];
+  const counts = { new: count(data.counts?.new), updated: count(data.counts?.updated) };
+  const readNothing = data.status === "done" && Array.isArray(data.sources_read) && data.sources_read.length === 0 && !counts.new && !counts.updated && data.brief_saved !== true;
+  if (data.status !== "failed" && !readNothing) return null;
+  return {
+    run_id: data.run_id,
+    status: data.status,
+    step: null,
+    sources_read: sources,
+    counts,
+    started_at: time(data.started_at),
+    ended_at: time(data.ended_at),
+    error: RUN_ERRORS.has(data.error) ? data.error : null,
+  };
+}
+
+function keepRun(ctx, owner, data) {
+  const status = failedRun(data);
+  if (!status || ctx.dismissed.has(status.run_id) || ctx.failed.has(status.run_id)) return;
+  ctx.failed.set(status.run_id, { owner, status });
+  while (ctx.failed.size > MAX_FAILED) ctx.failed.delete(ctx.failed.keys().next().value);
+}
+
+function unwatch(ctx, id) {
+  clearTimeout(ctx.watched.get(id)?.timer);
+  ctx.watched.delete(id);
+}
+
+/** A run this window passed on is asked about until it ends, also with no page open. One watcher a run. */
+function watchRun(ctx, owner, id) {
+  if (ctx.watched.has(id)) return;
+  const watch = { owner, timer: null, since: Date.now() };
+  ctx.watched.set(id, watch);
+  const next = () => {
+    watch.timer = setTimeout(async () => {
+      const got = await askRunner(ctx, "/runner/v1/run", `run_id=${id}`, "GET", null).catch(() => null);
+      if (ctx.watched.get(id) !== watch) return;
+      const data = runData(got?.r);
+      // No answer at all: the runner may be busy, so ask again. An answer about no run, or another one: it no longer knows this one.
+      const going = !got?.r || (got.r.status === 200 && data?.run_id === id && data.status === "running");
+      if (going && Date.now() - watch.since < WATCH_LIMIT_MS) return next();
+      unwatch(ctx, id);
+      if (got?.r?.status === 200 && data?.run_id === id) keepRun(ctx, owner, data);
+    }, WATCH_MS);
+    watch.timer.unref?.();
+  };
+  next();
+}
+
+/** What the window does with the runner's answer about a Run now, or undefined for other routes. */
+function runHook(ctx, owner, pathname, method) {
+  if (pathname !== "/runner/v1/run") return undefined;
+  return (r) => {
+    const data = runData(r);
+    if (method === "POST") {
+      if (r && r.status >= 200 && r.status < 300 && typeof data?.run_id === "string" && RUN_ID_RE.test(data.run_id)) watchRun(ctx, owner, data.run_id);
+      return undefined;
+    }
+    const shown = r?.status === 200 && typeof data?.run_id === "string" ? data : null;
+    if (shown && shown.status !== "running") {
+      unwatch(ctx, shown.run_id);
+      keepRun(ctx, owner, shown);
+    }
+    // Where the runner has nothing to show (or only a row the member dismissed), the newest kept failure stands in.
+    const nothing = (r?.status === 404 && data?.code === "no_run") || (r?.status === 200 && data?.status === "idle") || (!!shown && ctx.dismissed.has(shown.run_id));
+    const kept = nothing ? [...ctx.failed.values()].reverse().find((f) => f.owner === owner) : null;
+    return kept ? { status: 200, type: "application/json", over: false, buf: Buffer.from(JSON.stringify(kept.status)) } : undefined;
+  };
+}
+
+// ------------------------------------------------------------------------------------------------------------------ the questions
+function forgetJob(ctx, key) {
+  const job = ctx.jobs.get(key);
+  if (job) clearTimeout(job.timer);
+  ctx.jobs.delete(key);
+}
+
+/** Forgets every question, or one window's. */
+function forgetJobs(ctx, owner) {
+  for (const [key, job] of ctx.jobs) if (owner === undefined || job.owner === owner) forgetJob(ctx, key);
+  for (const [id, run] of ctx.failed) if (owner === undefined || run.owner === owner) ctx.failed.delete(id);
+  for (const [id, watch] of ctx.watched) if (owner === undefined || watch.owner === owner) unwatch(ctx, id);
+}
+
+/**
+ * Keeps one question the page named with X-Cos-Job. Gives back what to call with the runner's answer, whether or not the page is
+ * still there to read it: the runner's own time limit ends the question. A question forgotten on the way stays forgotten.
+ */
+function startJob(req, ctx, owner, pathname, method, body) {
+  const key = req.headers["x-cos-job"];
+  if (method !== "POST" || !JOB_ROUTES.has(pathname) || typeof key !== "string" || !JOB_KEY.test(key) || !body) return undefined;
+  let request;
+  try {
+    const { cards, ...rest } = JSON.parse(body.toString("utf8"));
+    request = rest;
+  } catch {
+    return undefined;
+  }
+  forgetJob(ctx, key);
+  while (ctx.jobs.size >= MAX_JOBS) forgetJob(ctx, ctx.jobs.keys().next().value);
+  const job = { owner, key, kind: pathname.slice(pathname.lastIndexOf("/") + 1), started_at: new Date().toISOString(), status: "running", request };
+  ctx.jobs.set(key, job);
+  return (r) => {
+    if (ctx.jobs.get(key) !== job) return;
+    let data = null;
+    try {
+      data = JSON.parse(r.buf.toString("utf8"));
+    } catch {
+      // no answer to read
+    }
+    const answered = !!r && r.status === 200 && !r.over && !!data && (job.kind === "lookup" || typeof data.answer === "string");
+    job.status = answered ? "done" : "failed";
+    if (answered && typeof data.answer === "string") job.answer = data.answer;
+    if (!answered) job.code = data && typeof data.code === "string" ? data.code : "unreachable";
+    job.ended = Date.now();
+    job.timer = setTimeout(() => forgetJob(ctx, key), JOB_MS);
+    job.timer.unref?.();
+  };
+}
+
+/** GET lists this window's questions; POST { key } forgets one. */
+async function jobsApi(req, res, ctx, method, owner) {
+  for (const [key, job] of ctx.jobs) if (job.ended && Date.now() - job.ended >= JOB_MS) forgetJob(ctx, key);
+  if (method === "POST") {
+    const body = await readJsonBody(req, 4096);
+    // { run }: the member dismissed a run's row.
+    if (body && typeof body.run === "string" && RUN_ID_RE.test(body.run)) {
+      ctx.dismissed.add(body.run);
+      if (ctx.dismissed.size > 100) ctx.dismissed.delete(ctx.dismissed.values().next().value);
+      if (ctx.failed.get(body.run)?.owner === owner) ctx.failed.delete(body.run);
+      return sendJson(res, 200, '{"ok":true}');
+    }
+    if (!body || typeof body.key !== "string") return sendJson(res, 400, '{"code":"bad_request"}');
+    if (ctx.jobs.get(body.key)?.owner === owner) forgetJob(ctx, body.key);
+    return sendJson(res, 200, '{"ok":true}');
+  }
+  req.resume();
+  if (method !== "GET") return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+  const jobs = [];
+  for (const job of ctx.jobs.values()) {
+    if (job.owner !== owner) continue;
+    const { owner: _owner, ended: _ended, timer: _timer, ...shown } = job;
+    jobs.push(shown);
+  }
+  return sendJson(res, 200, JSON.stringify({ jobs }));
+}
+
+/** The same sign-in the other window routes need. */
+async function signedInJobsApi(req, res, ctx, method) {
+  const found = sessionOf(req, ctx);
+  if (!found) {
+    req.resume();
+    return signInRequired(res);
+  }
+  if (!(await accessFor(ctx, found.id, found.sess)) || !ctx.sessions.has(found.id)) {
+    req.resume();
+    return noAccess(res, ctx, found.id);
+  }
+  return jobsApi(req, res, ctx, method, found.id);
 }
 
 // A running window is reusable only when it is ours, speaks version 1 and runs in the same mode. A missing local field is an older, hosted window.

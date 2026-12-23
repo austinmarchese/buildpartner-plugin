@@ -12735,51 +12735,6 @@ body {
     .pop .x {
       float: right;
     }
-    .run {
-      background: var(--card);
-      border: 1px solid var(--rule);
-      border-radius: 16px;
-      padding: 18px 20px;
-      margin-bottom: 14px;
-    }
-    .run .top {
-      display: flex;
-      align-items: center;
-      gap: 12px;
-      font: 600 17px var(--disp);
-    }
-    .run .top em {
-      margin-left: auto;
-      font: 500 13px var(--sans);
-      color: var(--faint);
-      font-variant-numeric: tabular-nums;
-    }
-    .run .track {
-      margin: 13px 0 15px;
-    }
-    .run .track i {
-      background: var(--accent);
-      transition: width .5s;
-    }
-    .srcs {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px 20px;
-    }
-    .srcs li {
-      display: flex;
-      align-items: center;
-      gap: 7px;
-      color: var(--faint);
-      font-size: 13px;
-    }
-    .srcs li.d {
-      color: var(--ok-ink);
-    }
-    .srcs li.a {
-      color: var(--body);
-      font-weight: 600;
-    }
     .spin {
       width: 14px;
       height: 14px;
@@ -12895,11 +12850,17 @@ body {
       bottom: 40px;
       z-index: 5;
       width: 170px;
+      box-sizing: border-box;
+      overflow-y: auto;
+      overscroll-behavior: contain;
       padding: 6px;
       background: var(--card-solid);
       border: 1px solid var(--rule);
       border-radius: 12px;
       box-shadow: 0 10px 34px rgba(26,22,20,.16);
+    }
+    .menu ul {
+      background: linear-gradient(transparent,var(--card-solid) 70%) bottom/100% 36px no-repeat local,linear-gradient(transparent,rgba(26,22,20,.2)) bottom/100% 18px no-repeat scroll,var(--card-solid);
     }
     .menu li button {
       width: 100%;
@@ -12910,6 +12871,26 @@ body {
     }
     .menu li button:hover {
       background: var(--elevated);
+    }
+    .menu label {
+      display: block;
+      padding: 2px 4px 4px;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    .menu input[type=date] {
+      display: block;
+      width: 100%;
+      min-width: 0;
+      font-size: 16px;
+      padding: 8px;
+      margin-bottom: 6px;
+      border: 1px solid var(--rule);
+      border-radius: 9px;
+      background: var(--card);
+    }
+    .menu li .btn {
+      justify-content: center;
     }
     .draft {
       background: var(--card-solid);
@@ -13034,7 +13015,7 @@ body {
         margin-right: -14px;
         padding-right: 14px;
       }
-      .btn,.lnk,.menu li button {
+      .btn,.lnk,.menu li button,.menu input[type=date] {
         min-height: 44px;
       }
       .menu ul {
@@ -13391,6 +13372,78 @@ body {
       color: var(--muted);
       border-top: 1px solid var(--rule);
     }
+    .stack .sh .fold {
+      margin-left: auto;
+      color: var(--console-text);
+      font-weight: 600;
+      min-width: 44px;
+      text-align: right;
+    }
+    .stack li.runrow {
+      flex-wrap: wrap;
+    }
+    .stack .runacts,.stack .rundetail {
+      flex: 1 0 100%;
+      padding-left: 24px;
+    }
+    .stack .jt.opens {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .stack .jt.opens>span:first-child {
+      flex: 1;
+      min-width: 0;
+    }
+    .stack .jt.opens>.lnk {
+      min-height: 0;
+    }
+    .stack .stopnow {
+      flex: none;
+      min-width: 44px;
+      padding: 0 12px;
+      justify-content: center;
+    }
+    .stack .rundetail {
+      display: grid;
+      justify-items: start;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .stack li.runrow.failed .jt small+small {
+      color: var(--muted);
+    }
+    .histline {
+      display: flex;
+      justify-content: flex-end;
+      margin-bottom: 10px;
+      pointer-events: none;
+    }
+    .histline>* {
+      pointer-events: auto;
+    }
+    @media (min-width:1280px) {
+      .histline {
+        position: fixed;
+        right: 7px;
+        bottom: 20px;
+        margin: 0;
+      }
+    }
+    @media (pointer:coarse) {
+      .stack button,.stack .jt,.histline .btn {
+        min-height: 44px;
+      }
+      .stack .jx {
+        width: 44px;
+      }
+      .stack .sh {
+        align-items: center;
+        padding-top: 0;
+        padding-bottom: 0;
+      }
+    }
     @media (min-width:1800px) {
       .dock>.stack {
         position: fixed;
@@ -13420,17 +13473,6 @@ body {
     .tabs button:focus-visible {
       outline-offset: -2px;
     }
-    .run .track.busy i {
-      width: 35%;
-      transition: none;
-      animation: cos-pad-run 1.4s ease-in-out infinite;
-    }
-    .run .note {
-      margin-top: 8px;
-    }
-    .run>.note:first-child {
-      margin-top: 0;
-    }
     .msgs .u,.msgs .c {
       white-space: pre-wrap;
     }
@@ -13451,11 +13493,8 @@ body {
       opacity: .65;
       cursor: default;
     }
-    @media (prefers-reduced-motion:reduce) {
-      .run .track.busy i {
-        width: 100%;
-        opacity: .3;
-      }
+    .col {
+      padding-bottom: max(190px,var(--dock-h,0px));
     }
     @media (max-width:900px) {
       .acts .btn,.rw .btn {
@@ -13472,14 +13511,6 @@ body {
         line-height: 1.35;
         opacity: .85;
       }
-    }
-  }
-  @keyframes cos-pad-run {
-    from {
-      transform: translateX(-100%);
-    }
-    to {
-      transform: translateX(290%);
     }
   }
   @keyframes cos-pad-sp {
