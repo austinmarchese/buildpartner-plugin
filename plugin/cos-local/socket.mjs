@@ -20,6 +20,9 @@ const READ_WHATS = ["open_items", "directory", "rules", "decisions", "briefs"];
 const MAX_SAVE_ITEMS = 50;
 const EMPTY_ITEMS = `items is empty. Send 1 to ${MAX_SAVE_ITEMS} items, or an empty list with a valid run_sources.`;
 const TOKEN_RE = /^[0-9a-f]{64}$/;
+/** What a tools server sends with every try at the same run, and how many of them are remembered. */
+const START_RE = /^[0-9a-f]{32}$/;
+const STARTS_KEPT = 100;
 
 /** The longest path a unix socket takes: sun_path is 104 bytes on macOS and 108 on Linux, one of them the end mark. */
 const maxPath = () => (process.platform === "darwin" ? 103 : 107);
@@ -30,6 +33,14 @@ const out = (res, status, body) => {
   res.end(text);
 };
 const NO_RUN = '{"code":"no_run"}';
+
+/** Whether a server is behind the socket at this path. One that is slow to answer is there too. */
+const isLive = (sockPath) => new Promise((resolve) => {
+  if (!fs.lstatSync(sockPath, { throwIfNoEntry: false })?.isSocket()) return void resolve(false);
+  const req = http.get({ socketPath: sockPath, path: "/health", headers: { Connection: "close" }, timeout: 1000 }, (res) => { res.resume(); resolve(true); });
+  req.on("timeout", () => { resolve(true); req.destroy(); });
+  req.on("error", (e) => resolve(!["ENOENT", "ECONNREFUSED"].includes(e.code)));
+});
 
 /** The JSON object body, with 413 for one past the cap (the rest is read and thrown away so the client can read the answer) and 400 for anything else. */
 function readBody(req) {
@@ -68,8 +79,20 @@ const withRejected = (r, code) => {
 };
 const reply = (r) => ({ ok: r.ok, text: r.text, ...(r.data !== undefined ? { data: r.data } : {}), ...(r.kind ? { kind: r.kind } : {}) });
 
+/** Spec 2539 N8, E3, E4: awake minutes without a call, and after the last session closed, before we say that we can't tell. */
+const QUIET_MINUTES = 60;
+const CLOSED_MINUTES = 2;
+const realClock = {
+  now: () => Date.now(),
+  every: (ms, fn) => {
+    const t = setInterval(fn, ms);
+    t.unref();
+    return () => clearInterval(t);
+  },
+};
+
 /**
- * L: { update, storeDir, core: { localSaveItems, localReadCos, planBrief, parseRunSources, RUN_SOURCES_REJECTED } } from the window's server. Resolves { close } once listening, or
+ * L: { update, storeDir, clock?, onlyOne?, shorterReads?, core: { localSaveItems, localReadCos, planBrief, parseRunSources, RUN_SOURCES_REJECTED, SHORTER_READS_ON } } from the window's server. Resolves { close } once listening, or
  * { skipped: why } when it did not (a socket path too long, another live server on it). It never throws.
  */
 export async function startSocket(L) {
@@ -78,12 +101,183 @@ export async function startSocket(L) {
   if (Buffer.byteLength(sockPath) > maxPath()) return { skipped: `the socket path is ${Buffer.byteLength(sockPath)} bytes and this system takes at most ${maxPath()}` };
 
   const tokens = new Map();
+  // Issue 1903: whether a run may be told to read less than 7 days. Off, and with the quick check off, nothing below reads or stores more than it did.
+  const shorterReads = L.shorterReads ?? L.core?.SHORTER_READS_ON === true;
+  /** When each run first asked for the decisions. It is stored with the run's report, so the next run, or with the quick check on the next check, knows from when that one read. */
+  const asked = new Map();
+  /** The runs that are quick checks. A check goes by the stored runs also with shorter reads off. */
+  const checks = new Set();
+  // Spec 2539: Mac notifications. A run gets a note only when it is a routine or a Run now; any other session is never spoken of. Without
+  // notify.mjs the socket works the same and says nothing.
+  const notify = await import("./notify.mjs").catch(() => null);
+  // Issue 1903: which runs of the history to keep. Without the module there are no quick checks either.
+  const { keepRuns, endLeft, QUICK_CHECK_ON } = await import("./quick-check.mjs").catch(() => ({ keepRuns: (runs) => runs, endLeft: (runs) => runs, QUICK_CHECK_ON: false }));
+  const clock = L.clock || realClock;
+  let ino = null;
+  let stopTick = null;
+  const oursStill = () => {
+    try { const st = fs.lstatSync(sockPath); return st.isSocket() && st.ino === ino; } catch { return false; }
+  };
+  /**
+   * Routines that have not ended, by the id they are notified as: { quiet: awake minutes since the last call, live: the store runs with an open
+   * session, told: we already said that we can't tell }.
+   */
+  const watched = new Map();
+  const watch = (note, runId) => {
+    const w = watched.get(note.as) || { quiet: 0, live: new Set(), told: false };
+    watched.set(note.as, w);
+    w.quiet = 0;
+    w.live.add(runId);
+    return w;
+  };
+  /** The Claude session each store run belongs to, and the store runs with a save that was answered with an error. */
+  const sessions = new Map();
+  const missed = new Set();
+  /** What each store run has saved so far. */
+  const totals = new Map();
+  /** How many calls of each store run have no answer yet, or lost their client before it. */
+  const waiting = new Map();
+  /** Kept in the note too, for a server that starts later. */
+  function keepMissed(runId) {
+    missed.add(runId);
+    const note = notify?.readNote(runId);
+    if (note && !note.missed) notify.writeNote(runId, { ...note, missed: true });
+  }
+  /** A new store run: which run it is notified as. `previous` is the run this one replaces after a restart. */
+  function adopt(runId, previous, session) {
+    if (!notify) return;
+    sessions.set(runId, session);
+    const before = notify.readNote(previous);
+    let note = null;
+    if (before && !notify.ended(before.as)) {
+      note = { as: before.as, owner: before.owner, prior: [...before.prior, previous] };
+      watched.get(before.as)?.live.delete(previous);
+    } else {
+      note = belongs(session, true, !!previous);
+    }
+    if (note) take(runId, note);
+  }
+  /**
+   * The note of the Run now in hand, or of the guard's marker's routine, or null. A new run that gives no session is taken for the Run now. `wasOpen`:
+   * the session had a run before this call, so unless it is the marker's own it is only a guess that it is the routine.
+   */
+  function belongs(session, isNew, wasOpen) {
+    const now = clock.now();
+    const run = notify.current(now);
+    if (run && (session || run.quick ? notify.isCurrent(run, session) : isNew)) return { as: run.id, owner: "runner", prior: [] };
+    const routine = notify.takeRoutineMarker(now, session);
+    if (!routine) return null;
+    const own = notify.ownsMarker(session);
+    if (wasOpen && !own) return { as: notify.guessOf(routine), owner: "routine", prior: [] };
+    const prior = notify.runsOf(routine);
+    const maybe = own && prior.length === 0 && notify.settleGuess(routine, (id) => [...tokens.values()].includes(id) && !waiting.has(id));
+    if (own) watched.delete(notify.guessOf(routine));
+    return { as: routine, owner: "routine", prior, ...(maybe ? { maybe } : {}) };
+  }
+  function take(runId, note) {
+    notify.writeNote(runId, missed.has(runId) ? { ...note, missed: true } : note);
+    if (note.owner !== "routine") return;
+    watch(note, runId);
+    notify.start(note.as, "routine");
+  }
+  /**
+   * A session that had a run open before its routine began, also when /clear came in between, or before the runner knew its Run now's session. Closing
+   * is no sign of a routine, except for the marker's own session. What another session did before is not the routine's.
+   */
+  function adoptLater(runId, closing) {
+    if (!notify || notify.readNote(runId)) return;
+    const own = notify.ownsMarker(sessions.get(runId));
+    const note = own || !closing ? belongs(sessions.get(runId), false, true) : null;
+    if (!note) return;
+    if (!own) missed.delete(runId);
+    take(runId, own ? note : { ...note, before: totals.get(runId) ?? {} });
+  }
+  /** A routine's brief is saved: say how many items are new, over every store run that is notified as this one. The runner tells how a Run now ended. */
+  function saved(run, runs) {
+    const note = notify?.readNote(run.id);
+    if (!note || note.owner === "runner") return;
+    watched.delete(note.as);
+    const ids = new Set([...notify.runsOf(note.as), run.id]);
+    const sum = (k, of = ids) => runs.reduce((n, r) => n + (of.has(r.id) ? (r.saved?.[k] || 0) - (notify.readNote(r.id)?.before?.[k] || 0) : 0), 0);
+    // No number rather than a wrong one: what that earlier session saved may be this routine's or a chat's. So may a save it lost.
+    const maybe = [...ids].some((id) => notify.readNote(id)?.maybe) ? notify.runsOf(notify.guessOf(note.as)) : [];
+    if (sum("inserted", new Set(maybe)) > 0) return notify.end(note.as, null);
+    const added = sum("inserted");
+    if (added > 0) return notify.end(note.as, "items", Math.min(added, 999));
+    // Nothing got in and something was turned away: the brief alone doesn't make that a good run.
+    const both = new Set([...ids, ...maybe]);
+    const lost = sum("rejected", both) > 0 || [...both].some((id) => missed.has(id) || notify.readNote(id)?.missed);
+    if (lost && sum("updated", both) + sum("unchanged", both) === 0) notify.unsure(note.as);
+    notify.end(note.as, null);
+  }
+  /**
+   * The tools server closed before a brief. That doesn't prove Claude ended: a plugin update starts its tools again, at the next call. So the last
+   * one to close waits, and then we can't tell. Only the runner sees a run fail, so nothing here ever says so.
+   */
+  function closed(run) {
+    const note = notify?.readNote(run.id);
+    if (!note || note.owner !== "routine" || notify.ended(note.as)) return;
+    leave(watch(note, run.id), run.id);
+  }
+  function leave(w, runId) {
+    w.live.delete(runId);
+    if (w.live.size === 0) w.quiet = QUIET_MINUTES - CLOSED_MINUTES;
+  }
+  function minute() {
+    // Another server has the socket now, so the runs are its to follow.
+    if (!oursStill()) { stopTick?.(); stopTick = null; watched.clear(); return; }
+    if (!recovered) void recover();
+    notify.sweepLost(clock.now());
+    for (const [as, w] of watched) {
+      if (++w.quiet < QUIET_MINUTES) continue;
+      if (!w.told) notify.unsure(as);
+      w.told = true;
+      if (w.live.size === 0) watched.delete(as);
+    }
+  }
+  /**
+   * The runs a server before this one left running are over: nobody holds their tokens (issue 1756). An empty one goes, as in /run_finish, and one with
+   * a save is ended at the only time known for it. Routines among them are counted from now. While the store is locked, the next minute tries again.
+   */
+  let recovered = false;
+  async function recover() {
+    recovered = true;
+    try {
+      const got = await update(["runs"], ({ runs }) => {
+        // A newer server took the socket before this look: a run that is open now can be its own.
+        if (!oursStill()) return { result: null };
+        const mine = new Set(tokens.values());
+        const left = runs.filter((r) => r.status === "running" && !mine.has(r.id));
+        if (left.length === 0) return { result: runs };
+        const kept = runs.filter((r) => !left.includes(r) || r.brief || Object.values(r.saved).some((n) => n > 0));
+        return {
+          result: runs,
+          runs: kept.map((r) => (left.includes(r) ? { ...r, status: "ended", finished_at: r.started_at } : r)),
+          runsEvent: { action: "run_finished", id: left[left.length - 1].id },
+        };
+      });
+      if (!notify || got.result === null) return;
+      const runs = got.code ? [] : got.result;
+      const open = notify.openRoutines(clock.now());
+      const replaced = new Set(open.flatMap((x) => x.note.prior));
+      const going = new Set(runs.filter((r) => r.status === "running" && !replaced.has(r.id)).map((r) => r.id));
+      for (const { runId, note } of open) watch(note, runId);
+      for (const { runId, note } of open) if (!going.has(runId)) leave(watched.get(note.as), runId);
+    } catch {
+      recovered = false;
+    }
+  }
   const update = (kinds, fn) => L.update(kinds, fn, { recoverHistory: true });
-  const storeFail = (res, e) => (e && e.code === "store_locked" ? out(res, 503, '{"code":"store_busy"}') : out(res, 500, '{"code":"error"}'));
+  const storeError = (e) => (e && e.code === "store_locked" ? [503, '{"code":"store_busy"}'] : [500, '{"code":"error"}']);
+  const storeFail = (res, e) => out(res, ...storeError(e));
   /** A write or read under the store lock for one token's run. `fn` gets the lists and the run and returns the store plan, or null for no_run. */
-  async function onRun(res, token, kinds, fn) {
+  async function onRun(res, token, kinds, fn, closing = false) {
     if (typeof token !== "string" || !TOKEN_RE.test(token) || !tokens.has(token)) return out(res, 409, NO_RUN);
     const runId = tokens.get(token);
+    adoptLater(runId, closing);
+    waiting.set(runId, (waiting.get(runId) ?? 0) + 1);
+    res.once("finish", () => { if (waiting.get(runId) > 1) waiting.set(runId, waiting.get(runId) - 1); else waiting.delete(runId); });
+    for (const w of watched.values()) if (w.live.has(runId)) w.quiet = 0;
     let got;
     try {
       got = await update(kinds, (lists) => {
@@ -92,52 +286,98 @@ export async function startSocket(L) {
         return fn(lists, run, new Date());
       });
     } catch (e) { return storeFail(res, e); }
-    if (got.code) return out(res, 503, JSON.stringify({ code: got.code }));
+    if (got.code) return out(res, 503, JSON.stringify({ code: got.code, file: got.file }));
     if (got.result && got.result.noRun) { tokens.delete(token); return out(res, 409, NO_RUN); }
-    if (got.result && got.result.finished) tokens.delete(token);
+    if (got.result && got.result.finished) { tokens.delete(token); asked.delete(runId); checks.delete(runId); }
+    got.result?.after?.();
     return out(res, 200, got.result && got.result.answer !== undefined ? got.result.answer : '{"ok":true}');
   }
 
+  /** Starts a run: the answer's status and body. */
+  async function newRun(b) {
+    const inHand = QUICK_CHECK_ON && notify ? notify.current(clock.now()) : null;
+    const quick = inHand?.quick === true && notify.isCurrent(inHand, b.session);
+    const run = { id: randomUUID(), started_at: new Date().toISOString(), finished_at: null, status: "running", saved: { inserted: 0, updated: 0, unchanged: 0, rejected: 0 }, brief: false, summary: null, ...(quick ? { quick: true } : {}) };
+    let got;
+    try {
+      got = await update(["runs"], ({ runs }) => ({ result: true, runs: [...(quick ? endLeft(runs) : runs), run], runsEvent: { action: "run_started", id: run.id } }));
+    } catch (e) { return storeError(e); }
+    if (got.code) return [503, JSON.stringify({ code: got.code, file: got.file })];
+    const token = randomBytes(32).toString("hex");
+    tokens.set(token, run.id);
+    if (quick) checks.add(run.id);
+    adopt(run.id, b.previous, b.session);
+    return [200, { run_id: run.id, token }];
+  }
+  /** Spec 2539 E7: the runs asked for with a `start`, so a client that gave up waiting and asks again gets the same run. */
+  const starts = new Map();
+
+  /** A quick check has no brief. It is done when it said how its sources were read, which it does with its last save. */
+  function endQuick(runs, run, now) {
+    const over = run.sources || Object.values(run.saved).some((n) => n > 0);
+    const ended = { ...run, status: run.sources ? "done" : "ended", finished_at: now.toISOString() };
+    return {
+      result: { answer: '{"ok":true}', finished: true },
+      runs: over ? keepRuns(withRun(runs, run.id, () => ended)) : runs.filter((x) => x.id !== run.id),
+      runsEvent: { action: "run_finished", id: run.id },
+    };
+  }
+
   const routes = {
-    async "/run_start"(res) {
-      const run = { id: randomUUID(), started_at: new Date().toISOString(), finished_at: null, status: "running", saved: { inserted: 0, updated: 0, unchanged: 0, rejected: 0 }, brief: false, summary: null };
-      let got;
-      try {
-        got = await update(["runs"], ({ runs }) => ({ result: true, runs: [...runs, run], runsEvent: { action: "run_started", id: run.id } }));
-      } catch (e) { return storeFail(res, e); }
-      if (got.code) return out(res, 503, JSON.stringify({ code: got.code }));
-      const token = randomBytes(32).toString("hex");
-      tokens.set(token, run.id);
-      return out(res, 200, { run_id: run.id, token });
+    async "/run_start"(res, b) {
+      const key = typeof b.start === "string" && START_RE.test(b.start) ? b.start : null;
+      const going = (key && starts.get(key)) || newRun(b);
+      if (key) starts.set(key, going);
+      if (starts.size > STARTS_KEPT) starts.delete(starts.keys().next().value);
+      const [status, body] = await going;
+      if (key && status !== 200) starts.delete(key);
+      return out(res, status, body);
     },
     async "/cos_read"(res, b) {
       if (!READ_WHATS.includes(b.what)) return out(res, 200, reply({ ok: false, text: `what must be one of ${READ_WHATS.join(", ")}.`, kind: "tool_error" }));
       const since = typeof b.since_days === "number" && Number.isFinite(b.since_days) && b.since_days >= 0 ? b.since_days : undefined;
-      const kinds = ["items", "rules", "team", ...(b.what === "briefs" ? ["brief"] : [])];
-      return onRun(res, b.token, kinds, ({ items, rules, team, briefs }, run, now) => ({
-        result: { answer: reply(L.core.localReadCos({ items, rules, people: team, briefs, now, uuid: randomUUID }, b.what, since, now)) },
-      }));
+      const quick = checks.has(tokens.get(b.token)), goesByRuns = shorterReads || quick;
+      const kinds = ["items", "rules", "team", ...(b.what === "briefs" ? ["brief"] : b.what === "decisions" && goesByRuns ? ["runs"] : [])];
+      return onRun(res, b.token, kinds, ({ items, rules, team, briefs, runs }, run, now) => {
+        if ((shorterReads || QUICK_CHECK_ON) && b.what === "decisions" && !asked.has(run.id)) asked.set(run.id, now.toISOString());
+        return { result: { answer: reply(L.core.localReadCos({ items, rules, people: team, briefs, runs, shorterReads, quick, now, uuid: randomUUID }, b.what, since, now)) } };
+      });
     },
     async "/cos_save_items"(res, b) {
-      if (!Array.isArray(b.items)) return out(res, 400, '{"code":"bad_request"}');
+      const runId = tokens.get(b.token);
+      // Before a refusal below, so that a lost save counts for the routine it was meant for.
+      if (runId) adoptLater(runId);
+      // Issue 1942: a save that began before its session was taken for the routine is not the routine's, however late it ends.
+      const early = !!runId && !notify?.readNote(runId);
+      const takenSince = () => { const note = early ? notify?.readNote(runId) : null; return note?.before ? note : null; };
+      const miss = () => { if (runId && !takenSince()) keepMissed(runId); };
+      const notOurs = (add) => {
+        const note = takenSince();
+        if (note) notify.writeNote(runId, { ...note, before: Object.fromEntries(Object.entries(add).map(([k, n]) => [k, n + (note.before[k] ?? 0)])) });
+      };
+      if (!Array.isArray(b.items)) { miss(); return out(res, 400, '{"code":"bad_request"}'); }
+      if (b.items.length > MAX_SAVE_ITEMS) miss();
       if (b.items.length > MAX_SAVE_ITEMS) return out(res, 200, reply({ ok: false, text: `Send at most ${MAX_SAVE_ITEMS} items per call.`, kind: "tool_error" }));
       // run_sources is all or nothing, checked by the same function hosted uses (in the core). A bad one is dropped and the answer says so.
       const sent = b.run_sources !== undefined;
       const parsedSources = sent ? L.core.parseRunSources(b.run_sources) : null;
       const rejected = sent && !parsedSources;
       if (b.items.length === 0 && (!sent || rejected)) return out(res, 200, reply({ ok: false, text: rejected ? `${EMPTY_ITEMS} (${L.core.RUN_SOURCES_REJECTED})` : EMPTY_ITEMS, kind: "tool_error" }));
-      return onRun(res, b.token, ["items", "rules", "team", "runs"], ({ items, rules, team, runs }, run, now) => {
+      await onRun(res, b.token, ["items", "rules", "team", "runs"], ({ items, rules, team, runs }, run, now) => {
         const r = L.core.localSaveItems({ items, rules, people: team, now, uuid: randomUUID }, b.items, now);
+        if (!r.ok && b.items.length > 0) miss();
         const add = counts(r.data);
         const total = (k) => run.saved[k] + add[k];
+        const sums = { inserted: total("inserted"), updated: total("updated"), unchanged: total("unchanged"), rejected: total("rejected") };
         const plan = {
-          result: { answer: reply(rejected ? withRejected(r, L.core.RUN_SOURCES_REJECTED) : r) },
-          runs: withRun(runs, run.id, (x) => ({ ...x, saved: { inserted: total("inserted"), updated: total("updated"), unchanged: total("unchanged"), rejected: total("rejected") }, ...(parsedSources ? { sources: parsedSources } : {}) })),
+          result: { answer: reply(rejected ? withRejected(r, L.core.RUN_SOURCES_REJECTED) : r), after: () => { totals.set(run.id, sums); notOurs(add); } },
+          runs: withRun(runs, run.id, (x) => ({ ...x, saved: sums, ...(parsedSources ? { sources: parsedSources, ...(asked.has(run.id) ? { asked_at: asked.get(run.id) } : {}) } : {}) })),
           runsEvent: { action: "run_updated", id: run.id },
         };
         if (r.items) { plan.items = r.items; plan.itemsEvent = { action: "saved", id: "" }; }
         return plan;
       });
+      if (res.statusCode >= 500 && b.items.length > 0) miss();
     },
     async "/cos_save_brief"(res, b) {
       const plan = L.core.planBrief(b.brief, new Date());
@@ -148,10 +388,12 @@ export async function startSocket(L) {
       };
       return onRun(res, b.token, ["brief", "runs"], ({ briefs, runs }, run, now) => {
         if (!plan.ok) return { result: { answer: bad(plan.code) } };
+        // The brief is the day's, and a check has seen a few minutes of it.
+        if (run.quick) return { result: { answer: bad("quick_check") } };
         const entry = { day: plan.day, saved_at: now.toISOString(), body: plan.text };
         const data = { saved: true };
         return {
-          result: { answer: reply({ ok: true, text: JSON.stringify(data), data }), finished: true },
+          result: { answer: reply({ ok: true, text: JSON.stringify(data), data }), finished: true, after: () => saved(run, runs) },
           briefs: [...briefs.filter((x) => x.day !== plan.day), entry],
           briefsEvent: { action: "brief_saved", id: plan.day },
           runs: withRun(runs, run.id, (x) => ({ ...x, brief: true, status: "done", finished_at: now.toISOString(), summary: RUN_SUMMARY })),
@@ -162,14 +404,14 @@ export async function startSocket(L) {
     async "/run_finish"(res, b) {
       if (typeof b.token !== "string" || !TOKEN_RE.test(b.token) || !tokens.has(b.token)) return out(res, 409, NO_RUN);
       if (b.status !== "done" && b.status !== "ended") return out(res, 400, '{"code":"bad_status"}');
-      return onRun(res, b.token, ["runs"], ({ runs }, run, now) => ({
-        result: { answer: '{"ok":true}', finished: true },
+      return onRun(res, b.token, ["runs"], ({ runs }, run, now) => (run.quick ? endQuick(runs, run, now) : {
+        result: { answer: '{"ok":true}', finished: true, after: b.status === "ended" && !run.brief ? () => closed(run) : undefined },
         // A run that ended with no save and no brief (a session that only read) is dropped, not kept as an empty entry in the run history.
         runs: b.status === "ended" && !run.brief && Object.values(run.saved).every((n) => n === 0)
           ? runs.filter((x) => x.id !== run.id)
           : withRun(runs, run.id, (x) => ({ ...x, status: b.status, finished_at: now.toISOString(), summary: b.status === "done" ? RUN_SUMMARY : x.summary })),
         runsEvent: { action: "run_finished", id: run.id },
-      }));
+      }), true);
     },
   };
 
@@ -187,33 +429,39 @@ export async function startSocket(L) {
   });
 
   // A socket file already there is a dead server's (a live window is reused by the launcher and never starts a second one). It is replaced only
-  // while this process holds the store lock, so two starts cannot take the path at once. There is no connect probe: this process opens no connection.
+  // while this process holds the store lock, so two starts cannot take the path at once. With L.onlyOne (issue 1834) a live server keeps its socket and
+  // this start is skipped; without it the newer window takes over, which is how an update gets the routine's tools.
   // The server listens on a side path and takes the real path by rename, so Node's own close never unlinks the real path; close() below unlinks it
   // only when it is still the socket this server made (the same inode). A newer server's socket, or any other file, is left alone.
   const side = path.join(L.storeDir(), `.s-${process.pid}`);
-  let ino = null;
   try {
     const got = await L.update([], async () => {
+      if (L.onlyOne && (await isLive(sockPath))) return { result: false };
       try { fs.rmSync(side, { force: true }); } catch { /* none */ }
       const prev = process.umask(0o177);
       try {
         await new Promise((resolve, reject) => { server.once("error", reject); server.listen(side, () => { server.removeListener("error", reject); resolve(); }); });
       } finally { process.umask(prev); }
       fs.chmodSync(side, 0o600);
-      try { if (fs.lstatSync(sockPath).isSocket()) fs.unlinkSync(sockPath); } catch { /* none */ }
       fs.renameSync(side, sockPath);
       ino = fs.lstatSync(sockPath).ino;
       return { result: true };
     });
     if (got.code) return { skipped: `the store could not be read (${got.code})` };
+    if (!got.result) return { skipped: "another server on this Mac has it" };
   } catch (e) {
+    server.close();
     try { fs.rmSync(side, { force: true }); } catch { /* none */ }
     return { skipped: `it could not listen (${e && e.code ? e.code : "error"})` };
   }
+  await recover();
+  if (notify) stopTick = clock.every(60_000, minute);
+
   return {
     close() {
+      stopTick?.();
       try { server.close(); if (typeof server.closeAllConnections === "function") server.closeAllConnections(); } catch { /* closed */ }
-      try { const st = fs.lstatSync(sockPath); if (st.isSocket() && st.ino === ino) fs.unlinkSync(sockPath); } catch { /* gone */ }
+      try { if (oursStill()) fs.unlinkSync(sockPath); } catch { /* gone */ }
     },
   };
 }

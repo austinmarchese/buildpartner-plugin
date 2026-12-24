@@ -108,18 +108,25 @@ export async function liveRunner(root, { recordPath = defaultRecordPath() } = {}
   return null;
 }
 
-/** Starts a runner, detached, and waits for it to write its own runner.json. Returns the record or null. */
+/**
+ * Starts a runner, detached, and waits for it to write its own runner.json. Returns the record or null. A runner that finds another one started in the
+ * same moment ends itself (issue 1924), and then that one's record is the answer.
+ */
 export async function startRunner(root, { recordPath = defaultRecordPath(), runnerScript = join(root, "scripts", "cos-runner.mjs") } = {}) {
   const child = spawn(process.execPath, [runnerScript], { detached: true, stdio: "ignore", cwd: tmpdir() });
   let failed = false;
+  let ended = false;
   child.on("error", () => {
     failed = true;
+  });
+  child.on("exit", () => {
+    ended = true;
   });
   child.unref();
   for (let i = 0; i < 100 && !failed; i++) {
     await sleep(50);
     const rec = readRecord(recordPath);
-    if (rec && rec.pid === child.pid) return rec;
+    if (rec && (rec.pid === child.pid || (ended && rec.version === ownVersion(root) && pidAlive(rec.pid)))) return rec;
   }
   return null;
 }

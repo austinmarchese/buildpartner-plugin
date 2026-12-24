@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Spec 2492: starts a Chief of Staff run on the local runner, so the member's own session never reads the mail.
 // Finds or starts the runner, pairs with it server to server, and asks it to start one run.
-// Prints exactly one word and exits 0: started, busy or unavailable. It prints no secret and reads only runner.json.
+// Prints exactly one word and exits 0: started, busy or unavailable, or why it was refused (issues 1918 and 1923): company, settings or no-claude.
+// It prints no secret and reads only runner.json.
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -21,6 +22,19 @@ function isStopped(body) {
   } catch {
     return false;
   }
+}
+
+/** The word for a refused start. A reason this file doesn't know is "unavailable". */
+function refusedWord(body) {
+  try {
+    const { reason } = JSON.parse(body);
+    if (["company_hooks_off", "company_hooks_only", "company_plugin_off"].includes(reason)) return "company";
+    if (reason === "settings_unreadable") return "settings";
+    if (reason === "no_claude") return "no-claude";
+  } catch {
+    // no reason given
+  }
+  return "unavailable";
 }
 
 async function main() {
@@ -44,6 +58,7 @@ async function main() {
   const r = await ask(rec.port, "POST", "/v1/run", {}, { Origin: originFor(root), "X-BP-Runner": "1", Cookie: `bp_runner=${secret}` }, left);
   if (r && r.status === 202) return "started";
   if (r && r.status === 409) return isStopped(r.body) ? "unavailable" : "busy";
+  if (r && r.status === 503) return refusedWord(r.body);
   return "unavailable";
 }
 

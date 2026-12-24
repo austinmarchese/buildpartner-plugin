@@ -3,7 +3,8 @@
 // Usage: node cos-send-check.mjs <expected-file>
 // stdin: the Claude Code PreToolUse hook JSON { hook_event_name, tool_name, tool_input }.
 // The expected file is JSON { channel_id, message } (with optional mode "send") for a send run,
-// { mode: "lookup", to_handle } for a lookup run, or { mode: "channels", query } for a channels run.
+// { mode: "lookup", to_handle } for a lookup run, { mode: "channels", query } for a channels run,
+// { mode: "chats" } for a list of the member's one-to-one chats, or { mode: "draft", chat_id, message } for one saved draft (issue 1877).
 // Exit 0 allows the tool call; exit 2 blocks it.
 // Amendment 14 (S43): the matcher matches every tool. ToolSearch is always allowed and uses no slot.
 // Every other tool name is denied except the one approved call for the run's mode.
@@ -15,7 +16,11 @@ import { fileURLToPath } from "node:url";
 const SEND_TOOL = "mcp__claude_ai_Slack__slack_send_message";
 const LOOKUP_TOOL = "mcp__claude_ai_Slack__slack_search_users";
 const CHANNELS_TOOL = "mcp__claude_ai_Slack__slack_search_channels";
+const CHATS_TOOL = "mcp__claude_ai_Slack__slack_list_user_channels";
+const DRAFT_TOOL = "mcp__claude_ai_Slack__slack_send_message_draft";
 const CHANNEL_ID_RE = /^C[A-Z0-9]{8,12}$/;
+/** A one-to-one chat. A group chat or a channel has another first letter. */
+export const CHAT_ID_RE = /^D[A-Z0-9]{8,12}$/;
 const SEND_USER_ID_RE = /^[UW][A-Z0-9]{2,30}$/;
 const SEND_MENTION_RE = /^<@([UW][A-Z0-9]{2,30})> /;
 export const DENY_REASON = "cos-send-check: refused the Slack tool call because it did not match the approved call for this run.";
@@ -57,6 +62,13 @@ export function channelsSearchInputMatches(input, query) {
   return searchTermMatches(input, query) && limitOk(input.limit);
 }
 
+/** Issue 1877: the one input a chats run may list with. No other key, not even an empty one. */
+export const CHATS_INPUT = Object.freeze({ types: "im", exclude_archived: true, limit: 200 });
+const exactly = (input, wanted) => isInput(input) && Object.keys(input).length === Object.keys(wanted).length && Object.keys(wanted).every((key) => has(input, key) && input[key] === wanted[key]);
+export const chatsInputMatches = (input) => exactly(input, CHATS_INPUT);
+/** Issue 1877: the one input a draft run may save: this chat and this text to the byte, and no other key (a thread or a file would change where or what it is). */
+export const draftInputMatches = (input, chatId, message) => typeof chatId === "string" && typeof message === "string" && exactly(input, { channel_id: chatId, message });
+
 function deny() {
   try {
     process.stderr.on("error", () => {});
@@ -94,6 +106,12 @@ function main() {
     if (typeof expected.to_handle !== "string" || expected.to_handle === "") deny();
   } else if (mode === "channels") {
     if (typeof expected.query !== "string" || expected.query === "") deny();
+  } else if (mode === "chats") {
+    if (!exactly(expected, { mode: "chats" })) deny();
+  } else if (mode === "draft") {
+    if (!exactly(expected, { mode: "draft", chat_id: expected.chat_id, message: expected.message })) deny();
+    if (typeof expected.chat_id !== "string" || !CHAT_ID_RE.test(expected.chat_id)) deny();
+    if (typeof expected.message !== "string" || expected.message.trim() === "") deny();
   } else if (mode === "send") {
     // S55: the send-mode expected file carries exactly channel_id and message, plus mode when present.
     for (const key of Object.keys(expected)) {
@@ -130,6 +148,16 @@ function main() {
 
   if (mode === "channels") {
     if (hook.tool_name !== CHANNELS_TOOL || !channelsSearchInputMatches(hook.tool_input, expected.query)) deny();
+    claimSlot(expectedPath);
+  }
+
+  if (mode === "chats") {
+    if (hook.tool_name !== CHATS_TOOL || !chatsInputMatches(hook.tool_input)) deny();
+    claimSlot(expectedPath);
+  }
+
+  if (mode === "draft") {
+    if (hook.tool_name !== DRAFT_TOOL || !draftInputMatches(hook.tool_input, expected.chat_id, expected.message)) deny();
     claimSlot(expectedPath);
   }
 

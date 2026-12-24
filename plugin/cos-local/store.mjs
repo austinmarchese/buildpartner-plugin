@@ -13,13 +13,15 @@
 //   runs.json.bad-<UTC stamp>, brief.json.bad-<UTC stamp>   (issue 1753: an original whose file or entries could not be used, the newest 3 of each)
 //   goals.json        { schema: 1, goals: [...] }   (S2a: at most 20; percent is computed on read and never stored)
 //   settings.json     read by the server, never written here
-//   .lock             held (O_EXCL) while a write runs; broken once 30 s stale
+//   .lock             held while a write runs, always with its owner's token in it; broken once 30 s stale
+//   .lock-guard       held for the few file calls that remove .lock, so nobody can swap it in between (issues 1716, 1719)
 //
 // readItems() answers { schema: 1, items } (a missing file is an empty list), the same plus recovered: true when it had to fall back to
 // a snapshot, or { code: "store_corrupt" } / { code: "schema_newer" } with no items list: a window must show an error then, never an empty list.
 // writeItems(items, event) is async: lock, snapshot the current file, write a temp file in the same folder, fsync it, rename it over
 // items.json, fsync the folder, append the event line, unlock. A crash at any point leaves items.json old or new, never partial.
-// A write or a copy that did not reach the disk whole (a full disk) fails the save: the file stays as it was and what the save made is removed.
+// A save of several files writes every new file first and renames them together at the end (issue 1838). A write or a copy that did not reach the
+// disk whole (a full disk) fails the save: every file stays as it was and what the save made is removed. A log line that can't be written doesn't.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -47,7 +49,9 @@ const BRIEF_MAX = 1200;
 const STALE_RUN_MS = 2 * 3_600_000;
 const RUN_STATUSES = ["running", "done", "failed", "ended"];
 const HISTORY = ["runs", "brief"];
+const TMP_RE = new RegExp(`^\\.(?:${Object.keys(KINDS).join("|")})-\\d+-\\d+\\.tmp$`);
 const ASIDE_KEPT = 3;
+const LOST_SAID_MS = 7 * 86_400_000;
 const isWin = process.platform === "win32";
 
 export function storeDir() {
@@ -132,9 +136,9 @@ const snapshotMs = (name, prefix = "items") => {
   return m ? Number(m[1]) : null;
 };
 
-/** A kind's snapshot names, newest first. Throws when the folder can't be listed. */
+/** A kind's snapshot names, newest first. Anything there that is not a file is skipped. Throws when the folder can't be listed. */
 function listSnapshots(dir, prefix) {
-  const names = fs.readdirSync(path.join(dir, "snapshots"));
+  const names = fs.readdirSync(path.join(dir, "snapshots"), { withFileTypes: true }).filter((d) => d.isFile()).map((d) => d.name);
   return names.filter((n) => snapshotMs(n, prefix) !== null).sort((a, b) => snapshotMs(b, prefix) - snapshotMs(a, prefix));
 }
 
@@ -178,70 +182,128 @@ function storeLocked() {
   return e;
 }
 
-/** Takes the lock (O_EXCL) and writes this writer's own token in it. A token that could not be written whole gives the lock back and throws. A lock older than 30 s is broken by an atomic rename to a side file, never by deleting .lock. Waits up to 5 s for a fresh one, then throws store_locked. Returns { lock, token }. */
-async function acquire(dir) {
-  const lock = path.join(dir, ".lock");
-  const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
-  const end = Date.now() + LOCK_WAIT_MS;
-  for (;;) {
-    try {
-      const fd = fs.openSync(lock, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
-      try {
-        writeWhole(fd, token);
-      } catch (e) {
-        // release() goes by the token, which is not whole here. The open file says whether .lock is still the one made above (the same inode).
-        try {
-          if (fs.statSync(lock).ino === fs.fstatSync(fd).ino) fs.rmSync(lock, { force: true });
-        } catch {
-          // gone, or it goes stale in 30 s like any other lock
-        }
-        throw e;
-      } finally {
-        fs.closeSync(fd);
-      }
-      return { lock, token };
-    } catch (e) {
-      if (!e || e.code !== "EEXIST") throw e;
-    }
-    try {
-      // Read what the lock holds first, then its age: a fresh lock swapped in after the age look is caught by the content check below.
-      const seen = fs.readFileSync(lock, "utf8");
-      if (Date.now() - fs.statSync(lock).mtimeMs > LOCK_STALE_MS) {
-        const side = path.join(dir, `.lock-break-${token}`);
-        fs.renameSync(lock, side);
-        let moved = null;
-        try {
-          moved = fs.readFileSync(side, "utf8");
-        } finally {
-          if (moved === seen) {
-            fs.rmSync(side, { force: true });
-          } else {
-            // A fresh lock was swapped in under us: put it back (link fails with EEXIST when another lock exists), then drop the side file.
-            try {
-              fs.linkSync(side, lock);
-            } catch {
-              // a lock already exists, or the link failed: the side file is dropped either way
-            }
-            fs.rmSync(side, { force: true });
-          }
-        }
-        if (moved === seen) continue;
-      }
-    } catch {
-      // any failure while breaking is one wait round below: the deadline check and the sleep still run
-    }
-    if (Date.now() >= end) throw storeLocked();
-    await sleep(50);
+/** Gives a file a second name that must not exist yet (EEXIST), in one step and whole. A disk that refuses the link, with whatever code it uses for that, gets a copy instead. */
+function place(from, to) {
+  try {
+    fs.linkSync(from, to);
+  } catch (e) {
+    if (e && e.code === "EEXIST") throw e;
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
   }
 }
 
-/** Removes .lock only while it still holds this writer's token. */
-function release(held) {
+/** What a lock file is right now: when it was made and what it holds, which a rename keeps on every disk (a file number not). Null when it is gone or can't be read. */
+function look(file) {
   try {
-    if (fs.readFileSync(held.lock, "utf8") === held.token) fs.rmSync(held.lock, { force: true });
+    const { mtimeMs } = fs.statSync(file);
+    return { mtimeMs, text: fs.readFileSync(file, "utf8") };
   } catch {
-    // gone or unreadable: not ours to remove
+    return null;
   }
+}
+
+const isStale = (seen) => seen !== null && Date.now() - seen.mtimeMs > LOCK_STALE_MS;
+/** Whether seen is the stale lock file looked at before. */
+const sameStale = (old) => (seen) => isStale(seen) && seen.mtimeMs === old.mtimeMs && seen.text === old.text;
+
+/** Removes a lock file only when wanted() says yes to the very file that is removed: it is moved aside in one step, looked at, and put back when it is another one. */
+function takeAway(file, wanted) {
+  const side = `${file}-break-${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
+  try {
+    fs.renameSync(file, side);
+  } catch (e) {
+    // Gone, or a disk that refuses to move it: then the look and the removal are two steps.
+    if (e && e.code !== "ENOENT" && wanted(look(file))) drop(file);
+    return;
+  }
+  try {
+    if (!wanted(look(side))) place(side, file);
+  } catch {
+    // another lock is there by now
+  }
+  drop(side);
+}
+
+/**
+ * Runs fn, which removes .lock, while no other writer can do the same. Between a look at .lock and its removal the file then can't be another
+ * writer's, unless this process stood still for 30 s in there (a sleeping Mac), and takeAway() checks again. A guard whose owner was killed is
+ * removed after 30 s. False when another writer holds it.
+ */
+function guarded(dir, fn) {
+  const guard = path.join(dir, ".lock-guard");
+  const old = look(guard);
+  if (isStale(old)) takeAway(guard, sameStale(old));
+  let fd;
+  try {
+    fd = fs.openSync(guard, "wx", 0o600);
+  } catch {
+    return false;
+  }
+  try {
+    fn();
+  } finally {
+    fs.closeSync(fd);
+    drop(guard);
+  }
+  return true;
+}
+
+/** Takes the lock, or waits up to 5 s for it and then throws store_locked. The lock appears with this writer's own token already in it (issue 1717). One older than 30 s is broken. Returns { lock, token }. */
+async function acquire(dir) {
+  const lock = path.join(dir, ".lock");
+  const token = `${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString("hex")}`;
+  const ready = path.join(dir, `.lock-new-${token}`);
+  const end = Date.now() + LOCK_WAIT_MS;
+  try {
+    const fd = fs.openSync(ready, "wx", 0o600);
+    try {
+      writeWhole(fd, token);
+    } finally {
+      fs.closeSync(fd);
+    }
+    for (;;) {
+      try {
+        place(ready, lock);
+        return { lock, token };
+      } catch (e) {
+        if (!e || e.code !== "EEXIST") throw e;
+      }
+      const old = look(lock);
+      let broke = false;
+      if (isStale(old)) {
+        const same = sameStale(old);
+        guarded(dir, () => {
+          if (!same(look(lock))) return;
+          takeAway(lock, same);
+          broke = !fs.existsSync(lock);
+        });
+      }
+      if (broke) continue;
+      if (Date.now() >= end) throw storeLocked();
+      await sleep(50);
+      // The lock's age is this file's: it counts from the moment the lock is taken, not from the start of the wait.
+      const now = new Date();
+      fs.utimesSync(ready, now, now);
+    }
+  } finally {
+    drop(ready);
+  }
+}
+
+const holds = (held) => look(held.lock)?.text === held.token;
+
+/** Removes .lock only while it still holds this writer's token. A guard that stays taken (its owner was killed) is not waited for longer than half a second. */
+async function release(held) {
+  const mine = (seen) => seen !== null && seen.text === held.token;
+  const remove = () => {
+    if (holds(held)) takeAway(held.lock, mine);
+  };
+  const dir = path.dirname(held.lock);
+  for (let tries = 0; tries < 50; tries++) {
+    if (guarded(dir, remove)) return;
+    await sleep(10);
+  }
+  remove();
 }
 
 function fsyncPath(p) {
@@ -312,7 +374,7 @@ const bad = (kind, why) => new TypeError(`a ${kind} entry is not valid: ${why}`)
 function validate(kind, list) {
   if (kind === "runs") {
     for (const r of list) {
-      if (!r || typeof r !== "object" || Array.isArray(r) || !sameKeys(r, "sources" in r ? [...RUN_KEYS, "sources"] : RUN_KEYS)) throw bad(kind, "keys");
+      if (!r || typeof r !== "object" || Array.isArray(r) || !onlyKeys(r, RUN_KEYS, ["sources", "asked_at", "quick"])) throw bad(kind, "keys");
       if (typeof r.id !== "string" || r.id === "") throw bad(kind, "id");
       if (!isIso(r.started_at) || (r.finished_at !== null && !isIso(r.finished_at))) throw bad(kind, "time");
       if (!RUN_STATUSES.includes(r.status)) throw bad(kind, "status");
@@ -321,6 +383,8 @@ function validate(kind, list) {
       if (typeof r.brief !== "boolean") throw bad(kind, "brief flag");
       if (r.summary !== null && typeof r.summary !== "string") throw bad(kind, "summary");
       if ("sources" in r && !validSources(r.sources)) throw bad(kind, "sources");
+      if ("asked_at" in r && !isIso(r.asked_at)) throw bad(kind, "time");
+      if ("quick" in r && r.quick !== true) throw bad(kind, "quick flag");
     }
   } else if (kind === "brief") {
     for (const b of list) {
@@ -379,10 +443,12 @@ const pick = (o, keys) => Object.fromEntries(Object.entries(o).filter(([k]) => k
 /** One history entry with its unknown fields (and a run's invalid sources) left out, or null when it is still not valid. */
 function salvageEntry(kind, x) {
   if (!isPlain(x)) return null;
-  const kept = pick(x, kind === "runs" ? [...RUN_KEYS, "sources"] : BRIEF_KEYS);
+  const kept = pick(x, kind === "runs" ? [...RUN_KEYS, "sources", "asked_at", "quick"] : BRIEF_KEYS);
   if (kind === "runs") {
     if (isPlain(kept.saved)) kept.saved = pick(kept.saved, SAVED_KEYS);
     if ("sources" in kept && !validSources(kept.sources)) delete kept.sources;
+    if ("asked_at" in kept && !isIso(kept.asked_at)) delete kept.asked_at;
+    if (kept.quick !== true) delete kept.quick;
   }
   try {
     validate(kind, [kept]);
@@ -451,11 +517,17 @@ function setAside(dir, kind) {
   }
 }
 
-/** Keeps the set-aside file just made and the 2 newest others of its kind. A failure here never fails the write, which is already done. */
+/** Keeps the set-aside file just made and the 2 newest others of its kind that hold something else: a save killed halfway left the same file here. A failure here never fails the write, which is already done. */
 function pruneAside(dir, kind, made) {
   try {
     const re = asideRe(kind);
-    const others = fs.readdirSync(dir).filter((n) => n !== path.basename(made)).map((n) => re.exec(n)).filter(Boolean);
+    const bytes = fs.readFileSync(made);
+    const others = fs.readdirSync(dir).filter((n) => n !== path.basename(made)).map((n) => re.exec(n)).filter(Boolean).filter(([name]) => {
+      const file = path.join(dir, name);
+      if (fs.statSync(file).size !== bytes.length || !fs.readFileSync(file).equals(bytes)) return true;
+      drop(file);
+      return false;
+    });
     others.sort((a, b) => (a[1] === b[1] ? Number(b[2] ?? 0) - Number(a[2] ?? 0) : a[1] < b[1] ? 1 : -1));
     for (const m of others.slice(ASIDE_KEPT - 1)) fs.rmSync(path.join(dir, m[0]), { force: true });
   } catch {
@@ -463,43 +535,116 @@ function pruneAside(dir, kind, made) {
   }
 }
 
-/**
- * One atomic write of one file, the lock already held: snapshot, temp file, fsync, rename, folder fsync, event line.
- * lost (history only): the original is set aside in place of the snapshot. That copy is made once the new file is safely on disk and before the
- * rename swaps it in, so <kind>.json always exists and a failure at any point leaves the original where it was.
- * A failure before the rename also removes the snapshot or set-aside copy made here, so the kept copies are the ones from before the save.
- */
-function commit(dir, kind, list, event, lost = false) {
-  const { file, key } = KINDS[kind];
-  precheck(kind, list, event);
-  list = capped(kind, list, event);
-  const target = path.join(dir, file);
-  const tmp = path.join(dir, `.${kind}-${process.pid}-${Date.now()}.tmp`);
-  let snap = null;
-  let aside = null;
+/** Removes what a killed save left: its temp files (the lock is held, so no other save is under way) and lock files more than 30 s old. */
+function sweep(dir) {
+  let names = [];
   try {
-    if (!lost) snap = snapshot(dir, kind);
-    const fd = fs.openSync(tmp, "w", 0o600);
-    try {
-      writeWhole(fd, JSON.stringify({ schema: SCHEMA, [key]: list }));
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
+    names = fs.readdirSync(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const file = path.join(dir, name);
+    if (TMP_RE.test(name)) drop(file);
+    else if (/^\.lock-(new|break|guard-break)-/.test(name) && isStale(look(file))) drop(file);
+  }
+}
+
+/** Makes one file ready to swap in, and touches nothing the member has: the copy of the current file, then the new one, written and synced. made collects each file as it appears. */
+function prepare(dir, { kind, list, event, before, lost }, made) {
+  precheck(kind, list, event);
+  const { file, key } = KINDS[kind];
+  const w = { kind, list, event, before, text: JSON.stringify({ schema: SCHEMA, [key]: capped(kind, list, event) }), target: path.join(dir, file), tmp: path.join(dir, `.${kind}-${process.pid}-${Date.now()}.tmp`), snap: null, aside: null };
+  if (!lost) {
+    w.snap = snapshot(dir, kind);
+    if (w.snap) made.push(w.snap);
+  }
+  made.push(w.tmp);
+  const fd = fs.openSync(w.tmp, "w", 0o600);
+  try {
+    writeWhole(fd, w.text);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  if (lost) {
+    w.aside = setAside(dir, kind);
+    made.push(w.aside);
+  }
+  return w;
+}
+
+/** Issue 1836: the cards put off with Later that this save stores as back, without the one the member acted on. */
+function cameBack({ kind, list, before, event }) {
+  if (kind !== "items" || !before) return [];
+  const asleep = new Set(before.filter((x) => x?.state === "snoozed").map((x) => x.id));
+  return list.filter((x) => x.state === "open" && asleep.has(x.id) && x.id !== event.id).map((x) => x.id);
+}
+
+/**
+ * One save of one or more files, the lock already held: all of them or none. Every new file is made first, then they are renamed into place one after
+ * the other, then the folder is synced and the event lines are added.
+ * lost (history only): the original is set aside in place of the snapshot. That copy is made before the rename swaps the new file in, so
+ * <kind>.json always exists.
+ * A failure before the last rename puts back what was swapped and removes every file made here, so the kept copies are the ones from before the save.
+ * When the disk refuses to put a file back, the copy of the old one is kept.
+ * A process killed between two renames still leaves the first file new and the second old: there is no rename of several files at once.
+ */
+function commit(dir, held, writes) {
+  sweep(dir);
+  const made = [];
+  const swapped = [];
+  try {
+    const ready = [];
+    for (const w of writes) ready.push(prepare(dir, w, made));
+    // A writer that took more than 30 s may have lost its lock to another one, whose save is newer (issue 1841).
+    if (!holds(held)) throw storeLocked();
+    for (const w of ready) {
+      fs.renameSync(w.tmp, w.target);
+      swapped.push(w);
     }
-    if (lost) aside = setAside(dir, kind);
-    fs.renameSync(tmp, target);
   } catch (e) {
-    for (const made of [tmp, snap, aside]) if (made) drop(made);
+    const kept = [];
+    for (const w of swapped) {
+      const copy = w.snap ?? w.aside;
+      try {
+        // Another writer's save is there by now (this one lost its lock): it is newer, so it stays.
+        if (fs.readFileSync(w.target, "utf8") !== w.text) continue;
+        if (copy) fs.renameSync(copy, w.target);
+        else drop(w.target);
+      } catch {
+        // the disk refuses even this: the new file stays, and it is whole, and so does the copy of what it replaced
+        kept.push(copy);
+      }
+    }
+    for (const file of made) if (!kept.includes(file)) drop(file);
     throw e;
   }
-  tighten(target);
+  for (const w of swapped) {
+    try {
+      tighten(w.target);
+    } catch {
+      // the save is on disk, and the file was made with 0600
+    }
+  }
   fsyncPath(dir);
-  if (snap) pruneSnapshots(dir, kind);
-  if (aside) pruneAside(dir, kind, aside);
-  const events = path.join(dir, "events.jsonl");
+  for (const w of swapped) {
+    if (w.snap) pruneSnapshots(dir, w.kind);
+    if (w.aside) pruneAside(dir, w.kind, w.aside);
+  }
   const line = (action, id) => JSON.stringify({ at: new Date().toISOString(), action, id }) + "\n";
-  fs.appendFileSync(events, (aside ? line("history_set_aside", kind) : "") + line(event.action, event.id === undefined ? null : String(event.id)), { mode: 0o600 });
-  tighten(events);
+  const lines = swapped.map((w) => [
+    w.aside ? line("history_set_aside", w.kind) : "",
+    ...cameBack(w).map((id) => line("woke", id)),
+    line(w.event.action, w.event.id === undefined ? null : String(w.event.id)),
+  ].join(""));
+  try {
+    const events = path.join(dir, "events.jsonl");
+    fs.appendFileSync(events, lines.join(""), { mode: 0o600 });
+    tighten(events);
+  } catch {
+    // the save is done and on disk: a missing log line is not a reason to call it failed
+  }
 }
 
 async function writeKind(kind, list, event) {
@@ -507,9 +652,9 @@ async function writeKind(kind, list, event) {
   const dir = ensureDir(storeDir());
   const held = await acquire(dir);
   try {
-    commit(dir, kind, list, event);
+    commit(dir, held, [{ kind, list, event, lost: false }]);
   } finally {
-    release(held);
+    await release(held);
   }
 }
 
@@ -540,6 +685,24 @@ function readOne(kind) {
 export const readRules = () => readOne("rules");
 export const readTeam = () => readOne("team");
 export const readBriefs = () => readOne("brief");
+
+/**
+ * Issue 1833: whether some of the history (the runs, the briefs) was lost, for the History page. { at: null, kept: false } while a file is damaged, then,
+ * for 7 days after a save set it aside, { at, kept: true }. Null otherwise.
+ */
+export function historyLost(now = Date.now()) {
+  if (HISTORY.some((kind) => readOne(kind).code === "store_corrupt")) return { at: null, kept: false };
+  let names = [];
+  try {
+    names = fs.readdirSync(storeDir());
+  } catch {
+    // no folder, so nothing was lost
+  }
+  const times = names.flatMap((n) => HISTORY.map((kind) => asideRe(kind).exec(n)?.[1])).filter(Boolean)
+    .map((s) => Date.parse(s.replace(/^(\d{4})(\d\d)(\d\dT\d\d)(\d\d)(\d\d)(\d{3}Z)$/, "$1-$2-$3:$4:$5.$6")));
+  const last = Math.max(0, ...times);
+  return now - last <= LOST_SAID_MS ? { at: new Date(last).toISOString(), kept: true } : null;
+}
 
 /** The runs as stored, except that a running run more than 2 hours old is shown as ended (finished_at stays null). Nothing is written. */
 export function readRuns() {
@@ -577,7 +740,7 @@ export function readGoals() {
  * inside it, so two writers can never both start from the same old list. fn({ items, rules, team, runs, briefs, goals }) answers { result, items?, itemsEvent?,
  * rules?, rulesEvent?, people?, teamEvent?, goals?, goalsEvent?, runs?, runsEvent?, briefs?, briefsEvent? }: each list it returns is written with its event line
  * (rules, team, goals, items, runs, then brief). Every returned list and event is checked before the first file is written. A file that cannot be read answers
- * { code } and fn never runs and nothing is written. Returns { code } or { result }.
+ * { code, file } and fn never runs and nothing is written (file is the damaged one's name, only with store_corrupt). Returns that or { result }.
  * recoverHistory (the routine's socket only): runs and brief are read by readHistory, and one that lost something is set aside when it is written.
  */
 export async function update(kinds, fn, { recoverHistory = false } = {}) {
@@ -588,7 +751,7 @@ export async function update(kinds, fn, { recoverHistory = false } = {}) {
     const lost = {};
     for (const kind of kinds) {
       const r = recoverHistory && HISTORY.includes(kind) ? readHistory(dir, kind) : readStrict(dir, kind);
-      if (r.code) return { code: r.code };
+      if (r.code) return r.code === "store_corrupt" ? { code: r.code, file: KINDS[kind].file } : { code: r.code };
       have[kind] = r.list;
       lost[kind] = r.lost === true;
     }
@@ -600,9 +763,10 @@ export async function update(kinds, fn, { recoverHistory = false } = {}) {
       if (!kinds.includes(kind)) throw new TypeError(`the plan writes ${kind}, which was not read`);
       precheck(kind, list, event);
     }
-    for (const [kind, list, event] of writes) if (list) commit(dir, kind, list, event, lost[kind]);
+    const wanted = writes.filter(([, list]) => list).map(([kind, list, event]) => ({ kind, list, event, before: have[kind], lost: lost[kind] }));
+    if (wanted.length) commit(dir, held, wanted);
     return { result: plan.result };
   } finally {
-    release(held);
+    await release(held);
   }
 }

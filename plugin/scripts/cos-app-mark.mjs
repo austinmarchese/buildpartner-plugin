@@ -5,7 +5,8 @@ import { join } from "node:path";
 
 /**
  * P6: --mark-ok records that the gate said yes and the window opened. The Dock app tests this file's age (under 7 days) before it
- * launches anything, so a plan that has lapsed stops opening the window from the Dock. It runs no tool and makes no network call.
+ * launches anything, so a plan that has lapsed stops opening a signed-in window from the Dock. For a list kept on this Mac no gate is asked, and
+ * cos-app.mjs renews the mark on each open (issue 1924). It runs no tool and makes no network call.
  * Prints MARKED, or FAILED mark-failed.
  */
 export function markOk() {

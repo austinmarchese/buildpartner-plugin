@@ -6,17 +6,19 @@
 // Off (settings.json local_only not exactly true): tools/list is empty and every call answers "Local mode is off.". On: it lists cos_read,
 // cos_save_items and cos_save_brief, with the descriptions and input schemas of the hosted tools (cos-tool-defs.mjs, built from lib/cos/tool-defs.ts).
 // The first call starts a run on the socket and the token it gets is reused for the life of the process (one session is one run). When stdin
-// closes it ends that run, waiting at most 1 second.
+// closes, or it is told to stop, it ends that run, waiting at most 1 second.
 
 import fs, { closeSync, constants as fsConstants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import http from "node:http";
 import os, { homedir } from "node:os";
 import path, { join } from "node:path";
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { COS_TOOL_DEFS } from "./cos-tool-defs.mjs";
 
 const OFF_LINE = "Local mode is off.";
+const LONG_LINE = "Chief of Staff can't run on this Mac, because the path to your home folder is too long. Nothing was read or saved.";
 const DOWN_LINE = "Your Chief of Staff on this Mac isn't running. Open Command Center, then run this again.";
 const BUSY_LINE = "Your Chief of Staff on this Mac is busy. Try again in a minute.";
 const REFUSED_LINE = "Your Chief of Staff on this Mac could not take that. Try again in a minute.";
@@ -24,6 +26,11 @@ const CODE_LINES = {
   store_corrupt: "Your Chief of Staff's saved list on this Mac can't be read, so it was left as it is.",
   schema_newer: "This list was saved by a newer BuildPartner.ai plugin. Update the plugin, then run this again.",
   store_busy: BUSY_LINE,
+};
+/** Issue 1833: what to do about a damaged list, for the file the server named. */
+const mendLine = (file) => {
+  const kind = /^(items|rules|team|runs|brief|goals)\.json$/.exec(file ?? "")?.[1];
+  return kind ? ` The damaged file is ~/.buildpartner/cos/${file}. Rename it, copy the newest ${kind}-<number>.json from the snapshots folder next to it back as ${file}, then run this again. If there is no copy, that list starts empty.` : "";
 };
 const ROUTES = { cos_read: "/cos_read", cos_save_items: "/cos_save_items", cos_save_brief: "/cos_save_brief" };
 // ENOTSOCK is macOS's answer for a plain file at the socket path, where Linux says ECONNREFUSED.
@@ -34,6 +41,8 @@ const START_WAIT_MS = 5000;
 
 const folder = path.join(os.homedir(), ".buildpartner", "cos");
 const sockPath = path.join(folder, "server.sock");
+/** Issue 1831: no server can listen there (the limit is socket.mjs's own), so none is started. */
+const tooLong = Buffer.byteLength(sockPath) > (process.platform === "darwin" ? 103 : 107);
 
 /**
  * Whether local mode is on: "on", "off" or "unreadable", read with the guard's rules. This function is byte-equal to localModeOn in
@@ -146,13 +155,19 @@ async function startServer() {
 // ------------------------------------------------------------------------------------------------------------------ the run
 let token = null;
 let starting = null;
+// Spec 2539 N5: the run in hand, and the one the window's server forgot, so a Run now or a routine stays one run for notifications.
+let runId = null;
+let lostRunId = null;
 let lastStartTry = 0;
+// Spec 2539 E7: names the run being asked for, the same on every try, so a slow answer never makes a second run.
+let startId = null;
 
 /** The line for a request the socket did not answer with a 200. The "isn't running" line is for gone only. */
 const lineFor = (r) => {
   if (r.gone) return DOWN_LINE;
   if (r.slow) return BUSY_LINE;
   const code = r.status === 503 && r.json ? r.json.code : null;
+  if (code === "store_corrupt") return CODE_LINES.store_corrupt + mendLine(r.json.file);
   return typeof code === "string" && Object.hasOwn(CODE_LINES, code) ? CODE_LINES[code] : REFUSED_LINE;
 };
 
@@ -160,13 +175,19 @@ const lineFor = (r) => {
 async function runToken() {
   if (token) return { token };
   starting ??= (async () => {
-    let r = await sock("POST", "/run_start", {}, 5000);
+    startId ??= randomBytes(16).toString("hex");
+    // Spec 2539 E2: the session Claude Code runs this server for goes to the local socket only, to be compared with the run marker's.
+    const session = process.env.CLAUDE_CODE_SESSION_ID;
+    const body = { start: startId, ...(session ? { session } : {}), ...(lostRunId ? { previous: lostRunId } : {}) };
+    let r = await sock("POST", "/run_start", body, 5000);
     if (r.gone && Date.now() - lastStartTry > 30_000) {
       lastStartTry = Date.now();
-      if (await startServer()) r = await sock("POST", "/run_start", {}, 5000);
+      if (await startServer()) r = await sock("POST", "/run_start", body, 5000);
     }
     if (r.status !== 200 || !r.json || typeof r.json.token !== "string") return { line: lineFor(r) };
     token = r.json.token;
+    runId = r.json.run_id;
+    startId = null;
     return { token };
   })();
   try { return await starting; } finally { starting = null; }
@@ -180,8 +201,13 @@ async function callTool(name, args) {
     if (!t) return text(line, true);
     const body = name === "cos_save_brief" ? { token: t, brief: args } : { ...args, token: t };
     const r = await sock("POST", ROUTES[name], body, CALL_CAP_MS);
-    // The window's server was restarted and no longer knows this run: start one and send the call again, once.
-    if (r.status === 409 && r.json && r.json.code === "no_run") { token = null; continue; }
+    // The window's server was restarted and no longer knows this run: start one and send the call again, once. Or it died: the next run_start
+    // finds it gone too and starts it (issue 1841), and a second time is the "isn't running" line.
+    if ((r.status === 409 && r.json && r.json.code === "no_run") || (r.gone && attempt === 0)) {
+      // Another call may have started the next run by now (issue 1756).
+      if (token === t) { lostRunId = runId; token = null; }
+      continue;
+    }
     if (r.status !== 200 || !r.json || typeof r.json.text !== "string") return text(lineFor(r), true);
     return text(r.json.text, r.json.ok === false, r.json.data);
   }
@@ -211,11 +237,16 @@ async function handle(msg) {
     if (!on) return send({ id, result: text(OFF_LINE, true) });
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isObj(args)) return send({ id, result: text("The arguments must be an object.", true) });
-    return send({ id, result: await callTool(name, args) });
+    if (tooLong) return send({ id, result: text(LONG_LINE, true) });
+    const call = callTool(name, args);
+    out.add(call);
+    try { return send({ id, result: await call }); } finally { out.delete(call); }
   }
   return fail(id, -32601, `Method not found: ${method}`);
 }
 
+/** The calls the window's server hasn't answered yet. */
+const out = new Set();
 let buf = "";
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk) => {
@@ -230,7 +261,16 @@ process.stdin.on("data", (chunk) => {
     if (isObj(msg)) handle(msg).catch(() => { if (msg.id !== undefined && msg.id !== null) fail(msg.id, -32603, "Internal error"); });
   }
 });
-process.stdin.on("end", async () => {
-  if (token) await sock("POST", "/run_finish", { token, status: "ended" }, FINISH_CAP_MS);
+let ending = false;
+async function end() {
+  if (ending) return;
+  ending = true;
+  // Ending the run first would turn away a save that is still waiting for the store. One that takes longer than this is left to finish, and the run
+  // is ended when the window's server next starts.
+  const until = Date.now() + FINISH_CAP_MS;
+  while (out.size > 0 && Date.now() < until) await Promise.race([Promise.allSettled([...out]), new Promise((r) => setTimeout(r, until - Date.now()))]);
+  if (token && out.size === 0) await sock("POST", "/run_finish", { token, status: "ended" }, FINISH_CAP_MS);
   process.exit(0);
-});
+}
+process.stdin.on("end", end);
+for (const signal of ["SIGTERM", "SIGINT"]) process.on(signal, end);

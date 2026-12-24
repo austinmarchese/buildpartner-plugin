@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Issue 2209: opens the local Chief of Staff app in its own window.
 // Starts the bundled local server on 127.0.0.1, reads its URL line, and opens that address with openAppWindow.
-// No credential, no shell string, and no network call of its own. The only file written is a local window's launch file (below).
+// No credential, no shell string, and no network call of its own. The only files written are a local window's launch file (below) and, for a list
+// kept on this Mac, the Dock app's 7-day mark (issue 1924).
 // Directive 2275 N10: it also starts the local runner through cos-open's ensureRunner. The window never waits on it,
 // so a runner that fails or is slow never stops the window from opening.
 // Local slice 1c K1 and K8: a local window's line carries a one-time code. That code never reaches a command line or this
@@ -184,6 +185,31 @@ function startRunnerInBackground() {
   runnerSettled = import("./cos-open.mjs").then((mod) => mod.ensureRunner(ROOT)).then(() => {}, () => {});
 }
 
+/**
+ * Directive 2539 (LM12, LM13): the member's local-only setting, read by the guard's rules: "on", "off" or "unreadable". Loaded on demand, like
+ * the runner, so a copy of this launcher without cos-local-mode.mjs still opens the window; null then.
+ */
+async function localMode() {
+  try {
+    return (await import("./cos-local-mode.mjs")).localModeOn();
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Issue 1924: the window opened, so the Dock app's 7-day mark starts again. Only for a list kept on this Mac, where the cos-app command asks no
+ * server before it marks either. For a signed-in window the mark stands for the server's yes, which only that command asks for.
+ */
+async function renewMark() {
+  if (process.platform === "win32" || process.env.COS_APP_DRY_RUN === "1") return;
+  try {
+    (await import("./cos-app-mark.mjs")).markOk();
+  } catch {
+    // the mark stays as it was
+  }
+}
+
 async function main() {
   if (process.argv.includes("--mark-ok")) {
     const { markOk } = await import("./cos-app-mark.mjs");
@@ -196,6 +222,17 @@ async function main() {
     const { makeApp } = await import("./cos-app-make.mjs");
     const line = makeApp();
     process.stdout.write(line + "\n", () => process.exit(line.startsWith("FAILED") ? 1 : 0));
+    return;
+  }
+  // LM12: --if-local is the open skills' first step. Off prints OFF and opens nothing. A setting that can't be read never opens a hosted window.
+  const ifLocal = process.argv.includes("--if-local");
+  const mode = await localMode();
+  if (mode === "unreadable" || (ifLocal && mode === null)) {
+    process.stdout.write("FAILED settings\n", () => process.exit(1));
+    return;
+  }
+  if (ifLocal && mode === "off") {
+    process.stdout.write("OFF\n", () => process.exit(0));
     return;
   }
   startRunnerInBackground();
@@ -222,6 +259,7 @@ async function main() {
     emit(line, 1);
     return;
   }
+  if (mode === "on") await renewMark();
   emit(line, 0);
 }
 

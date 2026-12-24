@@ -1,7 +1,8 @@
 // Issue 2180 piece 3: local server for the Chief of Staff bundle.
 // Serves the bundled files (page, script, style, two fonts and the icon) on 127.0.0.1 only. Plain ESM, Node built-ins only.
 // Spec 2277: it also signs the window in with the member's passkey (a loopback PKCE flow against the hosted authorize page),
-// holds the hosted tokens in memory, forwards the three Chief of Staff routes, and reaches the local runner for Run now.
+// holds the hosted tokens in memory, forwards the three Chief of Staff routes, and reaches the local runner for Run now, which it starts again
+// when that one has quit.
 // This file writes nothing to disk: it reads the bundle, the plugin manifest (for the hosted origin) and the runner record. One helper,
 // session-file.mjs, keeps a sealed copy of the sign-in so a restart does not ask for it again.
 // Local slice 1b: a local window (settings.json local_only) also has launch.mjs write window.json (0600), holding only its mint secret, and remove it on shutdown.
@@ -15,6 +16,19 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import { fileURLToPath } from "node:url";
 
 const PORTS = [47823, 47824, 47825, 47826, 47827, 47828, 47829, 47830, 47831, 47832];
+// This plugin's own version, read once: an update opens the new window even while an older server is still running (spec 0.15.53 V).
+const VERSION = (() => {
+  try {
+    const manifest = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", ".claude-plugin", "plugin.json");
+    const v = JSON.parse(fs.readFileSync(manifest, "utf8")).version;
+    return versionParts(v) ? v : null;
+  } catch {
+    return null;
+  }
+})();
+// A server nobody has used for this long ends itself, only while a newer window of the same mode is running. It looks this often once idle.
+const IDLE_MS = 2 * 60 * 60 * 1000;
+const LOOK_MS = 10 * 60 * 1000;
 const CSP =
   "default-src 'self'; connect-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 
@@ -82,7 +96,19 @@ const testUpstream = (s) => {
 
 const COS_ROUTES = new Set(["/api/cos/items", "/api/cos/rules", "/api/cos/team"]);
 // Issue 2437 L-P2 and L-P3: the local window also serves the Run history list and the goals writer. The hosted proxy above keeps its three.
-const LOCAL_ROUTES = new Set([...COS_ROUTES, "/api/cos/runs", "/api/cos/goals"]);
+const LOCAL_ROUTES = new Set([...COS_ROUTES, "/api/cos/runs", "/api/cos/goals", "/api/cos/notify"]);
+// Spec 2539 B1: the record of this Mac's Slack posts (send-record.mjs), the same in both modes. None of them asks buildpartner.ai anything.
+/**
+ * Issue 2028: this server's own switch for posts from the window in a Slack channel, next to the page's (SLACK_POSTING_ON in local-ai.tsx).
+ * A post needs both. While this one is off nothing can be claimed, and a post that was claimed before is not passed on. No setting, file or
+ * request turns it on. Drafts and what the website queued don't go this way.
+ */
+const WINDOW_POSTS_ON = false;
+const POSTS_OFF = '{"code":"posting_off"}';
+const SEND_ROUTES = new Map([["/api/cos/send-claim", "POST"], ["/api/cos/send-result", "POST"], ["/api/cos/sends", "GET"]]);
+// Spec 2539-3: Let AI do it, in local mode only, and only when let-ai.mjs says it is on. Until then these are unknown paths.
+const LET_AI_ROUTES = new Map([["/api/cos/let-ai", ["GET", "POST"]], ["/api/cos/let-ai/stop", ["POST"]], ["/api/cos/let-ai/remove", ["POST"]]]);
+const letAiOn = () => import("./let-ai.mjs").then((m) => (m.LET_AI_ON === true ? m : null), () => null);
 // Spec 2277 Amendment 4: exactly the runner routes the page calls (local-ai.tsx), each with the methods it uses there.
 const RUNNER_ROUTES = new Map([
   ["/runner/v1/hello", ["GET"]],
@@ -91,14 +117,21 @@ const RUNNER_ROUTES = new Map([
   ["/runner/v1/send", ["POST"]],
   ["/runner/v1/lookup", ["POST"]],
   ["/runner/v1/channels", ["POST"]],
+  ["/runner/v1/chats", ["POST"]],
+  ["/runner/v1/draft", ["POST"]],
   ["/runner/v1/ask", ["POST"]],
   ["/runner/v1/recheck", ["POST"]],
 ]);
-// Spec 2462 Amendment 1, plus Ask: in local mode only these runner routes are forwarded to the local runner, with no session and no hosted call.
+// Spec 2462 Amendment 1, plus Ask, issue 1877's chats and draft, and spec 2539 B4's post with its two lookups: in local mode only these runner routes are forwarded to the local runner, with no session and no hosted call.
 const LOCAL_RUNNER_ROUTES = new Map([
   ["/runner/v1/hello", ["GET"]],
   ["/runner/v1/run", ["GET", "POST"]],
   ["/runner/v1/run/stop", ["POST"]],
+  ["/runner/v1/send", ["POST"]],
+  ["/runner/v1/lookup", ["POST"]],
+  ["/runner/v1/channels", ["POST"]],
+  ["/runner/v1/chats", ["POST"]],
+  ["/runner/v1/draft", ["POST"]],
   ["/runner/v1/ask", ["POST"]],
 ]);
 const TOKEN_PATH = "/api/buildpartner/cos-local/token";
@@ -131,8 +164,9 @@ const LOCAL_OWNER = "local";
 // Runs that failed, kept until the member dismisses them: the runner forgets a finished run after ten minutes. In memory only, and only
 // our own fixed words: a status, a reason from this list, source names from this list, counts and times. Never the runner's text.
 const RUN_ID_RE = /^[A-Za-z0-9-]{1,80}$/;
-const RUN_ERRORS = new Set(["guard_unavailable", "run_timeout", "run_failed", "spawn_failed", "runner_stale"]);
-const RUN_SOURCES = new Set(["Gmail", "Google Calendar", "Slack", "Google Drive", "Notion", "Granola"]);
+const RUN_ERRORS = new Set(["guard_unavailable", "run_timeout", "run_failed", "spawn_failed", "runner_stale", "claude_limit", "list_not_read", "save_failed", "save_partial"]);
+const RUN_REASONS = new Set(["company_hooks_off", "company_hooks_only", "company_plugin_off", "settings_unreadable", "no_claude"]);
+const RUN_SOURCES = new Set(["Gmail", "Google Calendar", "Slack", "Google Drive", "Notion", "Granola", "Outlook", "Outlook Calendar", "Teams", "Microsoft 365", "Claude history", "Goals"]);
 const MAX_FAILED = 5;
 const WATCH_MS = 60 * 1000; // how often a run this window started is asked about while it goes
 const WATCH_LIMIT_MS = 2 * 60 * 60 * 1000;
@@ -192,6 +226,8 @@ export function makeHandler(state = {}) {
     // Local mode (settings.json local_only, read at start by main): the list comes from the member's own folder and nothing is hosted.
     local: state.local && typeof state.local.readItems === "function" && typeof state.local.localItemsResponse === "function" ? state.local : null,
     launch: null,
+    ports: Array.isArray(state.ports) ? state.ports : PORTS,
+    looking: null, // the look for a newer window that is going, see newerWindow()
   };
   // Local slice 1b K1: a local window always holds a per-launch secret. One made by tryListen is shared, so it can print the first code.
   if (ctx.local) ctx.launch = isLaunch(state.launch) ? state.launch : makeLaunch(ttlOf(ctx.local));
@@ -259,6 +295,9 @@ async function handleRequestWith(req, res, ctx) {
       }
     }
     // Local mode (spec local slice 1a, D5 and D7): no sign-in, no token, no hosted call and no runner. Nothing below this block runs for these paths.
+    if (SEND_ROUTES.has(pathname)) return sendRecordApi(req, res, ctx, pathname, method);
+    const letAi = LET_AI_ROUTES.has(pathname) ? await letAiOn() : null;
+    if (letAi) return letAiApi(req, res, ctx, letAi, pathname, rawQuery, method);
     if (pathname === "/api/cos/jobs") return jobsApi(req, res, ctx, method, LOCAL_OWNER);
     if (pathname.startsWith("/api/cos/")) return localCosApi(req, res, ctx, pathname, rawQuery, method);
     if (pathname.startsWith("/runner/")) return localRunnerApi(req, res, ctx, pathname, rawQuery, method);
@@ -266,6 +305,14 @@ async function handleRequestWith(req, res, ctx) {
       req.resume();
       return send(res, isHead, 404, "text/plain; charset=utf-8", "not found");
     }
+  }
+  if (SEND_ROUTES.has(pathname)) {
+    // Signed in there is no window key, so a write also needs this window's exact Origin here.
+    if (method !== "GET" && origin !== `http://127.0.0.1:${activePort}`) {
+      req.resume();
+      return send(res, isHead, 403, "text/plain; charset=utf-8", "forbidden");
+    }
+    return sendRecordApi(req, res, ctx, pathname, method);
   }
   if (pathname === "/api/cos/jobs") return signedInJobsApi(req, res, ctx, method);
   if (pathname.startsWith("/api/cos/")) return cosApi(req, res, ctx, pathname, rawQuery, method);
@@ -292,6 +339,14 @@ async function handleRequestWith(req, res, ctx) {
     send(res, isHead, 200, "application/json", ctx.local ? '{"local":true}' : '{"local":false}');
     return;
   }
+  if (pathname === "/__cos_local/version" && method === "GET") {
+    send(res, isHead, 200, "application/json", JSON.stringify({ version: VERSION, ...(ctx.launch?.starting ? { starting: true } : {}) }));
+    return;
+  }
+  if (pathname === "/__cos_local/newer" && method === "GET") {
+    send(res, isHead, 200, "application/json", JSON.stringify({ newer: await newerWindow(ctx) }));
+    return;
+  }
   const go = method === "GET" ? GO_ROUTES.get(pathname) : undefined;
   if (go) {
     send(res, isHead, 302, "text/plain; charset=utf-8", "", { Location: `${HOSTED}${go}` });
@@ -313,7 +368,7 @@ async function handleRequestWith(req, res, ctx) {
 // ------------------------------------------------------------------------------------------------------------------ local mode
 const LOCAL_NOT_YET = '{"code":"local_not_yet"}';
 
-/** Spec 2462 Amendment 1: in local mode, forward only hello, run, run/stop and ask to the local runner through the shared forwarding. Any other runner path stays 501 local_not_yet. */
+/** Spec 2462 Amendment 1: in local mode, forward only hello, run, run/stop, chats, draft and ask to the local runner through the shared forwarding. Any other runner path stays 501 local_not_yet. */
 async function localRunnerApi(req, res, ctx, pathname, rawQuery, method) {
   const methods = LOCAL_RUNNER_ROUTES.get(pathname);
   if (!methods || !methods.includes(method)) {
@@ -333,6 +388,8 @@ async function localRunnerApi(req, res, ctx, pathname, rawQuery, method) {
   } else {
     req.resume();
   }
+  if (pathname === "/runner/v1/send") return claimedSend(res, ctx, pathname, rawQuery, method, body);
+  if (pathname === "/runner/v1/run" && method === "POST") await wakeRunner();
   return forwardToRunner(res, ctx, pathname, rawQuery, method, body, runHook(ctx, LOCAL_OWNER, pathname, method) ?? startJob(req, ctx, LOCAL_OWNER, pathname, method, body));
 }
 // The hosted rules route's empty default (keep_days is its COS_HIDDEN_KEEP_DAYS); set_up is false because no rule can be made here yet.
@@ -502,6 +559,7 @@ async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
     return send(res, false, 404, "text/plain; charset=utf-8", "not found");
   }
   const L = ctx.local;
+  if (pathname === "/api/cos/notify") return notifyApi(req, res, L, method);
   const canWrite = typeof L.update === "function" && typeof L.planItems === "function" && typeof L.planRules === "function" && typeof L.planTeam === "function";
   if (pathname === "/api/cos/goals" && method === "POST") return typeof L.planGoals === "function" && typeof L.update === "function" ? goalsWrite(req, res, L) : (req.resume(), sendJson(res, 501, LOCAL_NOT_YET));
   if (method === "POST") {
@@ -530,7 +588,8 @@ async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
   if (pathname === "/api/cos/runs") {
     const r = typeof L.readRuns === "function" ? L.readRuns() : { runs: [] };
     if (!r || typeof r.code === "string" || !Array.isArray(r.runs)) return storeDown(res, r && r.code);
-    return sendJson(res, 200, JSON.stringify({ runs: L.runsList(r.runs) }));
+    const lost = typeof L.historyLost === "function" ? L.historyLost() : null;
+    return sendJson(res, 200, JSON.stringify({ runs: L.runsList(r.runs), ...(lost ? { history_lost: lost } : {}) }));
   }
   if (pathname === "/api/cos/goals") {
     const g = typeof L.readGoals === "function" ? L.readGoals() : { goals: [] };
@@ -555,7 +614,64 @@ async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
   const runs = typeof L.readRuns === "function" ? L.readRuns() : null;
   const goals = typeof L.readGoals === "function" ? L.readGoals() : null;
   const extra = { runs: runs && Array.isArray(runs.runs) ? runs.runs : [], goals: goals && Array.isArray(goals.goals) ? goals.goals : [] };
-  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, new URLSearchParams(rawQuery).get("tab") || "needs_you", extra), local_only: true, local_ai: true, last_run: lastRun(L) }));
+  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, new URLSearchParams(rawQuery).get("tab") || "needs_you", extra), local_only: true, local_ai: true, ...((await letAiOn()) ? { let_ai: true } : {}), last_run: lastRun(L) }));
+}
+
+const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** Spec 2539-3: the runner starts and stops a job and never answers with text. The record and the count are read here, behind this window's key. */
+async function letAiApi(req, res, ctx, letAi, pathname, rawQuery, method) {
+  if (!LET_AI_ROUTES.get(pathname).includes(method)) {
+    req.resume();
+    return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+  }
+  const bad = () => sendJson(res, 400, '{"code":"bad_request"}');
+  if (method === "GET") {
+    req.resume();
+    const item = /^item=([^&]*)$/.exec(rawQuery)?.[1] ?? "";
+    return JOB_ID.test(item) ? sendJson(res, 200, JSON.stringify({ record: letAi.readRecord(item), counts: letAi.readCounts() })) : bad();
+  }
+  const body = await readJsonBody(req, 16 * 1024);
+  const keys = pathname === "/api/cos/let-ai" ? ["request_id", "item_id", "make", "note"] : pathname === "/api/cos/let-ai/stop" ? ["job_id"] : ["item_id"];
+  if (!body || typeof body !== "object" || Array.isArray(body) || Object.keys(body).length !== keys.length || !keys.every((k) => typeof body[k] === "string")) return bad();
+  if (!keys.filter((k) => k.endsWith("_id")).every((k) => JOB_ID.test(body[k]))) return bad();
+  if (pathname === "/api/cos/let-ai/remove") {
+    if (letAi.readRecord(body.item_id)?.state === "working") return sendJson(res, 409, '{"error":"busy"}');
+    return (await letAi.removeRecord(body.item_id)) ? sendJson(res, 200, '{"ok":true}') : sendJson(res, 500, '{"error":"not_removed"}');
+  }
+  const target = pathname === "/api/cos/let-ai" ? "/runner/v1/work" : "/runner/v1/work/stop";
+  return forwardToRunner(res, ctx, target, "", "POST", Buffer.from(JSON.stringify(body)));
+}
+
+/** Spec 2539 N11: the Mac notifications switch, on a Mac only. notify.mjs does the work and every write. */
+async function notifyApi(req, res, L, method) {
+  const notify = process.platform === "darwin" ? await import("./notify.mjs").catch(() => null) : null;
+  if (!notify) {
+    req.resume();
+    return send(res, false, 404, "text/plain; charset=utf-8", "not found");
+  }
+  if (method !== "GET" && method !== "POST") {
+    req.resume();
+    return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+  }
+  let cantMake = false;
+  if (method === "GET") req.resume();
+  else {
+    const body = await readJsonBody(req, 1024);
+    const keys = body && typeof body === "object" ? Object.keys(body).join() : "";
+    if (keys === "on" && typeof body.on === "boolean") {
+      if (!(await notify.setOn(body.on))) {
+        if (!body.on) return sendJson(res, 500, '{"code":"error"}');
+        cantMake = true;
+      }
+    }
+    else if (keys === "test" && body.test === true) notify.test();
+    else return sendJson(res, 400, '{"code":"bad_request"}');
+  }
+  const runs = typeof L.readRuns === "function" ? L.readRuns() : null;
+  const lastRunAt = L.localItemsResponse([], Date.now(), [], "needs_you", { runs: runs && Array.isArray(runs.runs) ? runs.runs : [] }).last_run_at ?? null;
+  const state = notify.windowState(lastRunAt);
+  return sendJson(res, 200, JSON.stringify(cantMake ? { ...state, on: false, app: false } : state));
 }
 
 /** Issue 2437 A3: the newest finished run of the routine (status done, failed or ended, with a finish time), or null. Never a token. */
@@ -564,7 +680,7 @@ function lastRun(L) {
   const r = L.readRuns();
   if (!r || !Array.isArray(r.runs)) return null;
   let best = null;
-  for (const run of r.runs) if (run && run.status !== "running" && typeof run.finished_at === "string" && (!best || run.finished_at > best.finished_at)) best = run;
+  for (const run of r.runs) if (run && run.quick !== true && run.status !== "running" && typeof run.finished_at === "string" && (!best || run.finished_at > best.finished_at)) best = run;
   return best;
 }
 
@@ -807,17 +923,29 @@ async function cosApi(req, res, ctx, pathname, rawQuery, method) {
   const { id, sess } = found;
   let token = await accessFor(ctx, id, sess);
   if (!token) return noAccess(res, ctx, id);
-  let r = await call(token);
-  if (tokenRefused(r)) {
-    // The access token was refused before its hour (revoked, or the clocks differ): one refresh, then one retry. A refusal did no work upstream.
-    const next = sess.access !== token ? sess.access : await refreshSession(ctx, id, sess);
-    if (!next || !ctx.sessions.has(id)) return noAccess(res, ctx, id);
-    token = next;
+  // What the claim of a Slack post goes by (sendRecordApi): a list that was asked for after the card's last change was answered.
+  const asOf = moment;
+  const answered = method === "POST" && pathname !== "/api/cos/team" ? changing(changedBy(pathname, body)) : null;
+  let r;
+  try {
     r = await call(token);
     if (tokenRefused(r)) {
-      endSession(ctx, id);
-      return signInRequired(res);
+      // The access token was refused before its hour (revoked, or the clocks differ): one refresh, then one retry. A refusal did no work upstream.
+      const next = sess.access !== token ? sess.access : await refreshSession(ctx, id, sess);
+      if (!next || !ctx.sessions.has(id)) return noAccess(res, ctx, id);
+      token = next;
+      r = await call(token);
+      if (tokenRefused(r)) {
+        endSession(ctx, id);
+        return signInRequired(res);
+      }
     }
+  } finally {
+    answered?.();
+  }
+  if (pathname === "/api/cos/items") {
+    if (method === "GET") noteOpen(sess, new URLSearchParams(rawQuery).get("tab") ?? "", r, asOf);
+    else openCards(sess).clear(); // this window looks again after any change of its own
   }
   return relay(res, r);
 }
@@ -933,6 +1061,22 @@ function readRunnerRecord() {
   }
 }
 
+let waking = null;
+/**
+ * Issue 1924: the runner quits after 30 quiet minutes. A Run now that passed this window's own checks starts one again, the way the launcher does. One
+ * that is alive is left alone, whatever its version, and two presses start one. Without the script (a copy of this file elsewhere) nothing starts.
+ */
+async function wakeRunner() {
+  const rec = readRunnerRecord();
+  waking ??= import("../scripts/cos-run-shared.mjs")
+    .then((m) => (rec && m.pidAlive(rec.pid) ? null : m.startRunner(path.join(path.dirname(fileURLToPath(import.meta.url)), ".."))))
+    .catch(() => null)
+    .finally(() => {
+      waking = null;
+    });
+  await waking;
+}
+
 const hmac = (proof, message) => createHmac("sha256", proof).update(message).digest("hex");
 
 /**
@@ -1001,8 +1145,124 @@ async function runnerApi(req, res, ctx, pathname, rawQuery, method) {
   // window session (refreshSession drops it) and answers sign_in_required, so a revoked grant stops runner calls within the hour.
   // The access token itself never goes to the runner.
   if (!(await accessFor(ctx, found.id, found.sess)) || !ctx.sessions.has(found.id)) return noAccess(res, ctx, found.id);
+  if (pathname === "/runner/v1/send") return claimedSend(res, ctx, pathname, rawQuery, method, body);
+  if (pathname === "/runner/v1/run" && method === "POST") await wakeRunner();
   return forwardToRunner(res, ctx, pathname, rawQuery, method, body, runHook(ctx, found.id, pathname, method) ?? startJob(req, ctx, found.id, pathname, method, body));
 }
+
+// ------------------------------------------------------------------------------------------------------------------ Slack posts
+/** The open cards on the lists that this server last passed on to one signed-in window, by tab. */
+const passedOn = new WeakMap();
+const openCards = (sess) => passedOn.get(sess) ?? passedOn.set(sess, new Map()).get(sess);
+/** How long the list this server last passed on still says that a card is open. The page reads it again right before it claims. */
+const LIST_FRESH_MS = 30_000;
+
+/** Goes up when a change to a card goes out and when it is answered, whichever window makes it. */
+let moment = 0;
+/** By card, or ANY_CARD: how many changes are on their way, and the moment and time of the last step of one. */
+const changed = new Map();
+const ANY_CARD = "*";
+const CHANGE_KEPT_MS = 10 * 60_000;
+/** The moment of the last change that is no longer kept. A list from before it says nothing, however late it arrives. */
+let forgotten = 0;
+/** The card a request changes: ANY_CARD when it may be more than one or doesn't say, null when it is none. */
+function changedBy(pathname, body) {
+  let b = null;
+  try {
+    b = JSON.parse(String(body));
+  } catch {
+    // the route refuses it
+  }
+  if (pathname === "/api/cos/rules" || !b) return ANY_CARD;
+  if (b.action === "create" || b.action === "push_event") return null;
+  return typeof b.id === "string" && b.id ? b.id.toLowerCase() : ANY_CARD;
+}
+/** A change goes out. Call what it returns once it is answered: until then nobody knows whether a list is from before it. */
+function changing(card) {
+  if (card === null) return null;
+  const step = (by) => changed.set(card, { going: (changed.get(card)?.going ?? 0) + by, last: ++moment, at: Date.now() });
+  for (const [key, c] of changed) {
+    if (c.going || Date.now() - c.at <= CHANGE_KEPT_MS) continue;
+    forgotten = Math.max(forgotten, c.last);
+    changed.delete(key);
+  }
+  step(1);
+  return () => step(-1);
+}
+const changedSince = (key, asOf) => changed.has(key) && (changed.get(key).going > 0 || changed.get(key).last > asOf);
+const OPEN_STATES = ["proposed", "open", "in_progress"];
+
+/** A card's `send` is a post from the website. It is out of the way only when it was cancelled, or failed before it started. */
+const mayPost = (c) => OPEN_STATES.includes(c.state) && (!c.send || !!c.send.cancelled_at || (!!c.send.failed_reason && !c.send.sent_at));
+
+/**
+ * Keeps, by tab, which cards the list answers passed on to this window show as open and free to post. A newer answer for a tab replaces the one
+ * before it, and a card that any answer shows otherwise is out everywhere. An answer that can't be read leaves nothing known for its tab.
+ * asOf: the moment the list was asked for.
+ */
+function noteOpen(sess, tab, r, asOf) {
+  openCards(sess).delete(tab);
+  if (!r || r.status !== 200 || r.over) return;
+  try {
+    const v = JSON.parse(r.buf.toString("utf8"));
+    const cards = [v.cards, v.below_bar].filter(Array.isArray).flat().filter((c) => c && typeof c.id === "string");
+    for (const c of cards) if (!mayPost(c)) for (const seen of openCards(sess).values()) seen.ids.delete(c.id);
+    openCards(sess).set(tab, { ids: new Set(cards.filter(mayPost).map((c) => c.id)), at: Date.now(), asOf });
+  } catch {
+    // nothing known for this tab
+  }
+}
+const seenOpen = (sess, cardId) => [...openCards(sess).values()].some((seen) => Date.now() - seen.at <= LIST_FRESH_MS && seen.ids.has(cardId)
+  && seen.asOf >= forgotten && !changedSince(cardId.toLowerCase(), seen.asOf) && !changedSince(ANY_CARD, seen.asOf));
+
+/** Spec 2539 B1 to B3: claim, result and list from the send record on this Mac. Whether the window is signed in is this server's to say, never the page's. */
+async function sendRecordApi(req, res, ctx, pathname, method) {
+  if (method !== SEND_ROUTES.get(pathname)) {
+    req.resume();
+    return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+  }
+  const found = ctx.local ? null : sessionOf(req, ctx);
+  if (!ctx.local && !found) {
+    req.resume();
+    return signInRequired(res);
+  }
+  const record = await import("./send-record.mjs");
+  const answer = (r) => sendJson(res, r.status, JSON.stringify(r.body));
+  if (method === "GET") {
+    req.resume();
+    return answer(record.list());
+  }
+  const body = await readJsonBody(req, 64 * 1024);
+  if (pathname === "/api/cos/send-result") return answer(record.result(body));
+  if (!WINDOW_POSTS_ON) return sendJson(res, 403, POSTS_OFF);
+  if (ctx.local) return answer(record.claim(body));
+  // The card lives on buildpartner.ai. The page has just read it through here, so that answer decides, with no request of our own.
+  if (body && typeof body.card_id === "string" && !seenOpen(found.sess, body.card_id)) return sendJson(res, 409, '{"code":"card_moved"}');
+  return answer(record.claim(body, { signedIn: true }));
+}
+
+/**
+ * Spec 2539 A4.1 and B4: a post goes on only with its claim in the send record, in both modes. The runner checks the same again, and its check
+ * is the one that counts. `place` must be there: a runner from before the record takes no fifth key, so it refuses instead of posting unclaimed.
+ */
+async function claimedSend(res, ctx, pathname, rawQuery, method, body) {
+  let place;
+  try {
+    place = JSON.parse(String(body)).place;
+  } catch {
+    // no claim fits a body that isn't JSON
+  }
+  const gate = place === "channel" ? (await import("./send-record.mjs")).claimMatchesBody(body) : { ok: false, code: "no_claim" };
+  if (!gate.ok) return sendJson(res, 200, JSON.stringify({ code: gate.code }));
+  if (!WINDOW_POSTS_ON) return sendJson(res, 403, POSTS_OFF);
+  return forwardToRunner(res, ctx, pathname, rawQuery, method, body);
+}
+
+// PR 1979: Ask and Save draft in Slack are off on Windows (WINDOWS_ASK_ON in scripts/cos-runner.mjs, which refuses them). A runner says so in its hello.
+// With none up, or one that ended without a word, this server says it, so the window never offers them first. Turn both on together.
+const ASK_OFF = process.platform === "win32" ? { ask_off: "windows" } : {};
+const NO_RUNNER = JSON.stringify({ code: "runner_unavailable", ...ASK_OFF });
+const NO_ANSWER = JSON.stringify({ code: "upstream_unreachable", ...ASK_OFF });
 
 /**
  * Spec 2277 L4 and Amendment 4, shared with the local window (spec 2462 Amendment 1): forward one validated runner request to the
@@ -1013,10 +1273,11 @@ async function forwardToRunner(res, ctx, pathname, rawQuery, method, body, done 
   const got = await askRunner(ctx, pathname, rawQuery, method, body);
   if (!got) {
     done(null);
-    return sendJson(res, 503, '{"code":"runner_unavailable"}');
+    return sendJson(res, 503, NO_RUNNER);
   }
   // done may give the answer the page gets instead of the runner's.
-  return relay(res, done(got.r) ?? got.r);
+  const r = done(got.r) ?? got.r;
+  return r ? relay(res, r) : sendJson(res, 502, NO_ANSWER);
 }
 
 /** One call to the runner, paired as needed. null: no runner to call. { r: null }: it did not answer. */
@@ -1075,12 +1336,19 @@ function failedRun(data) {
     counts,
     started_at: time(data.started_at),
     ended_at: time(data.ended_at),
-    error: RUN_ERRORS.has(data.error) ? data.error : null,
+    error: RUN_ERRORS.has(data.error) || /^claude_exited(_\d{1,3})?$/.test(data.error) ? data.error : null,
+    ...(RUN_REASONS.has(data.reason) ? { reason: data.reason } : {}),
+    ...(time(data.resets_at) ? { resets_at: time(data.resets_at) } : {}),
   };
 }
 
 function keepRun(ctx, owner, data) {
   const status = failedRun(data);
+  if (!status && data?.status === "done") {
+    // A run that ended well puts the failures before it away.
+    const good = Date.parse(data.ended_at);
+    for (const [id, f] of ctx.failed) if (f.owner === owner && !(Date.parse(f.status.ended_at) > good)) ctx.failed.delete(id);
+  }
   if (!status || ctx.dismissed.has(status.run_id) || ctx.failed.has(status.run_id)) return;
   ctx.failed.set(status.run_id, { owner, status });
   while (ctx.failed.size > MAX_FAILED) ctx.failed.delete(ctx.failed.keys().next().value);
@@ -1127,9 +1395,12 @@ function runHook(ctx, owner, pathname, method) {
       keepRun(ctx, owner, shown);
     }
     // Where the runner has nothing to show (or only a row the member dismissed), the newest kept failure stands in.
-    const nothing = (r?.status === 404 && data?.code === "no_run") || (r?.status === 200 && data?.status === "idle") || (!!shown && ctx.dismissed.has(shown.run_id));
+    const away = !!shown && shown.status !== "running" && ctx.dismissed.has(shown.run_id);
+    const nothing = away || (r?.status === 404 && data?.code === "no_run") || (r?.status === 200 && data?.status === "idle");
     const kept = nothing ? [...ctx.failed.values()].reverse().find((f) => f.owner === owner) : null;
-    return kept ? { status: 200, type: "application/json", over: false, buf: Buffer.from(JSON.stringify(kept.status)) } : undefined;
+    const say = (status, body) => ({ status, type: "application/json", over: false, buf: Buffer.from(JSON.stringify(body)) });
+    if (kept) return say(200, kept.status);
+    return away ? say(404, { code: "no_run" }) : undefined;
   };
 }
 
@@ -1230,14 +1501,45 @@ export function reusableWindow(healthInfo, wantLocal) {
   return (healthInfo.local === true) === !!wantLocal;
 }
 
+/** "0.15.53" as [0, 15, 53], or null for anything that is not three whole numbers. */
+function versionParts(v) {
+  const m = typeof v === "string" ? /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/.exec(v) : null;
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** Below 0, 0 or above 0, as a is older than, the same as or newer than b. No version, or one that can't be read, is older than any. */
+export function compareVersions(a, b) {
+  const x = versionParts(a) ?? [-1, 0, 0];
+  const y = versionParts(b) ?? [-1, 0, 0];
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+}
+
 // A loopback probe to find a running instance: reads health, then (only when health is ours) the mode. Resolves the health info with local set from /mode's boolean, local missing when /mode is not a 200 with a boolean (an older window, counted as hosted), or null.
 async function probePort(port) {
   const info = await probeJson(port, "/__cos_local/health");
   if (!info || info.app !== "bp-cos-local" || info.v !== 1) return info;
   const mode = await probeJson(port, "/__cos_local/mode");
-  if (mode && typeof mode.local === "boolean") return { ...info, local: mode.local };
-  return info;
+  if (mode && typeof mode.local === "boolean") info.local = mode.local;
+  else delete info.local;
+  const got = await probeJson(port, "/__cos_local/version");
+  return { ...info, version: got && versionParts(got.version) ? got.version : null, starting: got?.starting === true };
 }
+
+/**
+ * Issue 1924: whether a newer window of the same mode is running beside this one. Only yes or no: any program on this computer can answer a high number,
+ * so the page is told no address, and the command it shows finds the window itself. Two questions at once share one look.
+ */
+function newerWindow(ctx) {
+  ctx.looking ??= Promise.all(ctx.ports.filter((p) => p !== ctx.port).map(probePort))
+    .then((others) => others.some((o) => reusableWindow(o, !!ctx.local) && compareVersions(o.version, VERSION) > 0))
+    .finally(() => {
+      ctx.looking = null;
+    });
+  return ctx.looking;
+}
+
+/** The ports nobody listened on when they were last looked at. */
+const free = new Set();
 
 function probeJson(port, probePath) {
   return new Promise((resolve) => {
@@ -1304,7 +1606,10 @@ function probeJson(port, probePath) {
       }
       finish(null);
     });
-    req.on("error", () => finish(null));
+    req.on("error", (e) => {
+      if (e.code === "ECONNREFUSED") free.add(port);
+      finish(null);
+    });
     req.end();
   });
 }
@@ -1312,12 +1617,21 @@ function probeJson(port, probePath) {
 /** --port <n>: a whole number from 1 to 65535, else null. Spec local slice 1a: bind exactly that port and skip the probe. */
 function parsePort(argv) {
   for (let i = 0; i < argv.length; i++) {
-    if (argv[i] === "--port" && i + 1 < argv.length) {
+    if (argv[i] === "--port") {
       const n = Number(argv[i + 1]);
       return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : "bad";
     }
   }
   return null;
+}
+
+/** --ports <a,b,...>: a test's own ports in place of PORTS, 1 to 10 whole numbers from 1024 to 65535. Null when absent, "bad" when malformed. */
+function parsePorts(argv) {
+  const i = argv.indexOf("--ports");
+  if (i < 0) return null;
+  const raw = String(argv[i + 1] ?? "").split(",");
+  const list = raw.map((x) => (/^\d{4,5}$/.test(x) ? Number(x) : 0));
+  return raw.length <= 10 && new Set(list).size === list.length && list.every((n) => n >= 1024 && n <= 65535) ? list : "bad";
 }
 
 /** D1: local mode is on only when settings.json in the store folder holds local_only exactly true. Anything else is the hosted window. */
@@ -1336,7 +1650,44 @@ function parseDir(argv) {
   return null;
 }
 
-function onReady(server, launch, io, sock) {
+/**
+ * Ends this server once nobody has used it for IDLE_MS, nothing is in flight, and a newer window of the same mode is running, so old ones don't
+ * pile up after updates. A page on screen asks every 30 seconds, so only a window that is closed or hidden goes idle. The looks themselves don't
+ * count as use.
+ */
+function endWhenReplaced(server, port, local, seam, shutdown) {
+  const ms = (option, normal) => {
+    const given = seam && process.argv.includes(option) ? process.argv[process.argv.indexOf(option) + 1] : "";
+    return /^\d{1,9}$/.test(given ?? "") ? Number(given) : normal;
+  };
+  const idleMs = ms("--idle-ms", IDLE_MS);
+  const ports = seam ?? PORTS;
+  let last = Date.now();
+  let open = 0;
+  let looking = false;
+  server.on("request", (req, res) => {
+    if (/^\/__cos_local\/(health|mode|version|newer)$/.test(String(req.url))) return;
+    open += 1;
+    last = Date.now();
+    res.once("close", () => {
+      open -= 1;
+      last = Date.now();
+    });
+  });
+  const idle = () => open === 0 && Date.now() - last >= idleMs;
+  setInterval(async () => {
+    if (looking || !idle()) return;
+    looking = true;
+    try {
+      const others = await Promise.all(ports.filter((p) => p !== port).map(probePort));
+      if (idle() && others.some((o) => reusableWindow(o, !!local) && compareVersions(o.version, VERSION) > 0)) shutdown();
+    } finally {
+      looking = false;
+    }
+  }, ms("--look-ms", LOOK_MS)).unref();
+}
+
+function onReady(server, launch, io, sock, watch) {
   const shutdown = () => {
     if (sock && sock.handle) sock.handle.close();
     if (launch && io) io.removeWindowFile(storeFolder(), (mint) => sameSecret(mint, launch.mint));
@@ -1345,27 +1696,36 @@ function onReady(server, launch, io, sock) {
   };
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
+  if (watch) watch(shutdown);
 }
 
-/** --routine (issue 1752): started by tools-server.mjs for the socket alone, so without one it lets go of its window file and port and exits. */
+/** --routine (issue 1752): started by tools-server.mjs for the socket alone, so without one it lets go of its port and exits. */
 const ROUTINE = process.argv.slice(2).includes("--routine");
 const NO_SOCKET_EXIT = 4;
+/** How long a member's window waits for its socket before it says where it is. Its launcher gives up after 5 seconds (cos-app.mjs). */
+const SOCKET_WAIT_MS = 2000;
+// Set when this launch waited for another window first: both waits end by then, because the launcher gives up after 5 s.
+let openBy = Infinity;
 
 // The hosted window's saved sign-ins (session-file.mjs), set once by main(). Null in local mode, or without the helper file: in memory only.
 let savedSignIns = null;
 
-function tryListen(i, local, only) {
-  if (only === undefined && i >= PORTS.length) {
+function tryListen(i, local, only, seam = null, whenFull = null, whenTaken = async () => false) {
+  const ports = seam ?? PORTS;
+  if (only === undefined && i >= ports.length) {
+    if (whenFull) return void whenFull();
     writeThenExit(process.stderr, "cos-local: no free port in 47823-47832\n", 2);
     return;
   }
-  const port = only === undefined ? PORTS[i] : only;
+  const port = only === undefined ? ports[i] : only;
   // Issue 2212 W1: the handler gates on this server's own port. Local slice 1b: a local window's secret is made here, so it can print the first code.
   const launch = local ? makeLaunch(ttlOf(local)) : null;
-  const server = http.createServer(makeHandler(launch ? { port, bundleFiles, local, launch } : { port, bundleFiles, local, kept: savedSignIns }));
+  const server = http.createServer(makeHandler(launch ? { port, ports, bundleFiles, local, launch } : { port, ports, bundleFiles, local, kept: savedSignIns }));
   const onError = (err) => {
     if (only === undefined && err && err.code === "EADDRINUSE") {
-      tryListen(i + 1, local);
+      void whenTaken(port).then((reused) => {
+        if (!reused) tryListen(i + 1, local, undefined, seam, whenFull, whenTaken);
+      });
       return;
     }
     writeThenExit(process.stderr, "cos-local: listen failed\n", 2);
@@ -1373,27 +1733,35 @@ function tryListen(i, local, only) {
   server.once("error", onError);
   server.listen(port, "127.0.0.1", () => {
     server.removeListener("error", onError);
-    if (launch) {
+    // Spec 2539 SL16: Slack posts that ended over 30 days ago leave the send record. The window works the same when that fails.
+    import("./send-record.mjs").then((m) => m.prune()).catch(() => {});
+    if (local) void letAiOn().then((m) => m?.sweepRecords());
+    if (launch) sweepLaunch(local);
+    else process.stdout.write(`COS_LOCAL_URL=http://127.0.0.1:${port}/\n`);
+    // Issue 1832: window.json says that a window is there that can answer, so it is written once the socket is ready or isn't coming.
+    let told = !launch;
+    if (launch) launch.starting = true;
+    const tell = () => {
+      if (told) return;
+      told = true;
+      launch.starting = false;
       if (launchIo(local)) launchIo(local).writeWindowFile(storeFolder(), port, launch.mint);
-      sweepLaunch(local);
       process.stdout.write(`COS_LOCAL_URL=http://127.0.0.1:${port}${OPEN_PATH}?code=${issueCode(launch)}\n`);
-    } else {
-      process.stdout.write(`COS_LOCAL_URL=http://127.0.0.1:${port}/\n`);
-    }
+    };
     // Issue 2437 A3: a local window also listens on server.sock for the routine's tools. A refusal is one line on stderr and never stops the window.
     const sock = { handle: null };
     if (local && typeof local.startSocket === "function") {
-      local.startSocket(local.sock).then((got) => {
+      if (!ROUTINE) setTimeout(tell, Math.max(0, Math.min(SOCKET_WAIT_MS, openBy - Date.now())));
+      local.startSocket({ ...local.sock, onlyOne: ROUTINE }).then((got) => {
         if (got && got.skipped) {
           const line = `cos-local: no routine socket: ${got.skipped}\n`;
-          if (!ROUTINE) return void process.stderr.write(line);
-          const io = launchIo(local);
-          if (io) io.removeWindowFile(storeFolder(), (mint) => sameSecret(mint, launch.mint));
-          writeThenExit(process.stderr, line, NO_SOCKET_EXIT);
+          if (ROUTINE) return void writeThenExit(process.stderr, line, NO_SOCKET_EXIT);
+          process.stderr.write(line);
         } else sock.handle = got;
+        tell();
       });
-    }
-    onReady(server, launch, launchIo(local), sock);
+    } else tell();
+    onReady(server, launch, launchIo(local), sock, only === undefined ? (shutdown) => endWhenReplaced(server, port, local, seam, shutdown) : null);
   });
 }
 
@@ -1422,6 +1790,11 @@ async function main() {
     writeThenExit(process.stderr, "cos-local: --port needs a number from 1 to 65535\n", 2);
     return;
   }
+  const seam = parsePorts(argv);
+  if (seam === "bad") {
+    writeThenExit(process.stderr, "cos-local: --ports needs 1 to 10 different numbers from 1024 to 65535\n", 2);
+    return;
+  }
 
   // D1: the two local modules load only when the switch is on, so the hosted window reads and runs exactly what it did.
   let local = null;
@@ -1434,8 +1807,8 @@ async function main() {
       local = {
         startSocket: MANIFEST_ORIGIN ? socketFiles.startSocket : undefined,
         readItems: store.readItems, localItemsResponse: core.localItemsResponse, launchIo: launchFiles,
-        readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, readGoals: store.readGoals, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
-        sock: { storeDir: store.storeDir, update: store.update, core: { localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED } },
+        readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, historyLost: store.historyLost, readGoals: store.readGoals, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
+        sock: { storeDir: store.storeDir, update: store.update, core: { localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON } },
         planItems: core.planItems, planRules: core.planRules, planTeam: core.planTeam, rulesResponse: core.rulesResponse, teamResponse: core.teamResponse,
       };
     } catch {
@@ -1463,25 +1836,53 @@ async function main() {
     return;
   }
 
-  // As before, a window already running on these ports is reused. Local slice 1b K4: a local window only when it mints a launch code
-  // through window.json; otherwise this launch goes on to bind a fresh window.
-  for (const port of PORTS) {
-    const existing = await probePort(port);
-    if (reusableWindow(existing, !!local)) {
-      if (!local) {
-        writeThenExit(process.stdout, `COS_LOCAL_URL=http://127.0.0.1:${port}/\n`, 0);
-        return;
-      }
-      const opened = await reuseLocalWindow(port, storeFolder());
+  // A window already running on these ports is reused, in this launch's mode and at its version or newer. An older one keeps running, untouched:
+  // it may have a post or a write in flight, and it shares the kept sign-ins. This launch then binds its own port, and only when none is free does it
+  // go back to the newest older window. A routine start needs the socket and not the look, so it takes any version. Local slice 1b K4: a local
+  // window is reused only when it mints a launch code through window.json; otherwise this launch goes on to bind a fresh window.
+  const found = (await Promise.all((seam ?? PORTS).map(async (port) => ({ port, info: await probePort(port) })))).filter((w) => reusableWindow(w.info, !!local));
+  const reuse = async (windows) => {
+    for (const { port } of windows) {
+      const opened = local ? await reuseLocalWindow(port, storeFolder()) : `http://127.0.0.1:${port}/`;
       if (opened) {
         writeThenExit(process.stdout, `COS_LOCAL_URL=${opened}\n`, 0);
-        return;
+        return true;
       }
     }
-  }
+    return false;
+  };
+  const isOld = (w) => compareVersions(w.info.version, VERSION) < 0;
+  const newestFirst = (a, b) => compareVersions(b.info.version, a.info.version) || a.port - b.port;
+  // This very version comes before a newer one: any program on this computer can answer a high number.
+  const isOwn = (w) => compareVersions(w.info.version, VERSION) === 0;
+  const ownFirst = (a, b) => Number(isOwn(b)) - Number(isOwn(a)) || newestFirst(a, b);
+  const fits = (w) => ROUTINE || !isOld(w);
+  const reuseOrWait = async (windows) => {
+    if (await reuse(windows)) return true;
+    // Issue 1832: a local window that is still getting ready has no window.json yet. It is waited for, or two would open.
+    const soon = windows.filter((w) => w.info.starting);
+    if (!local || soon.length === 0) return false;
+    // A launch waits once, however many windows it meets.
+    openBy = Math.min(openBy, Date.now() + SOCKET_WAIT_MS + 300);
+    const late = new Promise((r) => setTimeout(r, Math.max(0, openBy - Date.now()), []).unref());
+    while (Date.now() < openBy && (await Promise.race([late, Promise.all(soon.map((w) => probePort(w.port)))])).some((info) => info?.starting)) await new Promise((r) => setTimeout(r, 100));
+    return reuse(soon);
+  };
+  if (await reuseOrWait(ROUTINE ? found : found.filter(fits).sort(ownFirst))) return;
+  // Issue 1902: every launch takes the first free port, so of two in the same instant one finds it taken. That port is the lock: the system gives it to
+  // one of them and frees it when that one dies. The other looks at it again.
+  const whenTaken = async (port) => {
+    if (!free.delete(port)) return false;
+    const w = { port, info: await probePort(port) };
+    return reusableWindow(w.info, !!local) && fits(w) && reuseOrWait([w]);
+  };
 
   if (noSocket) refuse();
-  else tryListen(0, local);
+  else {
+    tryListen(0, local, undefined, seam, async () => {
+      if (!(await reuse(found.filter(isOld).sort(newestFirst)))) writeThenExit(process.stderr, "cos-local: no free port in 47823-47832\n", 2);
+    }, whenTaken);
+  }
 }
 
 // Run only when started as a script, so importing this file (as the bundle suite does with every file here) starts nothing.

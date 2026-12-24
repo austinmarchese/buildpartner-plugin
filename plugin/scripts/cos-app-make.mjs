@@ -1,10 +1,13 @@
 // D7b: makes ~/Applications/Command Center.app, a Dock launcher for the local Chief of Staff window.
+// Issue 2539: the app is also the only thing that posts Mac notifications. Each start first runs Contents/Resources/cos-notify-take.sh on the
+// request queue: it shows what is waiting, or, with nothing waiting, does what a click does.
 // What a click does: test that the plugin's bin/cos-app and node still exist, then run /bin/sh <plugin>/bin/cos-app (the same launch the
 // cos-app skill makes). If a path is gone it shows one refresh dialog and starts nothing.
 // Safety: darwin only; it writes only <home>/Applications/Command Center.app and one temp sibling beside it; it never follows a symlink,
-// never touches an app without our marker, and replaces the old app by rename with a rollback. It runs only osacompile, sips and iconutil,
-// by bare name, with no shell. No sudo, no network, no xattr, codesign or spctl. No key, code, token or cookie goes into the app.
-// Output: one line, MADE <app>, REFRESHED <app> or FAILED <reason> (mac-only, not-ours, symlink, unsafe-folder, osacompile-failed, write-failed).
+// never touches an app without our marker, and replaces the old app by rename with a rollback. It runs only osacompile, sips, iconutil, plutil
+// and codesign, by bare name, with no shell. codesign is the last step and signs ad hoc: our own changes break the signature osacompile made.
+// No sudo, no network, no xattr or spctl. No key, code, token or cookie goes into the app.
+// Output: one line, MADE <app>, REFRESHED <app> or FAILED <reason> (mac-only, not-ours, symlink, unsafe-folder, osacompile-failed, write-failed, codesign-failed).
 import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync, copyFileSync } from "node:fs";
@@ -14,7 +17,9 @@ import { fileURLToPath } from "node:url";
 
 const APP_NAME = "Command Center.app";
 const MARKER_REL = join("Contents", "Resources", "buildpartner-command-center.json");
-const MARKER = '{"made_by":"buildpartner","kind":"command-center-app","v":1}\n';
+const MARKER = '{"made_by":"buildpartner","kind":"command-center-app","v":2}\n';
+const BUNDLE_ID = "ai.buildpartner.command-center";
+const TAKE_NAME = "cos-notify-take.sh";
 const REFRESH_TEXT = "Command Center needs a refresh. Open Claude Code and run /buildpartner:cos-app once.";
 const OPEN_FAIL_TEXT = "Command Center couldn't open. Run /buildpartner:cos-app in Claude Code to see why.";
 
@@ -22,8 +27,33 @@ const TEMPLATE = [
   'property cosApp : "@@COS_APP@@"',
   'property orphanMark : "@@ORPHAN_MARK@@"',
   'property okMark : "@@OK_MARK@@"',
+  'property queueDir : "@@QUEUE@@"',
   "",
   "on run",
+  "\tdrain()",
+  "end run",
+  "",
+  "on reopen",
+  "\tdrain()",
+  "end reopen",
+  "",
+  "on drain()",
+  '\tset out to ""',
+  "\ttry",
+  `\t\tset out to do shell script "/bin/sh " & quoted form of (POSIX path of (path to resource "${TAKE_NAME}")) & " " & quoted form of queueDir`,
+  "\tend try",
+  '\tif out is "-" then return',
+  '\tif out is "" then',
+  "\t\topenWindow()",
+  "\t\treturn",
+  "\tend if",
+  "\trepeat with oneLine in paragraphs of out",
+  '\t\tdisplay notification (contents of oneLine) with title "Chief of Staff"',
+  "\tend repeat",
+  "\tdelay 1",
+  "end drain",
+  "",
+  "on openWindow()",
   "\ttry",
   '\t\tset r to do shell script "test -f " & quoted form of cosApp & " && test ! -e " & quoted form of orphanMark & " && find " & quoted form of okMark & " -mtime -7 2>/dev/null | grep -q . || exit 99; /bin/sh " & quoted form of cosApp',
   '\t\tif r does not start with "OPENED" then',
@@ -36,13 +66,14 @@ const TEMPLATE = [
   `\t\t\tdisplay dialog "${OPEN_FAIL_TEXT}" buttons {"OK"} default button "OK" with icon caution`,
   "\t\tend if",
   "\tend try",
-  "end run",
+  "end openWindow",
   "",
 ].join("\n");
 
 /** An AppleScript string literal's contents: a backslash and a double quote are escaped, nothing else. */
 const esc = (s) => s.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-const source = (cosApp, orphanMark, okMark) => TEMPLATE.replace("@@COS_APP@@", () => esc(cosApp)).replace("@@ORPHAN_MARK@@", () => esc(orphanMark)).replace("@@OK_MARK@@", () => esc(okMark));
+const source = (cosApp, orphanMark, okMark, queueDir) =>
+  TEMPLATE.replace("@@COS_APP@@", () => esc(cosApp)).replace("@@ORPHAN_MARK@@", () => esc(orphanMark)).replace("@@OK_MARK@@", () => esc(okMark)).replace("@@QUEUE@@", () => esc(queueDir));
 
 /** The tools this module may run, by bare name. Synchronous, spawnSync shaped, never through a shell. */
 const defaultRun = (cmd, args, o = {}) => spawnSync(cmd, args, { input: o.input, encoding: "utf8", timeout: 60_000, shell: false });
@@ -76,7 +107,7 @@ function isOurs(app) {
   try {
     const parsed = JSON.parse(readFileSync(join(app, MARKER_REL), "utf8"));
     const keys = Object.keys(parsed ?? {}).sort().join(",");
-    return keys === "kind,made_by,v" && parsed.made_by === "buildpartner" && parsed.kind === "command-center-app" && parsed.v === 1;
+    return keys === "kind,made_by,v" && parsed.made_by === "buildpartner" && parsed.kind === "command-center-app" && (parsed.v === 1 || parsed.v === 2);
   } catch {
     return false;
   }
@@ -178,7 +209,8 @@ export function makeApp(opts = {}) {
 
     let compiled;
     try {
-      compiled = run("osacompile", ["-o", built], { input: source(join(pluginRoot, "bin", "cos-app"), join(pluginRoot, ".orphaned_at"), join(home, ".buildpartner", "cos", "app-ok")) });
+      const store = join(home, ".buildpartner", "cos");
+      compiled = run("osacompile", ["-o", built], { input: source(join(pluginRoot, "bin", "cos-app"), join(pluginRoot, ".orphaned_at"), join(store, "app-ok"), join(store, "notify", "queue")) });
     } catch {
       throw new Refusal("osacompile-failed");
     }
@@ -187,12 +219,26 @@ export function makeApp(opts = {}) {
     try {
       mkdirSync(join(built, "Contents", "Resources"), { recursive: true });
       writeFileSync(join(built, MARKER_REL), MARKER, { mode: 0o644 });
+      // From beside this file: it ships with the maker, and the signature below seals it into the app.
+      writeFileSync(join(built, "Contents", "Resources", TAKE_NAME), readFileSync(join(dirname(fileURLToPath(import.meta.url)), TAKE_NAME)), { mode: 0o644 });
       dropStockIcon(run, built);
       putIcon(run, join(pluginRoot, "cos-local", "icon-512.png"), tmp, built);
+      // macOS lists an app under Notifications by its identifier; osacompile gives an applet none.
+      const named = run("plutil", ["-replace", "CFBundleIdentifier", "-string", BUNDLE_ID, join(built, "Contents", "Info.plist")], {});
+      if (!named || named.status !== 0) throw new Error("plutil");
       tighten(built);
     } catch {
       throw new Refusal("write-failed");
     }
+
+    // Last: nothing inside the app changes after it is signed. A failed signing leaves the old app where it is.
+    let signed;
+    try {
+      signed = run("codesign", ["--force", "--sign", "-", built], {});
+    } catch {
+      throw new Refusal("codesign-failed");
+    }
+    if (!signed || signed.status !== 0) throw new Refusal("codesign-failed");
 
     // Replace by rename. An existing app moves aside first, and comes back if the new one cannot take its place.
     try {
