@@ -586,6 +586,7 @@ var done = (ctx, row, action, id) => ({ status: 200, body: { card: { ...cardOf(r
 function confirmFirst(item, now) {
   return String(item.state) === "proposed" ? move(item, "open", now) : { ok: true, item };
 }
+var hasDate = (item) => "handed_off_at" in item;
 function handTo(ctx, item, body) {
   const to = body.to;
   if (typeof to !== "string" || to.trim().length === 0) return fail(400, "Pick who to hand this to.");
@@ -605,13 +606,13 @@ function handTo(ctx, item, body) {
   if (from !== "open" && from !== "in_progress") return conflict("illegal_transition");
   const moved = move(first.item, "handed_off", ctx.now);
   if (!moved.ok) return conflict(moved.code);
-  const row = { ...moved.item, handed_off_to: String(person.name), handed_off_to_ref: String(person.id), handed_off_from: from };
+  const row = { ...moved.item, handed_off_to: String(person.name), handed_off_to_ref: String(person.id), handed_off_from: from, ...ctx.handedOffAt || hasDate(item) ? { handed_off_at: ctx.now.toISOString() } : {} };
   return done(ctx, row, "hand_to", String(item.id));
 }
 function undoHandoff(ctx, item) {
   if (String(item.state) !== "handed_off") return conflict("illegal_transition");
   const back = item.handed_off_from === "in_progress" ? "in_progress" : "open";
-  const row = { ...item, state: back, state_reason: back === "open" ? BROUGHT_BACK : null, handed_off_to: null, handed_off_to_ref: null, handed_off_from: null, updated_at: ctx.now.toISOString() };
+  const row = { ...item, state: back, state_reason: back === "open" ? BROUGHT_BACK : null, handed_off_to: null, handed_off_to_ref: null, handed_off_from: null, ...hasDate(item) ? { handed_off_at: null } : {}, updated_at: ctx.now.toISOString() };
   return done(ctx, row, "undo_handoff", String(item.id));
 }
 function gotIt(ctx, item) {
@@ -1873,6 +1874,15 @@ function planBrief(sent, now) {
   return { ok: true, day: now.toISOString().slice(0, 10), text };
 }
 
+// lib/cos-new-features.ts
+var COS_NEW_FEATURES = ["cos_rest_groups", "cos_handoff_after", "cos_handoff_who", "cos_people_page", "cos_today_page"];
+function readCosNew(v) {
+  return Array.isArray(v) ? COS_NEW_FEATURES.filter((f) => v.includes(f)) : [];
+}
+function cosNewFromSetting(v) {
+  return v === true ? [...COS_NEW_FEATURES] : readCosNew(v);
+}
+
 // lib/cos/goal-ref.ts
 function goalForRef(ref, goals) {
   if (typeof ref !== "string" || ref.trim() === "") return null;
@@ -1958,17 +1968,18 @@ function goalsBar(goals, nowMs) {
   const layout = stored.map((g) => ({ id: g.id, label: g.label, unit: g.unit, target: g.target, deadline: g.deadline ?? null, value: g.value }));
   const points = stored.flatMap((g) => (Array.isArray(g.points) ? g.points : []).map((p) => ({ goal_id: g.id, value: p.value, created_at: p.at })));
   const all = goalProgress(layout, points);
+  const isLate = (p) => {
+    try {
+      return isBehind(p, nowMs) === true;
+    } catch {
+      return false;
+    }
+  };
   const shown = all.slice(0, GOALS_SHOWN).map((p) => {
     const { goal, value, percent } = p;
-    let behind = false;
-    try {
-      behind = isBehind(p, nowMs) === true;
-    } catch {
-      behind = false;
-    }
-    return { id: goal.id, label: goal.label, unit: goal.unit ?? "", value: value ?? null, target: goal.target ?? null, percent: percent ?? null, behind };
+    return { id: goal.id, label: goal.label, unit: goal.unit ?? "", value: value ?? null, target: goal.target ?? null, percent: percent ?? null, behind: isLate(p) };
   });
-  return { goals: shown, goals_more: Math.max(0, all.length - shown.length), goals_href: null, all: stored.map((g) => ({ id: g.id, label: g.label })) };
+  return { goals: shown, goals_more: Math.max(0, all.length - shown.length), goals_href: null, all: stored.map((g) => ({ id: g.id, label: g.label })), behind: all.filter(isLate).map((p) => p.goal.label) };
 }
 var cardGoal = (ref, goals) => goalForRef(ref, goals.map(goalOf).filter((g) => g !== null));
 function goalsResponse(goals) {
@@ -2072,7 +2083,7 @@ function localItemsResponse(rows, nowMs, rules = [], tab = "needs_you", extra = 
   const toCard = (r) => {
     const card = cardFields(r, str6(r.excerpt));
     const v2 = cardV2From(card, r, (f) => str6(r[LOCAL_TEXT2[f]]), now);
-    return { ...card, ...v2, ...senderKeysOf(r), goal: cardGoal(r.goal_ref, goalRows), ...str6(r.state) === "handed_off" ? { handed_off_to: str6(r.handed_off_to), handed_off_to_ref: str6(r.handed_off_to_ref) } : {} };
+    return { ...card, ...v2, ...senderKeysOf(r), goal: cardGoal(r.goal_ref, goalRows), ...str6(r.state) === "handed_off" ? { handed_off_to: str6(r.handed_off_to), handed_off_to_ref: str6(r.handed_off_to_ref), ...extra.handedOffAt ? { handed_off_at: str6(r.handed_off_at) } : {} } : {} };
   };
   const all = [...byId.values()].map(toCard);
   all.sort(byPriority);
@@ -2097,6 +2108,7 @@ function localItemsResponse(rows, nowMs, rules = [], tab = "needs_you", extra = 
     goals: bar.goals,
     goals_more: bar.goals_more,
     goals_href: null,
+    ...extra.goalsBehind ? { goals_behind: bar.behind } : {},
     connections: runInfo.connections,
     running_now: runInfo.running_now,
     ...runInfo.last_run_at !== null ? { last_run_at: runInfo.last_run_at } : {},
@@ -2113,6 +2125,7 @@ export {
   applyItemAction,
   byPriority,
   cardOf,
+  cosNewFromSetting,
   goalsResponse,
   localItemsResponse,
   localReadCos,

@@ -12618,6 +12618,11 @@ body {
     .lnk:hover {
       color: var(--accent);
     }
+    .lnk[disabled] {
+      opacity: .65;
+      cursor: default;
+      color: var(--muted);
+    }
     .meta {
       font-size: 12px;
       color: var(--muted);
@@ -13751,6 +13756,507 @@ body {
         font-size: 12.5px;
         line-height: 1.35;
         opacity: .85;
+      }
+    }
+    h3.part {
+      display: flex;
+      align-items: baseline;
+      gap: 7px;
+      margin: 20px 0 8px;
+      font: 600 14px var(--sans);
+    }
+    h3.part small {
+      font: 500 13px var(--sans);
+      color: var(--faint);
+      font-variant-numeric: tabular-nums;
+    }
+    .sec+h3.part {
+      margin-top: 0;
+    }
+    .part-hint {
+      margin: -4px 0 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    .cx ol.hist {
+      list-style: none;
+      padding: 2px 0;
+      gap: 0;
+    }
+    .hist li {
+      display: grid;
+      grid-template-columns: 70px 1fr;
+      column-gap: 26px;
+      position: relative;
+      padding: 4px 0;
+    }
+    .hist li>span:first-child {
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .hist li::before {
+      content: "";
+      position: absolute;
+      left: 79px;
+      top: 11px;
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--faint);
+    }
+    .hist li+li::after {
+      content: "";
+      position: absolute;
+      left: 82px;
+      top: -9px;
+      height: 16px;
+      width: 1px;
+      background: var(--rule);
+    }
+    dialog.wide {
+      width: min(760px,calc(100vw - 24px));
+    }
+    .could {
+      display: grid;
+      grid-template-columns: repeat(auto-fit,minmax(200px,1fr));
+      gap: 10px;
+    }
+    .could>button {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: flex-start;
+      text-align: left;
+      border: 1px solid var(--rule);
+      border-radius: 12px;
+      padding: 12px;
+      background: var(--card);
+    }
+    .could>button:hover {
+      border-color: rgba(92,66,46,.36);
+    }
+    .could>button[aria-pressed=true] {
+      border-color: var(--accent);
+      box-shadow: inset 0 0 0 1px var(--accent);
+    }
+    .could>button[disabled] {
+      opacity: .65;
+      cursor: default;
+    }
+    .could .who {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+    }
+    .could .who>span:last-child {
+      min-width: 0;
+    }
+    .could b,.could small {
+      display: block;
+      overflow-wrap: anywhere;
+    }
+    .could b {
+      font-weight: 600;
+    }
+    .could small {
+      font-size: 12px;
+      color: var(--faint);
+      line-height: 1.4;
+    }
+    .could .why {
+      display: grid;
+      gap: 7px;
+      margin-top: 10px;
+    }
+    .fact {
+      display: flex;
+      gap: 7px;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+    .fact svg {
+      margin-top: 2px;
+      color: var(--ok-ink);
+    }
+    .fact.but svg {
+      color: var(--warn-ink);
+    }
+    .fact.noted svg {
+      color: var(--faint);
+    }
+    .could-note {
+      margin-top: 8px;
+    }
+    .could+.lnk {
+      margin-top: 4px;
+    }
+    @media (max-width:900px) {
+      .could {
+        gap: 8px;
+      }
+      .could>button {
+        padding: 9px 11px;
+      }
+      .could .who>span:last-child {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: baseline;
+        column-gap: 7px;
+      }
+      .could .why {
+        gap: 3px;
+        margin-top: 6px;
+      }
+    }
+    .app[data-page="people"] .col {
+      max-width: 1120px;
+    }
+    .ppl {
+      container-type: inline-size;
+    }
+    .two .plist {
+      min-width: 0;
+    }
+    .two .plist h2 {
+      margin: 20px 0 6px;
+      padding: 0 10px;
+      font: 600 13px var(--sans);
+      color: var(--muted);
+    }
+    .two .plist section:first-child h2 {
+      margin-top: 0;
+    }
+    .plist ul,.said {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+    }
+    .plist li button {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      width: 100%;
+      min-height: 48px;
+      padding: 7px 10px;
+      border-radius: 12px;
+      text-align: left;
+    }
+    .plist li button:hover {
+      background: rgba(92,66,46,.05);
+    }
+    .plist li span:last-child {
+      min-width: 0;
+    }
+    .plist b,.plist small {
+      display: block;
+      overflow-wrap: anywhere;
+      line-height: 1.35;
+    }
+    .plist b {
+      font-weight: 600;
+    }
+    .plist small {
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .plist .lnk {
+      margin-left: 10px;
+    }
+    .plist .hint {
+      margin: 14px 10px 0;
+    }
+    .plist .hint .lnk {
+      margin-left: 0;
+    }
+    .two.one .plist,.two:not(.one)>div {
+      display: none;
+    }
+    .two .all {
+      margin-bottom: 12px;
+    }
+    .pw {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 12px;
+    }
+    .pw div {
+      flex: 1 1 160px;
+      min-width: 0;
+    }
+    .pw h2,.pw p {
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+    .pw h2 {
+      font: 600 20px var(--disp);
+      outline: 0;
+    }
+    .pw p {
+      color: var(--muted);
+    }
+    .pw .pic {
+      width: 40px;
+      height: 40px;
+      font-size: 14px;
+    }
+    .pw .lnk {
+      flex: none;
+      align-self: flex-start;
+    }
+    .known {
+      list-style: none;
+      margin: 14px 0 0;
+      padding: 0;
+      display: grid;
+      gap: 7px;
+      max-width: 72ch;
+    }
+    .known li {
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      overflow-wrap: anywhere;
+    }
+    .known li:before {
+      content: "";
+      flex: none;
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      background: var(--accent-soft);
+      transform: translateY(-3px);
+    }
+    .known span {
+      min-width: 0;
+    }
+    .known .lnk {
+      flex: none;
+      font-size: 13px;
+    }
+    .known+.work {
+      margin: 12px 0 0;
+    }
+    .told {
+      font-size: 13px;
+      color: var(--muted);
+      align-self: center;
+    }
+    .none {
+      margin: 12px 0 0;
+      color: var(--muted);
+    }
+    .hint {
+      margin: 0 0 10px;
+      font-size: 13px;
+      color: var(--muted);
+    }
+    article>.hint {
+      margin: 16px 0 0;
+    }
+    .said {
+      border: 1px solid var(--rule);
+      border-radius: 16px;
+      background: var(--card);
+    }
+    .said li {
+      padding: 12px 16px;
+      overflow-wrap: anywhere;
+    }
+    .said li+li {
+      border-top: 1px solid var(--rule);
+    }
+    .said q {
+      quotes: "“" "”";
+    }
+    .said small {
+      display: block;
+      margin-top: 2px;
+      font-size: 12.5px;
+      color: var(--muted);
+    }
+    .said .lnk {
+      font-size: inherit;
+      padding: 0;
+    }
+    .rw.quiet .tt {
+      position: relative;
+      padding-right: 28px;
+    }
+    .rw.quiet .tt svg {
+      position: absolute;
+      right: 2px;
+      top: calc(50% - 8px);
+      color: var(--faint);
+    }
+    @container (min-width:760px) {
+      .two {
+        display: grid;
+        grid-template-columns: 292px minmax(0,1fr);
+        gap: 24px;
+        align-items: start;
+      }
+      .plist li button[aria-current=true] {
+        background: var(--card);
+        box-shadow: inset 0 0 0 1px var(--rule);
+      }
+      .two .plist {
+        position: sticky;
+        top: 0;
+        max-height: calc(100dvh - 210px);
+        overflow: auto;
+        padding: 4px;
+      }
+      .two.one .plist,.two:not(.one)>div {
+        display: block;
+      }
+      .two .all {
+        display: none;
+      }
+    }
+    @media (max-width:900px) {
+      .plist li button {
+        min-height: 56px;
+      }
+      .said .lnk {
+        display: inline-flex;
+        align-items: center;
+        margin: -8px 0;
+      }
+    }
+    .brief {
+      margin: 0 0 24px;
+      max-width: 70ch;
+      font-size: 17px;
+      line-height: 1.5;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    .brief small {
+      display: block;
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--faint);
+    }
+    .three {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: grid;
+      gap: 10px;
+    }
+    .three>li {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      padding: 14px 16px;
+      border: 1px solid var(--rule);
+      border-radius: 16px;
+      background: var(--card);
+    }
+    .three>li>div {
+      flex: 1;
+      min-width: 0;
+    }
+    .three .num {
+      flex: none;
+      display: grid;
+      place-items: center;
+      width: 28px;
+      height: 28px;
+      border-radius: 50%;
+      background: rgba(92,66,46,.08);
+      font-size: 13px;
+      font-weight: 600;
+      font-variant-numeric: tabular-nums;
+    }
+    .three .rw {
+      border: 0;
+      padding: 0;
+    }
+    .three .rw .src {
+      display: none;
+    }
+    .three>.bare {
+      display: block;
+      padding: 0;
+      border: 0;
+      background: none;
+    }
+    .three>.bare>.num {
+      display: none;
+    }
+    .three>.bare .card,.three>.bare .strip {
+      margin: 0;
+    }
+    .three>.gone {
+      padding: 2px 16px;
+      border-color: transparent;
+      background: none;
+      color: var(--muted);
+    }
+    .three>.gone>.num {
+      background: none;
+    }
+    .three>.gone svg {
+      color: var(--ok-ink);
+    }
+    .three>.gone>span:last-child {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .three>.gone small {
+      display: block;
+      font-size: 12.5px;
+    }
+    .rest {
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px 18px;
+      margin: 12px 2px 0;
+      color: var(--muted);
+    }
+    .rest p {
+      margin: 0;
+    }
+    .also {
+      list-style: none;
+      margin: 0;
+      padding: 0;
+      display: flex;
+      flex-wrap: wrap;
+      gap: 2px 24px;
+    }
+    .also .lnk {
+      text-align: left;
+    }
+    @media (max-width:900px) {
+      .brief {
+        font-size: 16px;
+      }
+      .three>li {
+        align-items: flex-start;
+        padding: 14px;
+      }
+      .three>.gone {
+        padding: 2px 14px;
+      }
+      .three .rw .btn {
+        margin-left: 0;
+      }
+      .three .rw .btn small {
+        display: none;
+      }
+      .also {
+        display: grid;
+      }
+      .also .lnk {
+        min-height: 44px;
+      }
+      .rest .btn {
+        flex: 1 1 100%;
+        min-height: 44px;
       }
     }
   }

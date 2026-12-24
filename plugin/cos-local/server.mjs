@@ -106,6 +106,8 @@ const LOCAL_ROUTES = new Set([...COS_ROUTES, "/api/cos/runs", "/api/cos/goals", 
 const WINDOW_POSTS_ON = false;
 const POSTS_OFF = '{"code":"posting_off"}';
 const SEND_ROUTES = new Map([["/api/cos/send-claim", "POST"], ["/api/cos/send-result", "POST"], ["/api/cos/sends", "GET"]]);
+// Issue 2009: what the member wrote about people, in a file on this Mac (people-notes.mjs), the same in both modes. It asks buildpartner.ai nothing.
+const PEOPLE_PATH = "/api/cos/people";
 // Spec 2539-3: Let AI do it, in local mode only, and only when let-ai.mjs says it is on. Until then these are unknown paths.
 const LET_AI_ROUTES = new Map([["/api/cos/let-ai", ["GET", "POST"]], ["/api/cos/let-ai/stop", ["POST"]], ["/api/cos/let-ai/remove", ["POST"]]]);
 const letAiOn = () => import("./let-ai.mjs").then((m) => (m.LET_AI_ON === true ? m : null), () => null);
@@ -296,6 +298,7 @@ async function handleRequestWith(req, res, ctx) {
     }
     // Local mode (spec local slice 1a, D5 and D7): no sign-in, no token, no hosted call and no runner. Nothing below this block runs for these paths.
     if (SEND_ROUTES.has(pathname)) return sendRecordApi(req, res, ctx, pathname, method);
+    if (pathname === PEOPLE_PATH) return peopleApi(req, res, ctx, rawQuery, method);
     const letAi = LET_AI_ROUTES.has(pathname) ? await letAiOn() : null;
     if (letAi) return letAiApi(req, res, ctx, letAi, pathname, rawQuery, method);
     if (pathname === "/api/cos/jobs") return jobsApi(req, res, ctx, method, LOCAL_OWNER);
@@ -306,13 +309,13 @@ async function handleRequestWith(req, res, ctx) {
       return send(res, isHead, 404, "text/plain; charset=utf-8", "not found");
     }
   }
-  if (SEND_ROUTES.has(pathname)) {
+  if (SEND_ROUTES.has(pathname) || pathname === PEOPLE_PATH) {
     // Signed in there is no window key, so a write also needs this window's exact Origin here.
     if (method !== "GET" && origin !== `http://127.0.0.1:${activePort}`) {
       req.resume();
       return send(res, isHead, 403, "text/plain; charset=utf-8", "forbidden");
     }
-    return sendRecordApi(req, res, ctx, pathname, method);
+    return pathname === PEOPLE_PATH ? peopleApi(req, res, ctx, rawQuery, method) : sendRecordApi(req, res, ctx, pathname, method);
   }
   if (pathname === "/api/cos/jobs") return signedInJobsApi(req, res, ctx, method);
   if (pathname.startsWith("/api/cos/")) return cosApi(req, res, ctx, pathname, rawQuery, method);
@@ -552,6 +555,24 @@ export async function reuseLocalWindow(port, storeDir) {
 const storeDown = (res, code) => sendJson(res, 503, JSON.stringify({ code: code === "schema_newer" ? "schema_newer" : "store_corrupt" }));
 const WRITE_KINDS = { "/api/cos/items": ["items"], "/api/cos/rules": ["items", "rules"], "/api/cos/team": ["team"] };
 
+/** Epic 2004: the new features switched on for local mode on this Mac (settings.json new_features). Read again for each list, so a change needs no restart. */
+function newFeaturesOn(L) {
+  if (typeof L.cosNewFromSetting !== "function") return [];
+  try {
+    return L.cosNewFromSetting(JSON.parse(fs.readFileSync(path.join(storeFolder(), "settings.json"), "utf8")).new_features);
+  } catch {
+    return [];
+  }
+}
+
+/** Issue 2010: the newest brief a run on this Mac saved, in the shape the website sends its own. null when there is none or the file can't be read. */
+function newestBrief(L) {
+  const got = typeof L.readBriefs === "function" ? L.readBriefs() : null;
+  const all = (got && Array.isArray(got.briefs) ? got.briefs : []).filter((b) => typeof b.body === "string" && Number.isFinite(Date.parse(b.saved_at)));
+  const b = all.sort((x, y) => Date.parse(y.saved_at) - Date.parse(x.saved_at))[0];
+  return b ? { text: b.body, created_at: b.saved_at } : null;
+}
+
 /** /api/cos/* in local mode: GET and POST on the three routes from the member's own folder, 404 for any other path. Nothing here opens a connection. */
 async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
   if (!LOCAL_ROUTES.has(pathname)) {
@@ -614,7 +635,12 @@ async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
   const runs = typeof L.readRuns === "function" ? L.readRuns() : null;
   const goals = typeof L.readGoals === "function" ? L.readGoals() : null;
   const extra = { runs: runs && Array.isArray(runs.runs) ? runs.runs : [], goals: goals && Array.isArray(goals.goals) ? goals.goals : [] };
-  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, new URLSearchParams(rawQuery).get("tab") || "needs_you", extra), local_only: true, local_ai: true, ...((await letAiOn()) ? { let_ai: true } : {}), last_run: lastRun(L) }));
+  const tab = new URLSearchParams(rawQuery).get("tab") || "needs_you";
+  const cosNew = newFeaturesOn(L);
+  if (cosNew.includes("cos_handoff_after")) extra.handedOffAt = true;
+  if (cosNew.includes("cos_today_page")) extra.goalsBehind = true;
+  const added = { ...(cosNew.length ? { cos_new: cosNew } : {}), ...(tab === "needs_you" && cosNew.includes("cos_today_page") ? { brief: newestBrief(L) } : {}) };
+  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, tab, extra), ...added, local_only: true, local_ai: true, ...((await letAiOn()) ? { let_ai: true } : {}), last_run: lastRun(L) }));
 }
 
 const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -709,10 +735,11 @@ async function localWrite(req, res, ctx, pathname) {
   if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, '{"error":"Send a JSON object.","code":"bad_request"}');
   const kinds = [...WRITE_KINDS[pathname]];
   if (pathname === "/api/cos/items" && body.action === "hand_to") kinds.push("team");
+  const handedOffAt = newFeaturesOn(L).includes("cos_handoff_after");
   let out;
   try {
     out = await L.update(kinds, ({ items, rules, team }) => {
-      const c = { items, rules, people: team, now: new Date(), uuid: () => randomUUID() };
+      const c = { items, rules, people: team, now: new Date(), uuid: () => randomUUID(), handedOffAt };
       const plan = pathname === "/api/cos/items" ? L.planItems(c, body) : pathname === "/api/cos/rules" ? L.planRules(c, body) : L.planTeam(c, body);
       return { result: plan, items: plan.items, itemsEvent: plan.itemsEvent, rules: plan.rules, rulesEvent: plan.rulesEvent, people: plan.people, teamEvent: plan.teamEvent };
     });
@@ -1195,6 +1222,9 @@ const OPEN_STATES = ["proposed", "open", "in_progress"];
 /** A card's `send` is a post from the website. It is out of the way only when it was cancelled, or failed before it started. */
 const mayPost = (c) => OPEN_STATES.includes(c.state) && (!c.send || !!c.send.cancelled_at || (!!c.send.failed_reason && !c.send.sent_at));
 
+/** Issue 2009: whose notes about people a signed-in window may open, by window: the account its last list was answered for. */
+const notesOwner = new WeakMap();
+
 /**
  * Keeps, by tab, which cards the list answers passed on to this window show as open and free to post. A newer answer for a tab replaces the one
  * before it, and a card that any answer shows otherwise is out everywhere. An answer that can't be read leaves nothing known for its tab.
@@ -1205,6 +1235,9 @@ function noteOpen(sess, tab, r, asOf) {
   if (!r || r.status !== 200 || r.over) return;
   try {
     const v = JSON.parse(r.buf.toString("utf8"));
+    // The Today page goes by the same name, so the notes also need the People page to be on for this member.
+    if (typeof v.cos_owner === "string" && /^[0-9a-f]{32}$/.test(v.cos_owner) && Array.isArray(v.cos_new) && v.cos_new.includes("cos_people_page")) notesOwner.set(sess, v.cos_owner);
+    else notesOwner.delete(sess);
     const cards = [v.cards, v.below_bar].filter(Array.isArray).flat().filter((c) => c && typeof c.id === "string");
     for (const c of cards) if (!mayPost(c)) for (const seen of openCards(sess).values()) seen.ids.delete(c.id);
     openCards(sess).set(tab, { ids: new Set(cards.filter(mayPost).map((c) => c.id)), at: Date.now(), asOf });
@@ -1239,6 +1272,38 @@ async function sendRecordApi(req, res, ctx, pathname, method) {
   // The card lives on buildpartner.ai. The page has just read it through here, so that answer decides, with no request of our own.
   if (body && typeof body.card_id === "string" && !seenOpen(found.sess, body.card_id)) return sendJson(res, 409, '{"code":"card_moved"}');
   return answer(record.claim(body, { signedIn: true }));
+}
+
+/**
+ * Issue 2009: the notes about people, read and changed on this Mac only. Whose notes they are is this server's to say, never the page's: signed in,
+ * the account of the last list it passed on, and in local mode the one member there is. With the page off they are out of reach.
+ * ?owner= is whose list the page shows. When somebody else signed in since, in another tab, that isn't the same member, and nothing is read or written.
+ */
+async function peopleApi(req, res, ctx, rawQuery, method) {
+  const refuse = (status, code) => {
+    req.resume();
+    return sendJson(res, status, JSON.stringify({ code }));
+  };
+  if (method !== "GET" && method !== "POST") {
+    req.resume();
+    return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+  }
+  const found = ctx.local ? null : sessionOf(req, ctx);
+  if (!ctx.local && !found) {
+    req.resume();
+    return signInRequired(res);
+  }
+  if (ctx.local && !newFeaturesOn(ctx.local).includes("cos_people_page")) return refuse(404, "not_on");
+  const owner = ctx.local ? "local" : notesOwner.get(found.sess);
+  // A window that has just started knows nobody yet: the page reads its list once and asks again.
+  if (!owner || new URLSearchParams(rawQuery).get("owner") !== owner) return refuse(409, "list_first");
+  const notes = await import("./people-notes.mjs");
+  const answer = (r) => sendJson(res, r.status, JSON.stringify(r.body));
+  if (method === "POST") return answer(await notes.changeNotes(owner, await readJsonBody(req, 64 * 1024)));
+  req.resume();
+  const list = notes.listNotes(owner);
+  if (list.status === 200) list.body.past = notes.pastOf(owner, ctx.local ? ctx.local.readItems().items ?? [] : null);
+  return answer(list);
 }
 
 /**
@@ -1807,7 +1872,7 @@ async function main() {
       local = {
         startSocket: MANIFEST_ORIGIN ? socketFiles.startSocket : undefined,
         readItems: store.readItems, localItemsResponse: core.localItemsResponse, launchIo: launchFiles,
-        readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, historyLost: store.historyLost, readGoals: store.readGoals, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
+        readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, historyLost: store.historyLost, readGoals: store.readGoals, readBriefs: store.readBriefs, cosNewFromSetting: core.cosNewFromSetting, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
         sock: { storeDir: store.storeDir, update: store.update, core: { localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON } },
         planItems: core.planItems, planRules: core.planRules, planTeam: core.planTeam, rulesResponse: core.rulesResponse, teamResponse: core.teamResponse,
       };
