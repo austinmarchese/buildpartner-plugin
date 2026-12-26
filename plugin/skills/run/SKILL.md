@@ -9,6 +9,7 @@ allowed-tools:
   - Bash(open:*)
   - Bash(sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-run")
   - Bash("${CLAUDE_PLUGIN_ROOT}/bin/cos-run.cmd")
+  - PowerShell(& "${CLAUDE_PLUGIN_ROOT}/bin/cos-run.cmd")
 ---
 
 # /buildpartner:run
@@ -33,7 +34,7 @@ The one routine. A Local Routine runs this every day; the server says what today
      - In place, without the launcher, when this session's instructions contain the line "BuildPartner.ai: this is the Chief of Staff's own run session. Run the Chief of Staff here."
      - In place, without the launcher, when `asked` is `due` and the message that started this run is the first message in this session, as in the routine's own session. Run it in its place in the order, like any other job (for `local_jobs`, run each entry's `command` exactly as given).
      - Handed off, every other time: `asked` is not `due`, or an earlier user message came before the one that started this run in this session. Never run it in place then, whatever the launcher answers: it would leave the member's own session read-only for good.
-   - Chief of Staff handoff: when it is handed off, run the other jobs as now and never run the Chief of Staff job's command here. Instead, after the other jobs, run the launcher once: `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-run"`, or on Windows `"${CLAUDE_PLUGIN_ROOT}/bin/cos-run.cmd"`. Act on its one word:
+   - Chief of Staff handoff: when it is handed off, run the other jobs as now and never run the Chief of Staff job's command here. Instead, after the other jobs, run the launcher once: `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-run"`, or on Windows `& "${CLAUDE_PLUGIN_ROOT}/bin/cos-run.cmd"` with the PowerShell tool (with the Bash tool on Windows, leave out the `& `). Act on its one word:
      - `started`: report "Chief of Staff: running in its own session. Results land in Command Center.".
      - `busy`: report "Chief of Staff: a run is already going. Results land in Command Center.".
      - `unavailable`: report "Chief of Staff: couldn't start its own session here. Open Command Center and click Run now.", and run nothing in this session.

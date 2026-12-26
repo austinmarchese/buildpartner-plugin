@@ -22,9 +22,7 @@ try {
     }
   }
 
-  // Write timestamp
   ensureDir();
-  fs.writeFileSync(THROTTLE_FILE, String(Date.now()), "utf8");
 
   // Spawn detached background update.
   //
@@ -56,17 +54,35 @@ try {
       }
     }
   }
+  const desktop = [];
+  if (process.platform === "win32") {
+    // Loaded here, so no other computer's update depends on it.
+    const { windowsDesktopRoots } = await import("../scripts/cos-win.mjs");
+    for (const root of windowsDesktopRoots()) {
+      try {
+        desktop.push({ root, versions: fs.readdirSync(root) });
+      } catch {
+        // The desktop app isn't installed that way.
+      }
+    }
+  }
+  // The command records the check only once a claude is found, so without one
+  // the next session start looks again at once.
   const cmd = updateCommand(
-    claudeCandidates({ home, platform: process.platform, desktopVersions, desktopBuilds }),
+    claudeCandidates({ home, platform: process.platform, desktopVersions, desktopBuilds, desktop }),
+    THROTTLE_FILE,
   );
   // Test seam: BP_UPDATE_WAIT=1 waits for the child so a test can read its log.
   if (process.env.BP_UPDATE_WAIT === "1") {
-    spawnSync("sh", ["-c", cmd], { stdio: "ignore" });
+    // windowsHide: a console window would flash on Windows.
+    spawnSync("sh", ["-c", cmd], { stdio: "ignore", windowsHide: true });
     process.exit(0);
   }
   const child = spawn("sh", ["-c", cmd], {
     detached: true,
     stdio: "ignore",
+    // windowsHide: a console window would flash on Windows.
+    windowsHide: true,
   });
   child.unref();
 } catch {

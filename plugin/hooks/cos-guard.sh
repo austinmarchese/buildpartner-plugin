@@ -54,6 +54,8 @@ set +e
 # The reason for a guard that couldn't run (GUARD_FAIL_REASON in cos-guard.mjs;
 # a test keeps the copies here and in bin/bp-node equal to it).
 GUARD_FAIL_REASON="BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session."
+# Windows (Git Bash) has no use for that command. OS is set by Windows itself; it only picks the words.
+[ "${OS:-}" = Windows_NT ] && GUARD_FAIL_REASON="BuildPartner.ai's Chief of Staff check couldn't run, so this action was stopped. To fix it, open PowerShell and run: powershell -ExecutionPolicy Bypass -c \"irm https://www.buildpartner.ai/install.ps1 -OutFile bp.ps1; .\\bp.ps1; del bp.ps1\". Then quit and reopen Claude."
 
 # A guard that couldn't run: one line in ~/.buildpartner/debug.log naming why
 # ($1: the guard's status, timeout, or the missing file), then the reason and

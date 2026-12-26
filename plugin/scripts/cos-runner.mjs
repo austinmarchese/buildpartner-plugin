@@ -67,7 +67,12 @@ const SEND_STEP_TIMEOUT_MS = Math.min(RUN_TIMEOUT_MS, 120_000);
 // SEND_RUNNER_TIMEOUT_MS (local-ai.tsx) must stay at least 15 s above this.
 export const SEND_WORST_CASE_MS = VERSION_TIMEOUT_MS + CANARY_TIMEOUT_MS + SEND_STEP_TIMEOUT_MS + 3 * KILL_GRACE_MS;
 // Spec 2523 S3: every refusal the guard exports. The canary reason only ever answers the canary tool.
-const GUARD_REFUSALS = Object.keys(guard).filter((k) => k.endsWith("_REASON") && k !== "CANARY_REASON").map((k) => guard[k]);
+// Issue 1914: what the guard's sh half says on Windows instead of NO_NODE_REASON and GUARD_FAIL_REASON (bin/bp-node, hooks/cos-guard.sh; cos-check-no-sh-1914 keeps them equal).
+const WINDOWS_REFUSALS = [
+  "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this action was stopped. To install it, open PowerShell and run: winget install --id OpenJS.NodeJS.LTS -e --source winget. Then quit and reopen Claude.",
+  "BuildPartner.ai's Chief of Staff check couldn't run, so this action was stopped. To fix it, open PowerShell and run: powershell -ExecutionPolicy Bypass -c \"irm https://www.buildpartner.ai/install.ps1 -OutFile bp.ps1; .\\bp.ps1; del bp.ps1\". Then quit and reopen Claude.",
+];
+const GUARD_REFUSALS = [...Object.keys(guard).filter((k) => k.endsWith("_REASON") && k !== "CANARY_REASON").map((k) => guard[k]), ...WINDOWS_REFUSALS];
 const MAX_BAD_PROOFS = 3;
 const MAX_CHALLENGES = 10_000;
 

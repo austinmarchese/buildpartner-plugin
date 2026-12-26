@@ -13,6 +13,7 @@
 #   1. a Node on PATH that is new enough
 #   2. the Node the installer downloaded (~/.local/share/buildpartner/node)
 #   3. the usual places Node gets installed on a Mac or Linux box
+#   4. on Windows, the Node in the Program Files folder ($PROGRAMFILES/nodejs)
 # and when none is found, one clear line goes to ~/.buildpartner/debug.log.
 #
 # Usage:
@@ -42,7 +43,12 @@ if [ "${1:-}" = "--guard" ]; then
   BP_NODE_GUARD=1
   shift
   if [ "$#" -eq 0 ]; then
-    echo "BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session." >&2
+    # Windows (Git Bash) needs its own command. OS is set by Windows itself; it only picks the words.
+    if [ "${OS:-}" = Windows_NT ]; then
+      printf '%s\n' "BuildPartner.ai's Chief of Staff check couldn't run, so this action was stopped. To fix it, open PowerShell and run: powershell -ExecutionPolicy Bypass -c \"irm https://www.buildpartner.ai/install.ps1 -OutFile bp.ps1; .\\bp.ps1; del bp.ps1\". Then quit and reopen Claude." >&2
+    else
+      echo "BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session." >&2
+    fi
     exit 2
   fi
 fi
@@ -69,6 +75,14 @@ find_node() {
       done
     done
   done
+  # Windows sets PROGRAMFILES, like C:\Program Files. A colon would split PATH in
+  # two below, so Git Bash's cygpath turns it into /c/Program Files when it can.
+  # printf, because some shells' echo changes backslashes.
+  if [ -n "${PROGRAMFILES:-}" ]; then
+    dir="$(cygpath -u "$PROGRAMFILES" 2>/dev/null)" && [ -n "$dir" ] || dir="$PROGRAMFILES"
+    p="$dir/nodejs/node.exe"
+    [ -x "$p" ] && new_enough "$p" && { printf '%s\n' "$p"; return 0; }
+  fi
   return 1
 }
 
@@ -105,7 +119,12 @@ NODE="$(exec </dev/null 2>/dev/null; find_node)" || {
           ;;
       esac
     fi
-    echo "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session." >&2
+    # Windows (Git Bash) needs its own command. OS is set by Windows itself; it only picks the words.
+    if [ "${OS:-}" = Windows_NT ]; then
+      printf '%s\n' "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this action was stopped. To install it, open PowerShell and run: winget install --id OpenJS.NodeJS.LTS -e --source winget. Then quit and reopen Claude." >&2
+    else
+      echo "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session." >&2
+    fi
     exit 2
   fi
   echo "$LINE" >> "$LOG" 2>/dev/null

@@ -1,10 +1,11 @@
 import fs from "fs";
 import path from "path";
 import os from "os";
+import { fileURLToPath } from "url";
 import { readAuth, debug, truncateDebugLog } from "./_util.mjs";
 import { uploadSpool } from "./_spool.mjs";
 
-const PLUGIN_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const CLAUDE_MD = path.join(os.homedir(), ".claude", "CLAUDE.md");
 const BP_START = "<!-- buildpartner-start -->";
 const BP_END = "<!-- buildpartner-end -->";
