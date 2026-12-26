@@ -168,6 +168,58 @@ export async function changeNotes(owner, body, now = new Date()) {
   }
 }
 
+/**
+ * Directive 2671: several changes that belong together, in order, all of them or none. keep([{ id, before, after }]) gets each changed entry as it was and
+ * as it will be, and only when it answers { ok: true } is the file written, once. It answers like changeNotes.
+ */
+export async function changeMany(owner, bodies, keep, now = new Date()) {
+  if (!OWNER.test(owner) || !Array.isArray(bodies) || !bodies.length) return no(400, "bad_request");
+  try {
+    const { result } = await update([], async () => {
+      const owners = readAll();
+      if (!owners) return { result: no(503, "notes_unreadable") };
+      const old = owners[owner] ?? [];
+      let list = old;
+      for (const body of bodies) {
+        const next = planned(list, body, now.toISOString());
+        if (next.fail) return { result: next.fail };
+        list = next.list;
+      }
+      const find = (all, id) => all.find((p) => p.id === id) ?? null;
+      const ids = [...new Set([...old, ...list].map((p) => p.id))];
+      const changes = ids.map((id) => ({ id, before: find(old, id), after: find(list, id) })).filter((c) => c.before !== c.after);
+      if (!changes.length) return { result: answer(list) };
+      if ((await keep(changes))?.ok !== true) return { result: no(503, "not_saved") };
+      const { [owner]: _was, ...others } = owners;
+      writeAll(list.length ? { ...others, [owner]: list } : others);
+      return { result: answer(list) };
+    });
+    return result;
+  } catch {
+    return no(503, "not_saved");
+  }
+}
+
+/**
+ * Directive 2671: Undo of one change of Claude's. find() answers its copy { before, after }, or { answer } when there is none. Only while the entry is
+ * exactly `after` does it become exactly `before` again (null: it goes). Null when it has changed since.
+ */
+export async function putBack(owner, id, find, equal) {
+  const { result } = await update([], () => {
+    const e = find();
+    if (e.answer) return { result: e.answer };
+    const owners = readAll();
+    if (!owners) return { result: no(503, "notes_unreadable") };
+    const list = owners[owner] ?? [], now = list.find((p) => p.id === id) ?? null;
+    if (!equal(now, e.after)) return { result: null };
+    const next = e.before === null ? list.filter((p) => p !== now) : now ? list.map((p) => (p === now ? e.before : p)) : [...list, e.before];
+    const { [owner]: _was, ...others } = owners;
+    writeAll(next.length ? { ...others, [owner]: next } : others);
+    return { result: { status: 200, body: { undone: true } } };
+  });
+  return result;
+}
+
 // ------------------------------------------------------------------------------------------------------------------ what went between them
 const PAST = "people-past.json";
 const PAST_MAX = 400;

@@ -99,7 +99,7 @@ test('signed out: no account, no plan, the red sign-in line follows', async ($, 
   await clock.advance(1)
   await settle()
   expect(await ui.find({ type: 'Text', text: /Signed in as/ })).toBeUndefined()
-  expect(await ui.find({ type: 'Text', text: /Not signed in, run the BuildPartner\.ai install again/ })).toBeDefined()
+  expect(await ui.find({ type: 'Text', text: /Not signed in\. Paste to Claude: Sign me in with buildpartner\.ai\/start/ })).toBeDefined()
   await ui.unmount()
 })
 

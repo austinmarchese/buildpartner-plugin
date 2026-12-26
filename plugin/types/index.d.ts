@@ -155,6 +155,9 @@ export type WelcomeText = {
   lines: string[]
 }
 
+/** The line about signing in: the memory of the refused install code, and the local day it is on the screen for (null: not yet). */
+export type SigninLine = { memory: string; day: string | null }
+
 declare module 'claude-code' {
   interface PluginState {
     'buildpartner': {
@@ -190,6 +193,8 @@ declare module 'claude-code' {
       audit: Shaped<AuditRun | null>
       fixCheckin: Shaped<{ title: string } | null>
       rolloutOn: boolean
+      /** The sign-in line for an install that never signed in; null when not to be said. */
+      signinLine: SigninLine | null
     }
   }
 }

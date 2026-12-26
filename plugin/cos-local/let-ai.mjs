@@ -36,6 +36,7 @@ const DENIED = [
   "mcp__claude_ai_Microsoft_365__sharepoint_rename_item", "mcp__claude_ai_Microsoft_365__sharepoint_move_item", "mcp__claude_ai_Microsoft_365__sharepoint_copy_item",
   "mcp__claude_ai_Microsoft_365__sharepoint_delete_item", "mcp__claude_ai_Microsoft_365__teams_send_chat_message", "mcp__claude_ai_Microsoft_365__teams_send_channel_message",
   "mcp__claude_ai_Microsoft_365__teams_reply_channel_message", "mcp__claude_ai_Microsoft_365__teams_create_chat",
+  "mcp__plugin_buildpartner_cos__cos_change", "mcp__plugin_bp-dev_cos__cos_change",
   ...DENIED_SERVERS,
   "Agent", "Task", "ScheduleWakeup", "Workflow", "Skill", "CronCreate", "CronDelete", "CronList", "SendMessage", "ListAgents",
   "ReportFindings", "EnterWorktree", "ExitWorktree", "TaskStop", "TaskOutput", "Monitor", "PushNotification", "RemoteTrigger", "TodoWrite",

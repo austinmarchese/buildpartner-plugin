@@ -3,10 +3,11 @@
 // 127.0.0.1 port: this file never serves the window's routes and the window never serves these. Plain ESM, Node built-ins only, no network.
 //
 // Routes (JSON in and out, a body of at most 1 MB, anything else 404): GET /health, POST /run_start, /cos_read, /cos_save_items, /cos_save_brief,
-// /run_finish. A token is 32 random bytes in hex, held in this process's memory and tied to one run. It is bookkeeping, not security (the socket is
+// /run_finish, and POST /cos_change (directive 2671, the last section of this comment). A token is 32 random bytes in hex, held in this process's memory and tied to one run. It is bookkeeping, not security (the socket is
 // 0600): it ties saves to a run and orders them. An unknown, finished or missing token answers 409 {"code":"no_run"} and writes nothing.
 // Every write is one store.update under the store lock, planned by the pure core (core.mjs: localSaveItems, localReadCos, planBrief). It asks the
 // store to recover the run and brief history (issue 1753), which the window's own routes never do.
+// /cos_change changes cards and people when the member asks their own Claude: no token, no run, one store.update for the whole call.
 
 import fs from "node:fs";
 import http from "node:http";
@@ -27,7 +28,7 @@ const STARTS_KEPT = 100;
 /** The longest path a unix socket takes: sun_path is 104 bytes on macOS and 108 on Linux, one of them the end mark. */
 const maxPath = () => (process.platform === "darwin" ? 103 : 107);
 
-const out = (res, status, body) => {
+export const out = (res, status, body) => {
   const text = typeof body === "string" ? body : JSON.stringify(body);
   res.writeHead(status, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(text), "Cache-Control": "no-store" });
   res.end(text);
@@ -43,7 +44,7 @@ const isLive = (sockPath) => new Promise((resolve) => {
 });
 
 /** The JSON object body, with 413 for one past the cap (the rest is read and thrown away so the client can read the answer) and 400 for anything else. */
-function readBody(req) {
+export function readBody(req) {
   return new Promise((resolve) => {
     const chunks = [];
     let size = 0, over = false;
@@ -77,6 +78,20 @@ const withRejected = (r, code) => {
   const data = { ...r.data, run_sources: { outcome: "rejected", code } };
   return { ...r, data, text: JSON.stringify(data) };
 };
+export const MAX_CHANGES = 50;
+export const CHANGE_KEYS = ["changes", "session", "taint", "run", "local"];
+/** local: whether the asking Claude found local mode on. A window that is the other way round, left open from before, isn't the one that was meant. */
+export const otherMode = (b, local) => b.local !== undefined && b.local !== local;
+export const NEED_YOU = "Changes to your Chief of Staff need you there. Nothing was changed.";
+const NOT_YET = "This isn't available in the local Command Center yet.";
+const NOT_NOW = "This change can't be made right now. Refresh and try again.";
+/** A person change names a person and nothing that only a card has. */
+const isPersonChange = (c) => !!c && typeof c === "object" && "person" in c && !["card", "title", "due"].some((k) => k in c) && ["add", "update", "remove"].includes(c.do);
+/** Signed in only: no socket opens there yet, and a later part fills this. Nothing calls it. */
+export function sendChange(_change) {
+  return null;
+}
+
 const reply = (r) => ({ ok: r.ok, text: r.text, ...(r.data !== undefined ? { data: r.data } : {}), ...(r.kind ? { kind: r.kind } : {}) });
 
 /** Spec 2539 N8, E3, E4: awake minutes without a call, and after the last session closed, before we say that we can't tell. */
@@ -92,7 +107,43 @@ const realClock = {
 };
 
 /**
- * L: { update, storeDir, clock?, onlyOne?, shorterReads?, core: { localSaveItems, localReadCos, planBrief, parseRunSources, RUN_SOURCES_REJECTED, SHORTER_READS_ON } } from the window's server. Resolves { close } once listening, or
+ * Puts a server on server.sock: { ino }, or { skipped }. A socket file already there is a dead server's (a live window is reused by the launcher and
+ * never starts a second one). It is replaced only while this process holds the store lock, so two starts cannot take the path at once. With onlyOne
+ * (issue 1834) a live server keeps its socket and this start is skipped; without it the newer window takes over, which is how an update gets the
+ * routine's tools.
+ * The server listens on a side path and takes the real path by rename, so Node's own close never unlinks the real path; whoever closes it unlinks it
+ * only when it is still the socket this server made (the same inode). A newer server's socket, or any other file, is left alone.
+ */
+export async function listenAt({ server, dir, update, onlyOne }) {
+  const sockPath = path.join(dir, "server.sock");
+  if (Buffer.byteLength(sockPath) > maxPath()) return { skipped: `the socket path is ${Buffer.byteLength(sockPath)} bytes and this system takes at most ${maxPath()}` };
+  const side = path.join(dir, `.s-${process.pid}`);
+  let ino = null;
+  try {
+    const got = await update([], async () => {
+      if (onlyOne && (await isLive(sockPath))) return { result: false };
+      try { fs.rmSync(side, { force: true }); } catch { /* none */ }
+      const prev = process.umask(0o177);
+      try {
+        await new Promise((resolve, reject) => { server.once("error", reject); server.listen(side, () => { server.removeListener("error", reject); resolve(); }); });
+      } finally { process.umask(prev); }
+      fs.chmodSync(side, 0o600);
+      fs.renameSync(side, sockPath);
+      ino = fs.lstatSync(sockPath).ino;
+      return { result: true };
+    });
+    if (got.code) return { skipped: `the store could not be read (${got.code})` };
+    if (!got.result) return { skipped: "another server on this Mac has it" };
+  } catch (e) {
+    server.close();
+    try { fs.rmSync(side, { force: true }); } catch { /* none */ }
+    return { skipped: `it could not listen (${e && e.code ? e.code : "error"})` };
+  }
+  return { ino };
+}
+
+/**
+ * L: { update, storeDir, clock?, onlyOne?, shorterReads?, changesOn, core: { localSaveItems, localReadCos, planBrief, parseRunSources, RUN_SOURCES_REJECTED, SHORTER_READS_ON, planClaudeCards?, planClaudePeople? } } from the window's server. Resolves { close } once listening, or
  * { skipped: why } when it did not (a socket path too long, another live server on it). It never throws.
  */
 export async function startSocket(L) {
@@ -323,7 +374,91 @@ export async function startSocket(L) {
     };
   }
 
+  /**
+   * Directive 2671: the changes the member asked their own Claude for. mayChange runs first, once per change. The rest run one after the other, each
+   * on the lists as the one before left them, inside one locked write of the list and the Team list. The copies for Undo are written first: without
+   * them nothing changes. What is written about a person is a second write, after it, with copies of its own.
+   */
+  async function change(res, b) {
+    // The tools server checks the flag too. Off, this route is not there.
+    if (L.changesOn?.() !== true || otherMode(b, true)) return out(res, 404, '{"code":"not_found"}');
+    const sent = b.changes;
+    if (!Object.keys(b).every((k) => CHANGE_KEYS.includes(k))) return out(res, 200, reply({ ok: false, text: "Unknown field. Nothing was changed." }));
+    if (!Array.isArray(sent) || sent.length < 1 || sent.length > MAX_CHANGES) return out(res, 200, reply({ ok: false, text: `Send 1 to ${MAX_CHANGES} changes. Nothing was changed.` }));
+    const [{ mayChange }, copies] = await Promise.all([import("./may-change.mjs"), import("./claude-changes.mjs")]);
+    const caller = { session: b.session, taint: b.taint, run: b.run };
+    const may = [];
+    for (const c of sent) may.push((await mayChange(caller, c)) === true);
+    if (!may.includes(true)) return out(res, 200, reply({ ok: true, text: may.map(() => NEED_YOU).join("\n") }));
+    const people = sent.some((c, i) => may[i] && isPersonChange(c)) ? await import("./people-notes.mjs") : null;
+    // What is still to be written about people once the Team list is stored: [the answer's place, the plan].
+    const toWrite = [];
+    const answers = [];
+    let at = "";
+    const kept = [];
+    const takeBack = async () => { for (const e of kept.splice(0)) await copies.take("local", e.id); };
+    let got;
+    try {
+      got = await L.update(["items", "rules", "team"], async ({ items, rules, team }) => {
+        const now = new Date();
+        at = now.toISOString();
+        const theirs = people?.listNotes("local");
+        const noNotes = theirs && theirs.status !== 200 ? theirs.body.error : null;
+        const ctx = { items, rules, people: team, notes: theirs?.body.people ?? [], now, uuid: randomUUID, handedOffAt: L.handedOffAt?.() === true, tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
+        const itemsEvents = [], teamEvents = [], first = new Map();
+        for (const [i, c] of sent.entries()) {
+          if (!may[i]) { answers.push(NEED_YOU); continue; }
+          const person = isPersonChange(c);
+          const plan = person ? L.core.planClaudePeople : L.core.planClaudeCards;
+          if (!plan) { answers.push(NOT_YET); continue; }
+          if (person && noNotes && ["role", "takes_care_of", "facts"].some((k) => k in c)) { answers.push(noNotes); continue; }
+          let r;
+          try { r = plan(ctx, [c]); } catch { answers.push(NOT_NOW); continue; }
+          answers.push(...r.answers);
+          for (const n of r.notes ?? []) toWrite.push([i, n]);
+          if (r.notesAfter) ctx.notes = r.notesAfter;
+          if (!r.before?.length) continue;
+          if (person) { ctx.people = r.people; teamEvents.push(...r.teamEvents); }
+          else { ctx.items = r.items; itemsEvents.push(...r.itemsEvents); }
+          const kind = person ? "person" : "card";
+          for (const e of r.before) if (!first.has(`${kind} ${e.id}`)) first.set(`${kind} ${e.id}`, { id: e.id, kind, what: e.what, before: e.row });
+        }
+        const entries = [...first.values()].map((e) => ({ ...e, after: (e.kind === "card" ? ctx.items : ctx.people).find((x) => x.id === e.id) ?? null, at: now.toISOString() }));
+        if (!entries.length) return { result: null };
+        const saved = await copies.keep("local", entries);
+        if (!saved.ok) { toWrite.length = 0; return { result: reply({ ok: false, text: saved.error }) }; }
+        kept.push(...entries);
+        return {
+          result: null,
+          ...(itemsEvents.length ? { items: ctx.items, itemsEvents } : {}),
+          ...(teamEvents.length ? { people: ctx.people, teamEvents } : {}),
+        };
+      });
+    } catch (e) {
+      // The list was not saved, so there is nothing to undo.
+      await takeBack();
+      return storeFail(res, e);
+    }
+    if (got.code) return out(res, 503, JSON.stringify({ code: got.code, file: got.file }));
+    if (got.result) return out(res, 200, got.result);
+    for (const [i, n] of toWrite) {
+      const what = sent[i].do;
+      const noted = [];
+      const wrote = await people.changeMany("local", n.bodies, async (changes) => {
+        const saved = await copies.keep("local", changes.map((c) => ({ ...c, kind: "note", what, at })));
+        if (saved.ok) noted.push(...changes);
+        return saved;
+      });
+      if (wrote.status === 200) continue;
+      // Not written, so there is nothing to undo.
+      for (const c of noted) await copies.take("local", c.id, "note");
+      answers[i] = `${n.name} is on your team, but the notes couldn't be saved. Add them in the Chief of Staff window.`;
+    }
+    return out(res, 200, reply({ ok: true, text: answers.join("\n") }));
+  }
+
   const routes = {
+    "/cos_change": change,
     async "/run_start"(res, b) {
       const key = typeof b.start === "string" && START_RE.test(b.start) ? b.start : null;
       const going = (key && starts.get(key)) || newRun(b);
@@ -428,32 +563,9 @@ export async function startSocket(L) {
     }
   });
 
-  // A socket file already there is a dead server's (a live window is reused by the launcher and never starts a second one). It is replaced only
-  // while this process holds the store lock, so two starts cannot take the path at once. With L.onlyOne (issue 1834) a live server keeps its socket and
-  // this start is skipped; without it the newer window takes over, which is how an update gets the routine's tools.
-  // The server listens on a side path and takes the real path by rename, so Node's own close never unlinks the real path; close() below unlinks it
-  // only when it is still the socket this server made (the same inode). A newer server's socket, or any other file, is left alone.
-  const side = path.join(L.storeDir(), `.s-${process.pid}`);
-  try {
-    const got = await L.update([], async () => {
-      if (L.onlyOne && (await isLive(sockPath))) return { result: false };
-      try { fs.rmSync(side, { force: true }); } catch { /* none */ }
-      const prev = process.umask(0o177);
-      try {
-        await new Promise((resolve, reject) => { server.once("error", reject); server.listen(side, () => { server.removeListener("error", reject); resolve(); }); });
-      } finally { process.umask(prev); }
-      fs.chmodSync(side, 0o600);
-      fs.renameSync(side, sockPath);
-      ino = fs.lstatSync(sockPath).ino;
-      return { result: true };
-    });
-    if (got.code) return { skipped: `the store could not be read (${got.code})` };
-    if (!got.result) return { skipped: "another server on this Mac has it" };
-  } catch (e) {
-    server.close();
-    try { fs.rmSync(side, { force: true }); } catch { /* none */ }
-    return { skipped: `it could not listen (${e && e.code ? e.code : "error"})` };
-  }
+  const held = await listenAt({ server, dir, update: L.update, onlyOne: L.onlyOne });
+  if (held.skipped) return held;
+  ino = held.ino;
   await recover();
   if (notify) stopTick = clock.every(60_000, minute);
 

@@ -251,6 +251,8 @@ persist_local_bin() {
   echo -e "  ${GREEN}✓ Added ~/.local/bin to PATH in $(basename "$rc")${RESET}"
 }
 
+CLAUDE_WAS_ON_PATH=true
+command -v claude >/dev/null 2>&1 || CLAUDE_WAS_ON_PATH=false
 use_local_bin
 
 if ! command -v claude >/dev/null 2>&1; then
@@ -278,6 +280,11 @@ if ! command -v claude >/dev/null 2>&1; then
   exit 1
 fi
 echo -e "  ${GREEN}✓ Claude Code found${RESET}"
+# Found only because this script looks in ~/.local/bin itself: without the PATH
+# line the member's next terminal says "command not found".
+if [ "$CLAUDE_WAS_ON_PATH" = false ] && [ "$(command -v claude)" = "$LOCAL_BIN/claude" ]; then
+  persist_local_bin
+fi
 
 # ── Check Claude Code version ────────────────────────────────────
 # The plugin is served as a zip from a hosted catalog (no Git needed, see Step
@@ -637,9 +644,28 @@ debug "claude version: $(claude --version 2>&1 || echo 'not found')"
 debug "existing marketplaces: $(claude plugin marketplace list 2>&1 || echo 'none')"
 debug "existing plugins: $(claude plugin list 2>&1 || echo 'none')"
 
+# True when the catalog we are about to add (or its Git fallback) answers.
+catalog_reachable() {
+  for src in "$MARKETPLACE_SOURCE" "$GIT_FALLBACK_SOURCE"; do
+    case "$src" in
+      "") ;;
+      http://*|https://*) if curl -fsSL -m 10 "$src" 2>/dev/null | grep '"plugins"' >/dev/null; then return 0; fi ;;
+      .*|/*) return 0 ;;
+      *) if git_works && GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=10 ls-remote "https://github.com/${src%%#*}" </dev/null >/dev/null 2>&1; then return 0; fi ;;
+    esac
+  done
+  return 1
+}
+
 # Add marketplace (remove and re-add to ensure correct branch)
+# Removing a marketplace also uninstalls its plugins, so first make sure the new
+# one can be added: a working plugin must survive a run without internet.
 # Try both possible names (old installs used 'buildpartner-marketplace')
-if claude plugin marketplace list 2>/dev/null | grep -q "buildpartner-marketplace"; then
+CATALOG_OK=true
+if claude plugin marketplace list 2>/dev/null | grep -q "buildpartner-marketplace\|$MARKETPLACE_NAME" && ! catalog_reachable; then
+  debug "catalog not reachable, keeping what is installed"
+  CATALOG_OK=false
+elif claude plugin marketplace list 2>/dev/null | grep -q "buildpartner-marketplace"; then
   debug "removing existing marketplace 'buildpartner-marketplace'..."
   claude plugin marketplace remove "buildpartner-marketplace" </dev/null 2>/dev/null || true
 elif claude plugin marketplace list 2>/dev/null | grep -q "$MARKETPLACE_NAME"; then
@@ -648,9 +674,9 @@ elif claude plugin marketplace list 2>/dev/null | grep -q "$MARKETPLACE_NAME"; t
 fi
 
 debug "adding marketplace: $MARKETPLACE_SOURCE"
-if run_reported claude plugin marketplace add "$MARKETPLACE_SOURCE"; then
+if [ "$CATALOG_OK" = true ] && run_reported claude plugin marketplace add "$MARKETPLACE_SOURCE"; then
   echo -e "  ${GREEN}✓ Marketplace added${RESET}"
-elif [ -n "$GIT_FALLBACK_SOURCE" ] && [ "$MARKETPLACE_SOURCE" != "$GIT_FALLBACK_SOURCE" ] && git_works &&
+elif [ "$CATALOG_OK" = true ] && [ -n "$GIT_FALLBACK_SOURCE" ] && [ "$MARKETPLACE_SOURCE" != "$GIT_FALLBACK_SOURCE" ] && git_works &&
      run_reported claude plugin marketplace add "$GIT_FALLBACK_SOURCE"; then
   debug "hosted catalog failed, added the Git catalog instead"
   echo -e "  ${GREEN}✓ Marketplace added${RESET}"
@@ -665,6 +691,7 @@ else
     echo -e "  ${DIM}Still stuck? Email support@buildpartner.ai${RESET}"
   fi
   echo ""
+  [ "$CATALOG_OK" = true ] || INSTALL_ERROR="catalog not reachable, kept the installed plugin"
   INSTALL_ERROR="Failed to add marketplace: ${INSTALL_ERROR:-no output}"
   exit 1
 fi

@@ -108,6 +108,10 @@ const POSTS_OFF = '{"code":"posting_off"}';
 const SEND_ROUTES = new Map([["/api/cos/send-claim", "POST"], ["/api/cos/send-result", "POST"], ["/api/cos/sends", "GET"]]);
 // Issue 2009: what the member wrote about people, in a file on this Mac (people-notes.mjs), the same in both modes. It asks buildpartner.ai nothing.
 const PEOPLE_PATH = "/api/cos/people";
+// Directive 2671: what the member's own Claude changed, and Undo (claude-undo.mjs). In local mode only, with cos_claude_changes on.
+const CLAUDE_PATH = "/api/cos/claude-changes";
+/** Signed in only: what Claude asked for and the member hasn't answered yet. */
+const ASKS_PATH = "/api/cos/claude-asks";
 // Spec 2539-3: Let AI do it, in local mode only, and only when let-ai.mjs says it is on. Until then these are unknown paths.
 const LET_AI_ROUTES = new Map([["/api/cos/let-ai", ["GET", "POST"]], ["/api/cos/let-ai/stop", ["POST"]], ["/api/cos/let-ai/remove", ["POST"]]]);
 const letAiOn = () => import("./let-ai.mjs").then((m) => (m.LET_AI_ON === true ? m : null), () => null);
@@ -198,6 +202,18 @@ const sendJson = (res, status, body) => send(res, false, status, "application/js
 const signInRequired = (res) => sendJson(res, 401, SIGN_IN_REQUIRED);
 const b64url = (n) => randomBytes(n).toString("base64url");
 
+/** The signed-in windows by id. Whatever takes one out, claude-asks.mjs hears that its sign-in ended (directive 2671). */
+class Windows extends Map {
+  constructor(asks) {
+    super();
+    this.asks = asks ?? null;
+  }
+  delete(id) {
+    if (this.asks && this.has(id)) void this.asks.ended(this.get(id));
+    return super.delete(id);
+  }
+}
+
 // Issue 2212 W1: build the request handler per server, closed over that server's own port and bundle.
 // Spec 2277: each handler also owns its sign-ins in progress, its window sessions and its runner pairing, all in memory.
 export function makeHandler(state = {}) {
@@ -217,13 +233,14 @@ export function makeHandler(state = {}) {
     files: state.bundleFiles ?? bundleFiles,
     cookieName: `bp_cos_local_${port}`,
     pending: new Map(), // state -> { verifier, at }
-    sessions: new Map(), // window id -> { access, accessExp, refresh, refreshExp, refreshing }
+    sessions: new Windows(state.asks), // window id -> { access, accessExp, refresh, refreshExp, refreshing }
     ended: new Set(), // window ids whose sign-in is over
     jobs: new Map(), // job key -> { owner, key, kind, started_at, status, request, answer?, code?, ended?, timer? }
     failed: new Map(), // run id -> { owner, status }, oldest first
     dismissed: new Set(), // run ids the member dismissed
     watched: new Map(), // run id -> { owner, timer, since }
     kept: state.kept && typeof state.kept.open === "function" ? state.kept : null, // session-file.mjs, or null: in memory only
+    asks: state.asks ?? null, // claude-asks.mjs, signed in only
     runner: null, // { pid, port, proof, secret }
     // Local mode (settings.json local_only, read at start by main): the list comes from the member's own folder and nothing is hosted.
     local: state.local && typeof state.local.readItems === "function" && typeof state.local.localItemsResponse === "function" ? state.local : null,
@@ -299,6 +316,11 @@ async function handleRequestWith(req, res, ctx) {
     // Local mode (spec local slice 1a, D5 and D7): no sign-in, no token, no hosted call and no runner. Nothing below this block runs for these paths.
     if (SEND_ROUTES.has(pathname)) return sendRecordApi(req, res, ctx, pathname, method);
     if (pathname === PEOPLE_PATH) return peopleApi(req, res, ctx, rawQuery, method);
+    if (pathname === CLAUDE_PATH) return claudeChangesApi(req, res, ctx, method);
+    if (pathname === ASKS_PATH) {
+      req.resume();
+      return sendJson(res, 404, '{"code":"not_on"}');
+    }
     const letAi = LET_AI_ROUTES.has(pathname) ? await letAiOn() : null;
     if (letAi) return letAiApi(req, res, ctx, letAi, pathname, rawQuery, method);
     if (pathname === "/api/cos/jobs") return jobsApi(req, res, ctx, method, LOCAL_OWNER);
@@ -316,6 +338,13 @@ async function handleRequestWith(req, res, ctx) {
       return send(res, isHead, 403, "text/plain; charset=utf-8", "forbidden");
     }
     return pathname === PEOPLE_PATH ? peopleApi(req, res, ctx, rawQuery, method) : sendRecordApi(req, res, ctx, pathname, method);
+  }
+  if (pathname === CLAUDE_PATH || pathname === ASKS_PATH) {
+    if (method !== "GET" && origin !== `http://127.0.0.1:${activePort}`) {
+      req.resume();
+      return send(res, isHead, 403, "text/plain; charset=utf-8", "forbidden");
+    }
+    return claudeSignedInApi(req, res, ctx, pathname, rawQuery, method);
   }
   if (pathname === "/api/cos/jobs") return signedInJobsApi(req, res, ctx, method);
   if (pathname.startsWith("/api/cos/")) return cosApi(req, res, ctx, pathname, rawQuery, method);
@@ -640,7 +669,7 @@ async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
   if (cosNew.includes("cos_handoff_after")) extra.handedOffAt = true;
   if (cosNew.includes("cos_today_page")) extra.goalsBehind = true;
   const added = { ...(cosNew.length ? { cos_new: cosNew } : {}), ...(tab === "needs_you" && cosNew.includes("cos_today_page") ? { brief: newestBrief(L) } : {}) };
-  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, tab, extra), ...added, local_only: true, local_ai: true, ...((await letAiOn()) ? { let_ai: true } : {}), last_run: lastRun(L) }));
+  return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, tab, extra), ...added, ...(stored.recovered === true ? { list_damaged: true } : {}), local_only: true, local_ai: true, ...((await letAiOn()) ? { let_ai: true } : {}), last_run: lastRun(L) }));
 }
 
 const JOB_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -971,7 +1000,10 @@ async function cosApi(req, res, ctx, pathname, rawQuery, method) {
     answered?.();
   }
   if (pathname === "/api/cos/items") {
-    if (method === "GET") noteOpen(sess, new URLSearchParams(rawQuery).get("tab") ?? "", r, asOf);
+    if (method === "GET") {
+      noteOpen(sess, new URLSearchParams(rawQuery).get("tab") ?? "", r, asOf);
+      if (ctx.asks && ctx.sessions.has(id)) await noteClaude(ctx, sess, r);
+    }
     else openCards(sess).clear(); // this window looks again after any change of its own
   }
   return relay(res, r);
@@ -1245,6 +1277,18 @@ function noteOpen(sess, tab, r, asOf) {
     // nothing known for this tab
   }
 }
+/** Directive 2671: whether this window's account has Claude's changes on, by the list it just got. An answer that isn't a list says nothing. */
+async function noteClaude(ctx, sess, r) {
+  if (!r || r.status !== 200 || r.over) return;
+  let v;
+  try {
+    v = JSON.parse(r.buf.toString("utf8"));
+  } catch {
+    return;
+  }
+  const on = typeof v?.cos_owner === "string" && /^[0-9a-f]{32}$/.test(v.cos_owner) && Array.isArray(v.cos_new) && v.cos_new.includes("cos_claude_changes");
+  await ctx.asks.list(sess, on ? v.cos_owner : null);
+}
 const seenOpen = (sess, cardId) => [...openCards(sess).values()].some((seen) => Date.now() - seen.at <= LIST_FRESH_MS && seen.ids.has(cardId)
   && seen.asOf >= forgotten && !changedSince(cardId.toLowerCase(), seen.asOf) && !changedSince(ANY_CARD, seen.asOf));
 
@@ -1304,6 +1348,49 @@ async function peopleApi(req, res, ctx, rawQuery, method) {
   const list = notes.listNotes(owner);
   if (list.status === 200) list.body.past = notes.pastOf(owner, ctx.local ? ctx.local.readItems().items ?? [] : null);
   return answer(list);
+}
+
+/** Directive 2671: what Claude changed on the member's word, and Undo. Local mode, behind the same gates as the other routes of the window. */
+async function claudeChangesApi(req, res, ctx, method) {
+  const answer = (status, body) => sendJson(res, status, JSON.stringify(body));
+  if (method === "POST" && newFeaturesOn(ctx.local).includes("cos_claude_changes")) {
+    const body = await readJsonBody(req, 64 * 1024);
+    const r = await (await import("./claude-undo.mjs")).act("local", body, ctx.local);
+    return answer(r.status, r.body);
+  }
+  req.resume();
+  if (method !== "GET" && method !== "POST") return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+  if (!newFeaturesOn(ctx.local).includes("cos_claude_changes")) return answer(404, { code: "not_on" });
+  const r = (await import("./claude-undo.mjs")).shown("local", ctx.local);
+  return answer(r.status, r.body);
+}
+
+/**
+ * Slice S: signed in, what Claude asked for (ASKS_PATH), and the copies for Undo of what the page then did (CLAUDE_PATH). Whose they are is this
+ * server's to say: the account of the last list this window got, while that list named the flag.
+ */
+async function claudeSignedInApi(req, res, ctx, pathname, rawQuery, method) {
+  const answer = (r) => sendJson(res, r.status, JSON.stringify(r.body));
+  const found = sessionOf(req, ctx);
+  const owner = found && (ctx.asks?.ownerOf(found.sess) ?? null);
+  if (!found || !owner || (method !== "GET" && method !== "POST")) {
+    req.resume();
+    if (!found) return signInRequired(res);
+    if (method !== "GET" && method !== "POST") return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
+    return sendJson(res, 404, '{"code":"not_on"}');
+  }
+  if (method === "POST") {
+    const body = await readJsonBody(req, 64 * 1024);
+    if (pathname === ASKS_PATH) return answer(ctx.asks.answered(found.sess, body));
+    return answer(await (await import("./claude-undo.mjs")).actSignedIn(owner, body));
+  }
+  req.resume();
+  if (pathname === CLAUDE_PATH) return answer((await import("./claude-undo.mjs")).keptFor(owner));
+  const have = (new URLSearchParams(rawQuery).get("have") ?? "").split(",").filter(Boolean);
+  const gone = new AbortController();
+  res.on("close", () => gone.abort());
+  const asks = await ctx.asks.asked(found.sess, have, gone.signal);
+  if (!gone.signal.aborted) answer({ status: 200, body: asks });
 }
 
 /**
@@ -1774,6 +1861,8 @@ let openBy = Infinity;
 
 // The hosted window's saved sign-ins (session-file.mjs), set once by main(). Null in local mode, or without the helper file: in memory only.
 let savedSignIns = null;
+/** What Claude asked for while signed in (claude-asks.mjs), set once by main(). Null in local mode. */
+let claudeAsked = null;
 
 function tryListen(i, local, only, seam = null, whenFull = null, whenTaken = async () => false) {
   const ports = seam ?? PORTS;
@@ -1785,7 +1874,7 @@ function tryListen(i, local, only, seam = null, whenFull = null, whenTaken = asy
   const port = only === undefined ? ports[i] : only;
   // Issue 2212 W1: the handler gates on this server's own port. Local slice 1b: a local window's secret is made here, so it can print the first code.
   const launch = local ? makeLaunch(ttlOf(local)) : null;
-  const server = http.createServer(makeHandler(launch ? { port, ports, bundleFiles, local, launch } : { port, ports, bundleFiles, local, kept: savedSignIns }));
+  const server = http.createServer(makeHandler(launch ? { port, ports, bundleFiles, local, launch } : { port, ports, bundleFiles, local, kept: savedSignIns, asks: claudeAsked }));
   const onError = (err) => {
     if (only === undefined && err && err.code === "EADDRINUSE") {
       void whenTaken(port).then((reused) => {
@@ -1814,7 +1903,7 @@ function tryListen(i, local, only, seam = null, whenFull = null, whenTaken = asy
       process.stdout.write(`COS_LOCAL_URL=http://127.0.0.1:${port}${OPEN_PATH}?code=${issueCode(launch)}\n`);
     };
     // Issue 2437 A3: a local window also listens on server.sock for the routine's tools. A refusal is one line on stderr and never stops the window.
-    const sock = { handle: null };
+    const sock = { handle: claudeAsked };
     if (local && typeof local.startSocket === "function") {
       if (!ROUTINE) setTimeout(tell, Math.max(0, Math.min(SOCKET_WAIT_MS, openBy - Date.now())));
       local.startSocket({ ...local.sock, onlyOne: ROUTINE }).then((got) => {
@@ -1873,7 +1962,7 @@ async function main() {
         startSocket: MANIFEST_ORIGIN ? socketFiles.startSocket : undefined,
         readItems: store.readItems, localItemsResponse: core.localItemsResponse, launchIo: launchFiles,
         readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, historyLost: store.historyLost, readGoals: store.readGoals, readBriefs: store.readBriefs, cosNewFromSetting: core.cosNewFromSetting, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
-        sock: { storeDir: store.storeDir, update: store.update, core: { localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON } },
+        sock: { storeDir: store.storeDir, update: store.update, changesOn: () => newFeaturesOn(local).includes("cos_claude_changes"), handedOffAt: () => newFeaturesOn(local).includes("cos_handoff_after"), core: { planClaudeCards: core.planClaudeCards, planClaudePeople: core.planClaudePeople, localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON } },
         planItems: core.planItems, planRules: core.planRules, planTeam: core.planTeam, rulesResponse: core.rulesResponse, teamResponse: core.teamResponse,
       };
     } catch {
@@ -1893,6 +1982,8 @@ async function main() {
     } catch {
       savedSignIns = null;
     }
+    // Without its file the member's own Claude just can't ask for changes here.
+    claudeAsked = await import("./claude-asks.mjs").then((m) => m.claudeAsks()).catch(() => null);
   }
 
   if (wantedPort !== null) {

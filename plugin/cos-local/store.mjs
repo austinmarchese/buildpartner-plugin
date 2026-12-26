@@ -32,12 +32,12 @@ export const SCHEMA = 1;
 const SNAPSHOTS_KEPT = 5;
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 5_000;
-const ACTIONS = ["saved", "made", "done", "reminded", "dropped", "chosen", "confirmed", "started", "woke", "reopened", "handed_off", "handoff_undone", "hidden", "shown"];
+const ACTIONS = ["saved", "made", "done", "reminded", "dropped", "chosen", "confirmed", "started", "woke", "reopened", "handed_off", "handoff_undone", "hidden", "shown", "changed"];
 // One entry per file: its name, the array key inside it, its snapshot prefix, and the event names a write to it may log.
 const KINDS = {
   items: { file: "items.json", key: "items", prefix: "items", actions: ACTIONS },
   rules: { file: "rules.json", key: "rules", prefix: "rules", actions: ["rule_made", "rule_undone", "rule_removed"] },
-  team: { file: "team.json", key: "people", prefix: "team", actions: ["team_added", "team_removed"] },
+  team: { file: "team.json", key: "people", prefix: "team", actions: ["team_added", "team_changed", "team_removed"] },
   runs: { file: "runs.json", key: "runs", prefix: "runs", actions: ["run_started", "run_updated", "run_finished"] },
   brief: { file: "brief.json", key: "briefs", prefix: "brief", actions: ["brief_saved"] },
   goals: { file: "goals.json", key: "goals", prefix: "goals", actions: ["goal_saved", "goal_removed"] },
@@ -551,10 +551,10 @@ function sweep(dir) {
 }
 
 /** Makes one file ready to swap in, and touches nothing the member has: the copy of the current file, then the new one, written and synced. made collects each file as it appears. */
-function prepare(dir, { kind, list, event, before, lost }, made) {
-  precheck(kind, list, event);
+function prepare(dir, { kind, list, event, more = [], before, lost }, made) {
+  for (const e of [event, ...more]) precheck(kind, list, e);
   const { file, key } = KINDS[kind];
-  const w = { kind, list, event, before, text: JSON.stringify({ schema: SCHEMA, [key]: capped(kind, list, event) }), target: path.join(dir, file), tmp: path.join(dir, `.${kind}-${process.pid}-${Date.now()}.tmp`), snap: null, aside: null };
+  const w = { kind, list, event, more, before, text: JSON.stringify({ schema: SCHEMA, [key]: capped(kind, list, event) }), target: path.join(dir, file), tmp: path.join(dir, `.${kind}-${process.pid}-${Date.now()}.tmp`), snap: null, aside: null };
   if (!lost) {
     w.snap = snapshot(dir, kind);
     if (w.snap) made.push(w.snap);
@@ -575,10 +575,10 @@ function prepare(dir, { kind, list, event, before, lost }, made) {
 }
 
 /** Issue 1836: the cards put off with Later that this save stores as back, without the one the member acted on. */
-function cameBack({ kind, list, before, event }) {
+function cameBack({ kind, list, before, event, more }) {
   if (kind !== "items" || !before) return [];
   const asleep = new Set(before.filter((x) => x?.state === "snoozed").map((x) => x.id));
-  return list.filter((x) => x.state === "open" && asleep.has(x.id) && x.id !== event.id).map((x) => x.id);
+  return list.filter((x) => x.state === "open" && asleep.has(x.id) && ![event, ...more].some((e) => e.id === x.id)).map((x) => x.id);
 }
 
 /**
@@ -636,7 +636,7 @@ function commit(dir, held, writes) {
   const lines = swapped.map((w) => [
     w.aside ? line("history_set_aside", w.kind) : "",
     ...cameBack(w).map((id) => line("woke", id)),
-    line(w.event.action, w.event.id === undefined ? null : String(w.event.id)),
+    ...[w.event, ...w.more].map((e) => line(e.action, e.id === undefined ? null : String(e.id))),
   ].join(""));
   try {
     const events = path.join(dir, "events.jsonl");
@@ -739,7 +739,8 @@ export function readGoals() {
  * One locked read-modify-write over the named files (a subset of items, rules, team, runs, brief, goals). The lock is taken first and every read happens
  * inside it, so two writers can never both start from the same old list. fn({ items, rules, team, runs, briefs, goals }) answers { result, items?, itemsEvent?,
  * rules?, rulesEvent?, people?, teamEvent?, goals?, goalsEvent?, runs?, runsEvent?, briefs?, briefsEvent? }: each list it returns is written with its event line
- * (rules, team, goals, items, runs, then brief). Every returned list and event is checked before the first file is written. A file that cannot be read answers
+ * (rules, team, goals, items, runs, then brief). itemsEvents and teamEvents (directive 2671) are lists for a write that changes several entries: every
+ * line of them is logged, in that one write. Every returned list and event is checked before the first file is written. A file that cannot be read answers
  * { code, file } and fn never runs and nothing is written (file is the damaged one's name, only with store_corrupt). Returns that or { result }.
  * recoverHistory (the routine's socket only): runs and brief are read by readHistory, and one that lost something is set aside when it is written.
  */
@@ -757,13 +758,16 @@ export async function update(kinds, fn, { recoverHistory = false } = {}) {
     }
     const plan = await fn({ items: have.items ?? [], rules: have.rules ?? [], team: have.team ?? [], runs: have.runs ?? [], briefs: have.brief ?? [], goals: have.goals ?? [] });
     // The order the files are written in; each entry is [kind, the plan's list, its event].
-    const writes = [["rules", plan.rules, plan.rulesEvent], ["team", plan.people, plan.teamEvent], ["goals", plan.goals, plan.goalsEvent], ["items", plan.items, plan.itemsEvent], ["runs", plan.runs, plan.runsEvent], ["brief", plan.briefs, plan.briefsEvent]];
+    const writes = [["rules", plan.rules, plan.rulesEvent], ["team", plan.people, plan.teamEvents ?? plan.teamEvent], ["goals", plan.goals, plan.goalsEvent], ["items", plan.items, plan.itemsEvents ?? plan.itemsEvent], ["runs", plan.runs, plan.runsEvent], ["brief", plan.briefs, plan.briefsEvent]];
     for (const [kind, list, event] of writes) {
       if (!list) continue;
       if (!kinds.includes(kind)) throw new TypeError(`the plan writes ${kind}, which was not read`);
-      precheck(kind, list, event);
+      for (const e of [event].flat()) precheck(kind, list, e);
     }
-    const wanted = writes.filter(([, list]) => list).map(([kind, list, event]) => ({ kind, list, event, before: have[kind], lost: lost[kind] }));
+    const wanted = writes.filter(([, list]) => list).map(([kind, list, events]) => {
+      const [event, ...more] = [events].flat();
+      return { kind, list, event, more, before: have[kind], lost: lost[kind] };
+    });
     if (wanted.length) commit(dir, held, wanted);
     return { result: plan.result };
   } finally {

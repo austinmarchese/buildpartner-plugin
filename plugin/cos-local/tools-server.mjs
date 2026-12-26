@@ -1,10 +1,13 @@
 // Issue 2437 (slice S2a, A4): the routine's Chief of Staff tools, answered on this Mac. A stdio MCP server run by bin/bp-node as the plugin's
 // mcpServers entry "cos". Plain ESM, Node built-ins only. It makes no network call: its only connection is the unix socket the Command Center
-// window's server listens on (server.sock in the store folder, socket.mjs), and it reads one file, settings.json in that folder, once at start.
+// window's server listens on (server.sock in the store folder, socket.mjs), and it reads two small files in that folder, settings.json and claude-changes-on.json.
 // It reads no account key and no token file, and it holds no data of the member's: every answer is the window server's own text.
 //
 // Off (settings.json local_only not exactly true): tools/list is empty and every call answers "Local mode is off.". On: it lists cos_read,
 // cos_save_items and cos_save_brief, with the descriptions and input schemas of the hosted tools (cos-tool-defs.mjs, built from lib/cos/tool-defs.ts).
+// With the flag cos_claude_changes on for this Mac (settings.json new_features, read at every list and call), it also lists cos_change (directive 2671),
+// which starts no run and no server: with the window closed, nothing is changed. Signed in, with local mode off, cos_change is the one tool there is,
+// while claude-changes-on.json in that folder says the flag is on (slice S); the open window then asks the member.
 // The first call starts a run on the socket and the token it gets is reused for the life of the process (one session is one run). When stdin
 // closes, or it is told to stop, it ends that run, waiting at most 1 second.
 
@@ -15,7 +18,7 @@ import path, { join } from "node:path";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { COS_TOOL_DEFS } from "./cos-tool-defs.mjs";
+import { COS_CHANGE_TOOL_DEF, COS_TOOL_DEFS } from "./cos-tool-defs.mjs";
 
 const OFF_LINE = "Local mode is off.";
 const LONG_LINE = "Chief of Staff can't run on this Mac, because the path to your home folder is too long. Nothing was read or saved.";
@@ -33,6 +36,10 @@ const mendLine = (file) => {
   return kind ? ` The damaged file is ~/.buildpartner/cos/${file}. Rename it, copy the newest ${kind}-<number>.json from the snapshots folder next to it back as ${file}, then run this again. If there is no copy, that list starts empty.` : "";
 };
 const ROUTES = { cos_read: "/cos_read", cos_save_items: "/cos_save_items", cos_save_brief: "/cos_save_brief" };
+const CHANGE = "cos_change";
+const CHANGE_FLAG = "cos_claude_changes";
+const CLOSED_LINE = "Your Chief of Staff window is closed, so nothing was changed. Type /buildpartner:cos to open it, then ask again.";
+const OLDER_LINE = "Your Chief of Staff window is older than the plugin, so nothing was changed. Close it, type /buildpartner:cos to open it, then ask again.";
 // ENOTSOCK is macOS's answer for a plain file at the socket path, where Linux says ECONNREFUSED.
 const GONE_CODES = ["ENOENT", "ECONNREFUSED", "ENOTSOCK"];
 const FINISH_CAP_MS = 1000;
@@ -104,6 +111,37 @@ function localModeOn() {
 
 /** Read once at start; it decides the tool list. The headless start reads it again just before it spawns. */
 const on = localModeOn() === "on";
+
+/** Whether cos_change is there: local mode on and its flag in new_features (true, or a list that names it). Anything unsure is off. */
+function changesOn() {
+  const mode = localModeOn();
+  if (!on && mode === "off") return signedInOn();
+  if (!on || mode !== "on") return false;
+  try {
+    const v = JSON.parse(fs.readFileSync(path.join(process.env.HOME || homedir(), ".buildpartner", "cos", "settings.json"), "utf8")).new_features;
+    return v === true || (Array.isArray(v) && v.includes(CHANGE_FLAG));
+  } catch {
+    return false;
+  }
+}
+
+/** Signed in, only the website knows whether the flag is on. The window's server leaves its answer in the store folder (claude-asks.mjs); one that is
+ *  missing, damaged, more than a week old or from the future is off. */
+function signedInOn() {
+  let fd = null;
+  try {
+    fd = fs.openSync(path.join(folder, "claude-changes-on.json"), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > 1024) return false;
+    const v = JSON.parse(fs.readFileSync(fd, "utf8"));
+    const age = Date.now() - Date.parse(v.at);
+    return v.schema === 1 && v.on === true && age >= 0 && age <= 7 * 86_400_000;
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) fs.closeSync(fd);
+  }
+}
 
 // ------------------------------------------------------------------------------------------------------------------ the socket
 /** One JSON request on the socket. Resolves { status, json }, { gone: true } when nothing listens there (no file, a refused connect, or a file that is
@@ -214,6 +252,22 @@ async function callTool(name, args) {
   return text(REFUSED_LINE, true);
 }
 
+/**
+ * Directive 2671: one request, and no run. The window's server decides whether this session may change anything, so it is told the session, whether
+ * it is Ask or Let AI (BP_COS_TAINT) and whether the runner started it (BP_COS_RUN). A server that isn't there is never started.
+ */
+async function callChange(args) {
+  if (Object.keys(args).some((k) => k !== "changes")) return text("Unknown field. Nothing was changed.", true);
+  const { changes } = args;
+  if (!Array.isArray(changes) || changes.length < 1 || changes.length > 50) return text("Send 1 to 50 changes. Nothing was changed.", true);
+  const session = process.env.CLAUDE_CODE_SESSION_ID;
+  const r = await sock("POST", "/cos_change", { changes, ...(session ? { session } : {}), taint: !!process.env.BP_COS_TAINT, run: process.env.BP_COS_RUN !== undefined, local: on }, CALL_CAP_MS);
+  if (r.gone) return text(CLOSED_LINE, true);
+  if (r.status === 404) return text(OLDER_LINE, true);
+  if (r.status !== 200 || !r.json || typeof r.json.text !== "string") return text(lineFor(r), true);
+  return text(r.json.text, r.json.ok === false);
+}
+
 // ------------------------------------------------------------------------------------------------------------------ MCP over stdio
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 const fail = (id, code, message) => send({ id, error: { code, message } });
@@ -229,16 +283,17 @@ async function handle(msg) {
     return send({ id, result: { protocolVersion: want, capabilities: { tools: {} }, serverInfo: { name: "cos", version: "1" } } });
   }
   if (method === "ping") return send({ id, result: {} });
-  if (method === "tools/list") return send({ id, result: { tools: DEFS.map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema })) } });
+  if (method === "tools/list") return send({ id, result: { tools: [...DEFS, ...(changesOn() ? [COS_CHANGE_TOOL_DEF] : [])].map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema })) } });
   if (method === "tools/call") {
     if (!isObj(params) || typeof params.name !== "string") return fail(id, -32602, "A tool call needs a name.");
     const name = params.name;
-    if (!Object.hasOwn(ROUTES, name)) return fail(id, -32602, `Unknown tool: ${name}`);
-    if (!on) return send({ id, result: text(OFF_LINE, true) });
+    const change = name === CHANGE && changesOn();
+    if (!change && !Object.hasOwn(ROUTES, name)) return fail(id, -32602, `Unknown tool: ${name}`);
+    if (!on && !change) return send({ id, result: text(OFF_LINE, true) });
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isObj(args)) return send({ id, result: text("The arguments must be an object.", true) });
     if (tooLong) return send({ id, result: text(LONG_LINE, true) });
-    const call = callTool(name, args);
+    const call = change ? callChange(args) : callTool(name, args);
     out.add(call);
     try { return send({ id, result: await call }); } finally { out.delete(call); }
   }

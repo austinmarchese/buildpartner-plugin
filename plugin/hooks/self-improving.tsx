@@ -33,7 +33,7 @@ import type { Snapshot } from './mod-security-rerun'
 import { AUDIT_FIX_CHECKIN, AUDIT_FIX_DISMISS, RETRY_PROMPT, fixTitleOf, pendingAfterSubmit, takePending } from './mod-checkin'
 import type { PendingFix } from './mod-checkin'
 import type { BpTool, GateEvent, ModGate, Nudge, NudgeEvent, NudgeKey, NudgeState, UsedTool } from './mod-nudges'
-import type { ReviewCursor, ExpertFlag, ToolTip, BarHealth, TeamNotice, MemberPlan, ReflectPattern, ReflectPatternType, ReflectRun, AuditRun, StarterLimit, WelcomeText } from '../types'
+import type { ReviewCursor, ExpertFlag, ToolTip, BarHealth, TeamNotice, MemberPlan, ReflectPattern, ReflectPatternType, ReflectRun, AuditRun, StarterLimit, WelcomeText, SigninLine } from '../types'
 
 type Dollar = EngineInterface
 
@@ -112,6 +112,15 @@ const audit = atom({ plugin: 'buildpartner', key: 'audit' } as const, null as Au
 // Whether the BuildPartner.ai team has the mod on for this install (Admin > Mod > Rollout). False:
 // the mod is fully dormant. Set from the store at session start, then from the server (refreshRollout).
 const rolloutOn = atom({ plugin: 'buildpartner', key: 'rolloutOn' } as const, true)
+// The line for an install that never signed in: null unless this computer's code was refused for good.
+const signinLine = atom({ plugin: 'buildpartner', key: 'signinLine' } as const, null as SigninLine | null)
+const SIGN_IN_DAYS = 5
+const SIGN_IN_LOOK_AGAIN_MS = 1_500
+const SIGN_IN_SURE_AFTER_MS = 24 * 60 * 60 * 1000
+const SIGN_IN_LINE =
+  "BuildPartner.ai isn't signed in on this computer yet. To finish, paste this to Claude: Sign me in to BuildPartner.ai with buildpartner.ai/start"
+// Process-local: one claim in flight at a time.
+let signinClaiming = false
 
 type Settings = typeof DEFAULTS
 
@@ -192,7 +201,8 @@ async function auth($: Dollar): Promise<{ token: string | null; apiBase: string;
     void lockAuthModes($, h)
   }
   try {
-    const j = JSON.parse(typeof raw === 'string' ? raw : '') as { token?: unknown; api_base?: unknown; email?: unknown; username?: unknown }
+    // Windows PowerShell writes a byte-order mark; the CLI and install-code.mjs strip it too.
+    const j = JSON.parse(typeof raw === 'string' ? raw.replace(/^\uFEFF/, '') : '') as { token?: unknown; api_base?: unknown; email?: unknown; username?: unknown }
     const token = typeof j.token === 'string' && j.token ? j.token : null
     const apiBase = typeof j.api_base === 'string' && /^https?:\/\//.test(j.api_base) ? j.api_base.replace(/\/$/, '') : DEFAULT_API
     const account = typeof j.email === 'string' && j.email ? j.email : typeof j.username === 'string' && j.username ? j.username : null
@@ -200,6 +210,161 @@ async function auth($: Dollar): Promise<{ token: string | null; apiBase: string;
   } catch {
     return { token: null, apiBase: DEFAULT_API, account: null }
   }
+}
+
+// ---- an install that never signed in ----
+//
+// hooks/install-code.mjs shares all of this through names in ~/.buildpartner/signin, each made from
+// the SHA-256 of the install code (never the code): <memory>.refused is the server's first no (its
+// time counts), <memory>.final a second one a day or more later, <memory>.done a code that signed this
+// computer in or that a login was seen beside, and <memory>.day-<local date> one day on which the line
+// was said. The checksum stands in the names, so their folder is the member's alone.
+
+function signinFolder(h: string): string {
+  return `${h}/.buildpartner/signin`
+}
+
+function codeMemory(h: string, code: string): string {
+  return `${signinFolder(h)}/${sha256Hex(code)}`
+}
+
+/** Puts the memory folder back to 700 if it has been opened since it was made. Not on Windows. */
+async function lockSigninFolder($: Dollar, signinDir: string): Promise<void> {
+  await attempt(() => $.process.run(['chmod', '700', signinDir], { timeoutMs: 5_000 }), null)
+}
+
+async function isPlainFile($: Dollar, path: string): Promise<boolean> {
+  return attempt(async () => (await $.fs.stat(path)).kind === 'file', false)
+}
+
+/**
+ * Makes an empty file that is the member's alone from the moment it exists (a umask, so nothing
+ * already there changes its mode). A folder made here is theirs alone too; one already there keeps
+ * its mode. On Windows, which has no modes, the engine writes it.
+ */
+async function keepMark($: Dollar, h: string, mark: string): Promise<void> {
+  if (await isWindows($)) return attempt(() => $.fs.write(mark, ''), undefined)
+  await attempt(() => $.process.run(['mkdir', '-p', '-m', '700', `${h}/.buildpartner`], { timeoutMs: 5_000 }), null)
+  const signinDir = signinFolder(h)
+  await attempt(() => $.process.run(['mkdir', '-p', '-m', '700', signinDir], { timeoutMs: 5_000 }), null)
+  await lockSigninFolder($, signinDir)
+  await attempt(() => $.process.run(['sh', '-c', 'umask 077; set -C; : > "$1"', 'sh', mark], { timeoutMs: 5_000 }), null)
+}
+
+/**
+ * A login beside a given-up code finishes it, so no line comes back after a later logout. For a session
+ * start with a login: one listing of the memory folder, and nothing more where no code was given up.
+ */
+async function finishGivenUp($: Dollar, h: string): Promise<void> {
+  const signinDir = signinFolder(h)
+  const names = await attempt(async () => (await $.fs.list(signinDir)).map(e => e.name), [] as string[])
+  for (const name of names) {
+    const done = name.replace(/\.(final|refused)$/, '.done')
+    if (done !== name && !names.includes(done)) await keepMark($, h, `${signinDir}/${done}`)
+  }
+}
+
+/** A login was seen while the line was ready or on the screen: the code is finished and the line goes. */
+async function dropSignInLine($: Dollar, memory: string): Promise<void> {
+  const h = await home($)
+  if (h) await keepMark($, h, `${memory}.done`)
+  await update($, signinLine, () => null)
+}
+
+/** Keeps a definite no. True when the code is now refused for good and nobody is signed in. */
+async function heardNo($: Dollar, h: string, memory: string): Promise<boolean> {
+  if ((await auth($)).token) {
+    await keepMark($, h, `${memory}.done`)
+    return false
+  }
+  const first = await attempt(async () => (await $.fs.stat(`${memory}.refused`)).mtimeMs, null)
+  if (first === null) {
+    await keepMark($, h, `${memory}.refused`)
+    return false
+  }
+  if ((await $.clock.now()) - first < SIGN_IN_SURE_AFTER_MS) return false
+  await keepMark($, h, `${memory}.final`)
+  return isPlainFile($, `${memory}.final`)
+}
+
+/** Fewer than five days used for this code, and not this one yet. False when the folder can't be read. */
+async function dayIsFree($: Dollar, memory: string, day: string): Promise<boolean> {
+  return attempt(async () => {
+    const slash = memory.lastIndexOf('/')
+    const prefix = `${memory.slice(slash + 1)}.day-`
+    const taken = (await $.fs.list(memory.slice(0, slash))).filter(e => e.name.startsWith(prefix))
+    return taken.length < SIGN_IN_DAYS && !taken.some(e => e.name === prefix + day)
+  }, false)
+}
+
+/**
+ * Takes the day in one step, so that of all the windows only one says the line. Windows has no mkdir
+ * program, so there the name is written only if absent (`ifVersion: 0`). A Claude Code without
+ * conditional writes would ignore that and use the day up unseen, so it is asked for only where stat
+ * answers a version; elsewhere the bar says nothing and writes nothing.
+ */
+async function claimDay($: Dollar, memory: string, day: string): Promise<boolean> {
+  return attempt(async () => {
+    const path = `${memory}.day-${day}`
+    if (await isWindows($)) {
+      if (typeof (await $.fs.stat(`${memory}.refused`)).version !== 'number') return false
+      return (await $.fs.write(path, '', { ifVersion: 0 })).isSet === true
+    }
+    await lockSigninFolder($, memory.slice(0, memory.lastIndexOf('/')))
+    return (await $.process.run(['mkdir', '-m', '700', path], { timeoutMs: 5_000 })).exitCode === 0
+  }, false)
+}
+
+/** Whether the server wants the line said: null when it gave no readable answer. */
+async function askSignInLine($: Dollar): Promise<boolean | null> {
+  const base = isDevBuild($) ? 'https://dev.buildpartner.ai' : DEFAULT_API
+  // This answer can be slow (the server reads its flags), so it has its own limit; the ordinary rollout ask never waits for it.
+  const r = await attempt(() => $.http.fetch(`${base}/api/buildpartner/mod/rollout?signin=1`, { timeoutMs: 5_000 }), null)
+  if (r?.status !== 200) return null
+  const answer = await attempt(async () => JSON.parse(r.text) as { signin_line?: unknown } | null, null)
+  return answer ? answer.signin_line === true : null
+}
+
+/**
+ * Runs after a drawing of the band, so a run that draws nothing asks nothing and uses no day. With no
+ * login, a day still free and the server's yes, takes today and puts the line on the screen.
+ */
+async function showSignInLine($: Dollar): Promise<void> {
+  const ready = await read($, signinLine)
+  if (!ready) return
+  const { memory } = ready
+  const day = localDay(await $.clock.now())
+  if (ready.day === day) return
+  if ((await auth($)).token) return dropSignInLine($, memory)
+  const mayAsk = !(await isPlainFile($, `${memory}.done`)) && (await dayIsFree($, memory, day))
+  const isWanted = mayAsk && (await askSignInLine($)) === true
+  // One more look for a login, whatever the answer was: the question can take seconds. Then the claim right before the line is shown.
+  if (mayAsk && (await auth($)).token) return dropSignInLine($, memory)
+  const isMine = isWanted && (await claimDay($, memory, day))
+  await update($, signinLine, () => (isMine ? { memory, day } : null))
+}
+
+/**
+ * For a line that is on the screen, once an hour: it goes when the server says stop. A line from
+ * yesterday is taken down, and the next drawing decides about today.
+ */
+async function recheckSignInLine($: Dollar, isHourly: boolean): Promise<void> {
+  const shown = await read($, signinLine)
+  if (!shown?.day) return
+  if (shown.day !== localDay(await $.clock.now())) await update($, signinLine, () => ({ memory: shown.memory, day: null }))
+  else if (isHourly && (await askSignInLine($)) === false) await update($, signinLine, () => null)
+}
+
+/** The install code in the member's settings, or null when there is none. */
+async function installCode($: Dollar, h: string): Promise<string | null> {
+  const settings = await attempt(
+    async () => JSON.parse(String(await $.fs.read(`${h}/.claude/settings.json`))) as { pluginConfigs?: Record<string, { options?: { install_code?: unknown } }> },
+    {} as { pluginConfigs?: Record<string, { options?: { install_code?: unknown } }> },
+  )
+  const configs = settings.pluginConfigs ?? {}
+  const key = Object.keys(configs).find(k => k.startsWith(`${$.plugin.name}@`))
+  const code = key ? configs[key]?.options?.install_code : undefined
+  return typeof code === 'string' && /^[a-f0-9]{64}$/.test(code) ? code : null
 }
 
 /**
@@ -213,15 +378,21 @@ async function auth($: Dollar): Promise<{ token: string | null; apiBase: string;
  */
 async function signInFromInstallCode($: Dollar): Promise<boolean> {
   const h = await home($)
-  if (!h || (await auth($)).token) return false
-  const settings = await attempt(
-    async () => JSON.parse(String(await $.fs.read(`${h}/.claude/settings.json`))) as { pluginConfigs?: Record<string, { options?: { install_code?: unknown } }> },
-    {} as { pluginConfigs?: Record<string, { options?: { install_code?: unknown } }> },
-  )
-  const configs = settings.pluginConfigs ?? {}
-  const key = Object.keys(configs).find(k => k.startsWith(`${$.plugin.name}@`))
-  const code = key ? configs[key]?.options?.install_code : undefined
-  if (typeof code !== 'string' || !/^[a-f0-9]{64}$/.test(code)) return false
+  if (!h) return false
+  if ((await auth($)).token) {
+    // Not waited for: a signed-in session goes on to its rollout check at once.
+    void attempt(() => finishGivenUp($, h), undefined)
+    return false
+  }
+  const code = await installCode($, h)
+  if (!code) return false
+  const memory = codeMemory(h, code)
+  if (await isPlainFile($, `${memory}.done`)) return false
+  // Refused for good: not asked again, and the next drawing of the band may say so.
+  if (await isPlainFile($, `${memory}.final`)) {
+    await update($, signinLine, was => (was?.memory === memory ? was : { memory, day: null }))
+    return false
+  }
   // bp-dev and bp-local are dev builds and sign in against dev, like install-code.mjs.
   const base = isDevBuild($) ? 'https://dev.buildpartner.ai' : DEFAULT_API
   const r = await attempt(
@@ -230,6 +401,16 @@ async function signInFromInstallCode($: Dollar): Promise<boolean> {
   )
   if (!r?.ok) return false
   const j = await attempt(async () => JSON.parse(r.text) as { status?: unknown; token?: unknown; email?: unknown; username?: unknown; profile_url?: unknown }, null)
+  // Only this answer is a definite no. Anything else may be different next time.
+  if (j?.status === 'expired' && r.status === 200 && (await heardNo($, h, memory))) {
+    // The script may be saving the login from this same code right now, so look again before the line is ready.
+    $.clock.after(SIGN_IN_LOOK_AGAIN_MS, () =>
+      void attempt(async () => {
+        if ((await auth($)).token) await keepMark($, h, `${memory}.done`)
+        else await update($, signinLine, was => (was?.memory === memory ? was : { memory, day: null }))
+      }, undefined),
+    )
+  }
   if (!j || j.status !== 'approved' || typeof j.token !== 'string') return false
   const authFile = {
     email: j.email,
@@ -248,6 +429,7 @@ async function signInFromInstallCode($: Dollar): Promise<boolean> {
   if (!saved) return false
   authModes = 'done'
   await lockAuthModes($, h)
+  await keepMark($, h, `${memory}.done`)
   // Same event install.sh and install-code.mjs send, so the dashboard's install step ticks.
   void attempt(
     () => $.http.fetch(`${base}/api/buildpartner/ingest`, {
@@ -3638,6 +3820,11 @@ export const register: Register = on => {
     )
     // Dismiss in one window, gone from the others within seconds (local reads): notices, and suggestions.
     $.clock.every(10_000, () => {
+      // The sign-in line goes away once there is a login. Only a given-up code has any state to look at.
+      void attempt(async () => {
+        const line = await read($, signinLine)
+        if (line && (await auth($)).token) await dropSignInLine($, line.memory)
+      }, undefined)
       if (!active) return
       void attempt(async () => {
         if (!(await isOn($))) return
@@ -3651,6 +3838,8 @@ export const register: Register = on => {
       // Whether the mod is on is asked every hour even while dormant, so a change in
       // Admin > Mod reaches an open session within the hour.
       rolloutMinutes += 1
+      const isHourly = rolloutMinutes % 60 === 0
+      void attempt(() => recheckSignInLine($, isHourly), undefined)
       if (rolloutMinutes % 60 === 0) void attempt(async () => { await refreshRollout($); await rerunRecheck($) }, undefined)
       if (!active) return
       minutes += 1
@@ -3838,14 +4027,34 @@ export const register: Register = on => {
   // The bar: one slim row, always there, so the mod is visibly running.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (e.props.hasSurvey) return next(e)
-    // Not on for this install yet (Admin > Mod > Rollout): the mod draws nothing.
-    if (!(await isOn($))) return next(e)
+    // The line about signing in shows even while the mod is off, as it is for everybody without a login.
+    let line: JSX.Element | null = null
+    try {
+      const signin = await read($, signinLine)
+      if (signin && !(await read($, isHidden))) {
+        if (signin.day && signin.day === localDay(await $.clock.now())) {
+          const { Text } = $.ui.resolve(e)
+          line = <Text>{SIGN_IN_LINE}</Text>
+        } else if (!signinClaiming && !e.props.isCollapsed) {
+          // A drawing may not write: the claim runs just after this one, and redraws.
+          signinClaiming = true
+          $.clock.after(0, () => void attempt(() => showSignInLine($), undefined).finally(() => (signinClaiming = false)))
+        }
+      }
+    } catch {
+      line = null
+    }
+    // Not on for this install yet (Admin > Mod > Rollout): the mod draws nothing but that line.
+    const isModOn = await isOn($)
+    if (!isModOn && line === null) return next(e)
     // Being drawn means a surface exists: a desktop session that attached after start wakes here.
-    active = true
-    lastSurface = e.surface
+    if (isModOn) {
+      active = true
+      lastSurface = e.surface
+    }
     let band: JSX.Element | null = null
     try {
-      if (!(await attempt(() => read($, isHidden), false))) {
+      if (isModOn && !(await attempt(() => read($, isHidden), false))) {
         const since = await attempt(() => read($, busySince), 0)
         const now = await attempt(() => $.clock.now(), 0)
         await attempt(() => read($, tick), 0)
@@ -3903,6 +4112,16 @@ export const register: Register = on => {
       }
     } catch {
       band = null
+    }
+
+    if (line !== null) {
+      const { Box } = $.ui.resolve(e)
+      band = band === null ? line : (
+        <Box flexDirection="column">
+          {line}
+          {band}
+        </Box>
+      )
     }
 
     // Other mods' bands stack beneath ours; the engine's empty band draws ours alone.
@@ -4105,6 +4324,9 @@ function targetLabel(target: string): string {
   return target
 }
 
+// What the menu tells a member without a login to do.
+const SIGN_IN_STEP = 'Paste to Claude: Sign me in with buildpartner.ai/start'
+
 /** The Health lines, shared by both surfaces. */
 function healthLines(v: View): { label: string; value: string; tone?: string }[] {
   const h = v.health
@@ -4120,12 +4342,12 @@ function healthLines(v: View): { label: string; value: string; tone?: string }[]
       label: 'Your skills',
       value: h.skillCount ? `${h.skillCount} in this project · last changed ${when(v.now, h.skillsUpdatedAt)}` : 'none in this project yet',
     },
-    { label: 'Signed in', value: h.isSignedIn ? 'yes' : 'no, run the BuildPartner.ai install again', tone: h.isSignedIn ? GOOD : BAD },
+    { label: 'Signed in', value: h.isSignedIn ? 'yes' : `no. ${SIGN_IN_STEP}`, tone: h.isSignedIn ? GOOD : BAD },
   ]
 }
 
 // The red words after the health line when this machine has no sign-in.
-const SIGNED_OUT = ' · Not signed in, run the BuildPartner.ai install again'
+const SIGNED_OUT = ` · Not signed in. ${SIGN_IN_STEP}`
 
 /**
  * The quiet health line at the bottom of the expanded mod, one line:
@@ -4133,7 +4355,8 @@ const SIGNED_OUT = ' · Not signed in, run the BuildPartner.ai install again'
  * What BuildPartner.ai installed here, which version, and whose account, so a member (or the
  * team) can tell at a glance. The plan is the one /api/buildpartner/plan names (planLabel), left
  * out until it is read. When the line would not fit in `room` columns, "updated" goes first, then
- * the email is cut short; the plan stays. Signed out, it stops before the red SIGNED_OUT words.
+ * the email is cut short; the plan stays. Signed out, it stops before the red SIGNED_OUT words, and
+ * "updated", then the name and version, give way to them.
  */
 function healthFooter(v: View, room = Number.POSITIVE_INFINITY): string {
   const h = v.health
@@ -4142,7 +4365,7 @@ function healthFooter(v: View, room = Number.POSITIVE_INFINITY): string {
   const updated = `updated ${when(v.now, h.pluginUpdatedAt)}`
   if (!h.isSignedIn) {
     const full = `${name} · ${updated}`
-    return full.length + SIGNED_OUT.length <= room ? full : name
+    return [full, name].find(s => s.length + SIGNED_OUT.length <= room) ?? ''
   }
   const who = h.account ? `Signed in as ${h.account}` : 'Signed in'
   const tail = v.plan?.name ? ` · ${v.plan.name}` : ''
@@ -4376,7 +4599,8 @@ function details($: Dollar, D: Elements, v: View, collapse: () => unknown) {
         <Text dimColor wrap="truncate">
           {/* The room left after ▲ (1 column and the gap of 2) and the desktop's side padding (2). */}
           {healthFooter(v, v.room - 5)}
-          {v.health && !v.health.isSignedIn ? <Text color={BAD}>{SIGNED_OUT}</Text> : ''}
+          {/* With nothing before them, the red words lose their separator. */}
+          {v.health && !v.health.isSignedIn ? <Text color={BAD}>{healthFooter(v, v.room - 5) ? SIGNED_OUT : SIGNED_OUT.slice(3)}</Text> : ''}
         </Text>
         <Box flexGrow={1} flexShrink={0} justifyContent="flex-end" flexDirection="row">
           <Button key="collapse-bottom" plain onPress={click($, 'bar', 'Settings', collapse)}>

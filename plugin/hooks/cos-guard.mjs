@@ -15,7 +15,8 @@
 //     it stays read-only, and the member starts a new Claude session to do
 //     other work. When anything is already at the path, its content is left
 //     alone and only its mtime is touched. Nothing here ever removes, renames
-//     or rewrites a record, and the folder is never pruned: at 20,000 records
+//     or rewrites a record (one exception, raiseRecord: kind "read" becomes
+//     "run"), and the folder is never pruned: at 20,000 records
 //     a session with no record can't start a run (CAP_REASON). Entries in the
 //     older ~/.buildpartner/cos-taint folder (the #1164 guard's) count the same
 //     way, in any shape, and nothing here writes there. If the record can't be
@@ -144,6 +145,8 @@ import { closeSync, constants as fsConstants, existsSync, fstatSync, linkSync, l
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 
+/** Directive 2671 (slice G): the fixed reason of the one "ask". No text from the call is ever in it. */
+const ASK_REASON = "This session has read your Chief of Staff list. Check the changes below before you allow them.";
 export const DENY_REASON = "This Claude session read your email and messages in a Chief of Staff run, so it can only read now. Start a new Claude session to keep working.";
 /** A denied call from the owner of the live run (Issue 1925, D3): the run goes on, so it says so. */
 export const RUN_DENY_REASON = "During a Chief of Staff run, this Claude session can only read your connected sources. This call isn't a read Chief of Staff knows, so it was refused. The run continues. To do other work, start a new Claude session.";
@@ -214,6 +217,11 @@ export const COS_LOCAL_SUMMARY_REASON = 'Your Chief of Staff keeps its list on t
 const LOCAL_SUMMARY = "Ran on this Mac.";
 /** Issue 1699: with local mode on, a hosted-shaped Chief of Staff tool is denied on every server but these two local ones. */
 const LOCAL_COS_SERVERS = new Set(["plugin_buildpartner_cos", "plugin_bp-dev_cos"]);
+/** Directive 2671 (slice G): cos_change on one of the two local servers, by its exact name: the only tool that is ever asked. */
+const isLocalChange = (name) => {
+  const p = typeof name === "string" ? mcpParts(name) : null;
+  return !!p && LOCAL_COS_SERVERS.has(p.server) && p.tool === "cos_change";
+};
 const LOCAL_HOSTED_TOOLS = new Set(["cos_read", "cos_save_items", "cos_save_brief"]);
 /** Issue 1699: the one deny line for a run_plan call whose only, job or keys are not fixed values in local mode. */
 export const COS_LOCAL_NAME_REASON = "Name one of your jobs, or leave it out.";
@@ -1028,7 +1036,8 @@ function noteUuidRefusal(code) {
 // ---------------------------------------------------------------------------------------------- the session records
 
 // A record says a session started a run, so it read text other people wrote. It is permanent: this
-// code creates records and touches their mtime, and never removes, renames or rewrites one (P1, P5).
+// code creates records and touches their mtime, and never removes, renames or rewrites one (P1, P5),
+// except raiseRecord, which only ever turns kind "read" into "run" (directive 2671, slice G).
 // Records written by the #1164 guard in the old folder count the same way, read-only: nothing here
 // writes there. The old guard deleted entries in its own folder only, so it never sees these.
 const sessionsDir = () => join(markerDir(), "cos-sessions");
@@ -1101,7 +1110,8 @@ const anyRecord = () => [sessionsDir(), oldDir()].some((d) => {
  * is already at the path, its content is left alone and only its mtime is touched; if even that fails
  * it still counts, as long as it is there. With `cap`, a session with no record is refused once the
  * folder holds RECORD_CAP entries (P5). `extra` goes into a new record beside "since" (a fork's
- * record says "inherited": true); an existing one is never rewritten. Returns "ok" or "cap"; throws
+ * record says "inherited": true, a start's kind "run", a cos_read's kind "read"); an existing one is never
+ * rewritten, except that kind "run" raises a "read" record (raiseRecord). Returns "ok" or "cap"; throws
  * when there is no record afterwards, and when $HOME is not set, so the caller makes no marker.
  */
 function ensureRecord(sid, now = Date.now(), cap = true, extra = {}) {
@@ -1120,13 +1130,19 @@ function ensureRecord(sid, now = Date.now(), cap = true, extra = {}) {
       if (names !== null && names.length >= RECORD_CAP) return "cap";
     }
     mkdirSync(sessionsDir(), { recursive: true, mode: 0o700 });
+    // Slice G: written whole beside the folder, then linked (EEXIST when another call was first), so a start never meets half a "read" record.
+    const tmp = tmpPath();
     try {
-      writeFileSync(p, JSON.stringify({ since: new Date(now).toISOString(), ...extra }), { flag: "wx", mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify({ since: new Date(now).toISOString(), ...extra }), { flag: "wx", mode: 0o600 });
+      linkSync(tmp, p);
       return "ok";
     } catch (e) {
       if (!e || e.code !== "EEXIST") throw e;
+    } finally {
+      quietRemove(tmp);
     }
   }
+  if (extra.kind === "run") raiseRecord(sid);
   try {
     const t = new Date(now);
     lutimesSync(p, t, t);
@@ -1135,6 +1151,34 @@ function ensureRecord(sid, now = Date.now(), cap = true, extra = {}) {
   }
   lstatSync(p);
   return "ok";
+}
+
+/** Slice G: whether a parsed record says the session only read the list: exactly since and kind "read", nothing beside them. */
+const onlyRead = (r) => r !== null && r.kind === "read" && typeof r.since === "string" && Object.keys(r).length === 2;
+
+/** A record's "since" in the form this code writes, in milliseconds; NaN for anything else. */
+const sinceMs = (since) => (typeof since === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(since) ? Date.parse(since) : NaN);
+
+/**
+ * Slice G: turn the session's "read" record into a "run" one, by a temp file and a rename, so a reader sees the
+ * old or the new record. Any other record is left alone. Throws when it can't be read or replaced.
+ * Directive 2687: the new "since" is the earliest time the old record stands for, its own "since" or its file
+ * times, so a clock that was wrong when it was written can't make the computer's first record later.
+ */
+function raiseRecord(sid) {
+  // The times come before the read: another hook's raise in between must not hand this one the new file's times.
+  const st = lstatSync(join(sessionsDir(), recordName(sid)));
+  const r = readRecord(sid);
+  if (!onlyRead(r)) return;
+  const born = st.birthtimeMs > 0 && st.birthtimeMs !== st.ctimeMs ? st.birthtimeMs : NaN;
+  r.since = new Date(Math.min(...[sinceMs(r.since), st.mtimeMs, born].filter(Number.isFinite))).toISOString();
+  const tmp = tmpPath();
+  try {
+    writeFileSync(tmp, JSON.stringify({ since: r.since, kind: "run" }), { flag: "wx", mode: 0o600 });
+    renameSync(tmp, join(sessionsDir(), recordName(sid)));
+  } finally {
+    quietRemove(tmp);
+  }
 }
 
 /**
@@ -1166,7 +1210,7 @@ function startRun(sid) {
       }
       let got;
       try {
-        got = ensureRecord(sid, now);
+        got = ensureRecord(sid, now, true, { kind: "run" });
       } catch {
         return "fail";
       }
@@ -1466,8 +1510,14 @@ function npmPackageVersion(pid) {
  * --version, 2 s at most) or a node process whose arguments name @anthropic-ai/claude-code. That nearest one
  * decides, read or not. A file changed after that process started is not the version running (D4, E1), and
  * an answer that comes past the 5 second budget doesn't count (E5): both are null.
+ * On Windows none of that can be run, so AI_AGENT is read instead (Issue 1953).
  */
 function runningClaudeVersion() {
+  // Windows has no ps. Claude Code names its own running version to the hooks it starts; without that the version counts as unread.
+  if (process.platform === "win32") {
+    const m = /^claude-code_(\d+)-(\d+)-(\d+)_/.exec(process.env.AI_AGENT || "");
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  }
   try {
     let pid = process.ppid;
     for (let hop = 0; hop < ANCESTRY_HOPS && pid > 1; hop++) {
@@ -1525,26 +1575,42 @@ function block(reason = DENY_REASON) {
  * Whether the caller's own record in cos-sessions says {"unchecked": true} (A2): it was written only
  * because the session's transcript couldn't be checked. This only picks the message for a call that
  * is denied anyway; it never changes a verdict. Anything unreadable is not unchecked.
+ */
+function uncheckedRecord(sid) {
+  try {
+    return readRecord(sid)?.unchecked === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The session's own record in cos-sessions as an object, or null when it is not one; throws when it can't be read.
  * Only a regular file (not a link) of at most 4096 bytes is read, opened non-blocking and without
  * following a link, and checked again once open (A7). A FIFO, a device or a link could otherwise
  * hold the hook past its timeout, and a hook that times out lets the call through.
  */
-function uncheckedRecord(sid) {
+function readRecord(sid) {
   const p = join(sessionsDir(), recordName(sid));
+  return readRecordAt(p);
+}
+
+function readRecordAt(p) {
   let fd = null;
   try {
     const st = lstatSync(p);
-    if (!st.isFile() || st.size > RECORD_READ_MAX) return false;
+    if (!st.isFile() || st.size > RECORD_READ_MAX) return null;
     fd = openSync(p, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK | (fsConstants.O_NOFOLLOW ?? 0));
     const open = fstatSync(fd);
-    if (!open.isFile() || open.size > RECORD_READ_MAX) return false;
+    if (!open.isFile() || open.size > RECORD_READ_MAX) return null;
     const buf = Buffer.alloc(RECORD_READ_MAX + 1);
     const n = readSync(fd, buf, 0, buf.length, 0);
-    if (n > RECORD_READ_MAX) return false;
+    if (n > RECORD_READ_MAX) return null;
     const r = JSON.parse(buf.subarray(0, n).toString("utf8"));
-    return r !== null && typeof r === "object" && !Array.isArray(r) && r.unchecked === true;
-  } catch {
-    return false;
+    return r !== null && typeof r === "object" && !Array.isArray(r) ? r : null;
+  } catch (e) {
+    if (e instanceof SyntaxError) return null;
+    throw e;
   } finally {
     if (fd !== null) {
       try {
@@ -1699,6 +1765,27 @@ function bindingVerdict(run, sid, tainted, b) {
   return "ok";
 }
 
+/** Slice G: answer "ask", so Claude Code shows its question whatever its permission rules say. An answer that can't be written whole is a refusal. */
+function ask() {
+  const out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: ASK_REASON } }) + "\n";
+  try {
+    if (writeSync(1, out) !== Buffer.byteLength(out)) block();
+  } catch {
+    block();
+  }
+  process.exit(0);
+}
+
+/** Slice G: whether this guarded session only read the list: its own record says so, with nothing in the old folder and neither runner mark set. */
+function askable(sid) {
+  if (process.env.BP_COS_TAINT || process.env.BP_COS_RUN) return false;
+  try {
+    return !there(join(oldDir(), recordName(sid))) && onlyRead(readRecord(sid));
+  } catch {
+    return false;
+  }
+}
+
 async function main() {
   // Issue 1299: the start of the hook-wide lock budget, before anything below takes the lock.
   hookStartMs = performance.now();
@@ -1745,12 +1832,20 @@ async function main() {
     } else {
       let got;
       try {
-        got = ensureRecord(sid);
+        got = ensureRecord(sid, Date.now(), true, { kind: "run" });
       } catch {
         got = "fail";
       }
       if (denyClass && got === "cap") block(CAP_REASON);
       if (denyClass && got !== "ok") block(CHECK_FAIL_REASON);
+    }
+  }
+  // Slice G: BP_COS_RUN (set for every session the runner starts) counts as a run, so a "read" record is raised for good.
+  if (process.env.BP_COS_RUN && sid) {
+    try {
+      raiseRecord(sid);
+    } catch {
+      /* no record, or it can't be raised: this call is not asked either way (askable) */
     }
   }
   if (act === "start") {
@@ -1784,7 +1879,14 @@ async function main() {
     if (!known.found && !claudeNewEnough()) block(OLD_CLI_REASON);
     let got;
     try {
-      got = ensureRecord(sid);
+      // Slice G: a new record says "read" only when the session came from nowhere guarded. A fork, or one that
+      // can't be judged (yet), gets a record without a kind, which is never asked. A full folder (P5) is not judged,
+      // since a fork's record has no cap and would get past the refusal below.
+      let extra = {};
+      const full = (listing(sessionsDir()) ?? []).length >= RECORD_CAP;
+      if (process.env.BP_COS_RUN) extra = { kind: "run" };
+      else if (!known.found && !known.failed && !full && (there(checkedPath(sid)) || (await judgeLineage(sid, event.transcript_path, true)) === "untainted")) extra = { kind: "read" };
+      got = ensureRecord(sid, Date.now(), true, extra);
     } catch {
       got = "fail";
     }
@@ -1855,6 +1957,8 @@ async function main() {
     // a session that can't be judged yet is told to try again (C5), one that never can is told how to get out (Issue 2042 D3);
     // one whose mark can't be written is told why (G1).
     if (run && run.session && sid === run.session) block(RUN_DENY_REASON);
+    // Slice G: the one "ask", in place of the refusal below: cos_change here, in a session that only read the list.
+    if (look.found && !lookFailed && !runGuards && isLocalChange(toolName) && askable(sid)) ask();
     if (tainted) block(!inherited && uncheckedRecord(sid) ? UNCHECKED_REASON : DENY_REASON);
     if (lookFailed) block(CHECK_FAIL_REASON);
     if (runGuards) block(run && run.session && isGuardedGuest(run, sid, now) ? GUEST_DENY_REASON : DENY_REASON);
@@ -2495,6 +2599,7 @@ function writeChecked(sid) {
  * birthtime, which a touch on a later start doesn't move), in cos-sessions and the older cos-taint. Infinity
  * when there is none; null when it can't be told (a folder that can't be listed, an entry that can't be
  * looked at); "late" when the deadline came first (Issue 2042: that one may pass). Only times are read, never content.
+ * That is this function only: oldestSinceMs below reads each record's "since".
  */
 function oldestRecordMs() {
   let oldest = Infinity;
@@ -2516,6 +2621,27 @@ function oldestRecordMs() {
 }
 
 /**
+ * The earliest "since" the records in cos-sessions hold; Infinity when none says one; "late" when the deadline came
+ * first. Directive 2687: raiseRecord replaces a record's file, so its times become the raise's, while "since" is
+ * carried over. It only ever makes the first record earlier: an entry that can't be read, or whose "since" is not
+ * the form this code writes, is passed over, and its file times still count (oldestRecordMs).
+ */
+function oldestSinceMs() {
+  let oldest = Infinity;
+  const dir = sessionsDir();
+  for (const n of listing(dir) ?? []) {
+    if (timeLeft() <= 0) return "late";
+    try {
+      const at = sinceMs(readRecordAt(join(dir, n))?.since);
+      if (at < oldest) oldest = at;
+    } catch {
+      /* its file times still count */
+    }
+  }
+  return oldest;
+}
+
+/**
  * The birth rule (F1 to F3), Issue 2103 (D3): a transcript with no link line that begins with another session's
  * summary (`foreign`, a compact continuation into a new id), whose session has no cos-checked entry, counts as
  * untainted only when it was born strictly before the machine's first record. Such a summary has no tool_use
@@ -2529,6 +2655,12 @@ function bornBefore(scan, walk) {
   if (walk.oldest === undefined) walk.oldest = oldestRecordMs();
   if (walk.oldest === "late") return null;
   if (walk.oldest === Infinity) return true;
+  // The records are opened only when their file times alone would let the session pass.
+  if (walk.oldest !== null && scan.birthOk && scan.birth < walk.oldest) {
+    if (walk.since === undefined) walk.since = oldestSinceMs();
+    if (walk.since === "late") return null;
+    if (!(scan.birth < walk.since)) return false;
+  }
   return walk.oldest !== null && scan.birthOk && scan.birth < walk.oldest;
 }
 
@@ -2563,7 +2695,9 @@ async function judgeLineage(sid, tp, onToolCall) {
       scan = scanTranscript(tp, sid, onToolCall);
     }
     // A fresh walk for each read of the transcript; the first record's time and the project folders are looked up once.
+    const { since } = walk;
     walk = { known: new Map(), files: 0, strict: onToolCall, oldest: walk.oldest, projDirs: walk.projDirs, projPartial: walk.projPartial };
+    walk.since = since;
     if (scan.status === "never") return { st: "unjudgeable", scan };
     // Issue 2103 (D2): Chief of Staff activity in the caller's own transcript, read to its end or not, is tainted.
     if (scan.cos) return { st: "tainted", scan };
@@ -2642,7 +2776,7 @@ async function lineage() {
   // Issue 2124 (D5): BP_COS_TAINT (any non-empty value) makes the session's permanent record, whatever its source.
   if (process.env.BP_COS_TAINT) {
     try {
-      ensureRecord(sid);
+      ensureRecord(sid, Date.now(), true, { kind: "run" });
     } catch {
       /* the guard judges each call; lineage never blocks */
     }

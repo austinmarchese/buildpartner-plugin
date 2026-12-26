@@ -115,6 +115,8 @@ const DENIED_TOOLS = [
   "mcp__claude_ai_Microsoft_365__sharepoint_rename_item", "mcp__claude_ai_Microsoft_365__sharepoint_move_item", "mcp__claude_ai_Microsoft_365__sharepoint_copy_item",
   "mcp__claude_ai_Microsoft_365__sharepoint_delete_item", "mcp__claude_ai_Microsoft_365__teams_send_chat_message", "mcp__claude_ai_Microsoft_365__teams_send_channel_message",
   "mcp__claude_ai_Microsoft_365__teams_reply_channel_message", "mcp__claude_ai_Microsoft_365__teams_create_chat",
+  // Directive 2671: only the member's own session changes their Chief of Staff, never a run of ours. let-ai.mjs has a copy.
+  "mcp__plugin_buildpartner_cos__cos_change", "mcp__plugin_bp-dev_cos__cos_change",
 ];
 // Spec 2251: the two Slack tools used by the separate send runs. Each send run allows exactly one of them by exact name.
 const SEND_LOOKUP_TOOL = "mcp__claude_ai_Slack__slack_search_users";
@@ -156,6 +158,8 @@ function runEnv(taint = true) {
   if (isWin && process.env.CLAUDE_CODE_GIT_BASH_PATH) env.CLAUDE_CODE_GIT_BASH_PATH = process.env.CLAUDE_CODE_GIT_BASH_PATH;
   if (taint) env.BP_COS_TAINT = "1";
   else delete env.BP_COS_TAINT;
+  // Directive 2671: marks every session this runner starts, so the window's server refuses it any change (may-change.mjs).
+  env.BP_COS_RUN = "1";
   return env;
 }
 

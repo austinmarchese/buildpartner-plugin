@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const APP_NAME = "Command Center.app";
+const PREVIOUS = "previous.app";
 const MARKER_REL = join("Contents", "Resources", "buildpartner-command-center.json");
 const MARKER = '{"made_by":"buildpartner","kind":"command-center-app","v":2}\n';
 const BUNDLE_ID = "ai.buildpartner.command-center";
@@ -158,6 +159,12 @@ function dropStockIcon(run, app) {
   }
 }
 
+/** A temp folder younger than this may belong to a make that is still running (each tool has 60 seconds). */
+const TEMP_STALE_MS = 10 * 60_000;
+
+/** The member's app is only in this working folder: the swap failed and so did putting the app back. Such a folder is kept. */
+const holdsTheApp = (tmp, app) => !!lstat(join(tmp, PREVIOUS)) && !lstat(app);
+
 /** Leftover temp folders from a make that was cut off: real folders named exactly .Command Center.app.tmp-<12 hex>, never a symlink. */
 function sweepTemps(appsDir) {
   try {
@@ -165,11 +172,32 @@ function sweepTemps(appsDir) {
       if (!/^\.Command Center\.app\.tmp-[0-9a-f]{12}$/.test(n)) continue;
       const p = join(appsDir, n);
       const st = lstat(p);
-      if (st && st.isDirectory() && !st.isSymbolicLink()) rmSync(p, { recursive: true, force: true });
+      if (st && st.isDirectory() && !st.isSymbolicLink() && Date.now() - st.mtimeMs > TEMP_STALE_MS && !holdsTheApp(p, join(appsDir, APP_NAME))) rmSync(p, { recursive: true, force: true });
     }
   } catch {
     // best effort
   }
+}
+
+/** Whether ~/Applications is there. Throws when it is not a safe place to put an app. */
+function folderThere(dir, getuid) {
+  const st = lstat(dir);
+  if (!st) return false;
+  if (st.isSymbolicLink()) throw new Refusal("symlink");
+  if (!st.isDirectory()) throw new Refusal("write-failed");
+  // A folder another account owns, or one others can write to.
+  if ((typeof getuid === "function" && st.uid !== getuid()) || st.mode & 0o022) throw new Refusal("unsafe-folder");
+  return true;
+}
+
+/** Whether an app of ours is in place. Throws for a symlink, or for anything there that isn't ours. */
+function appThere(app) {
+  const st = lstat(app);
+  if (!st) return false;
+  if (st.isSymbolicLink()) throw new Refusal("symlink");
+  if (st.isDirectory()) refuseLinks(app);
+  if (!st.isDirectory() || !isOurs(app)) throw new Refusal("not-ours");
+  return true;
 }
 
 export function makeApp(opts = {}) {
@@ -184,27 +212,21 @@ export function makeApp(opts = {}) {
   const finalApp = join(appsDir, APP_NAME);
   let tmp = null;
   try {
-    const dirSt = lstat(appsDir);
-    if (dirSt && dirSt.isSymbolicLink()) throw new Refusal("symlink");
-    if (dirSt && !dirSt.isDirectory()) throw new Refusal("write-failed");
-    // A folder another account owns, or one others can write to, is not a safe place to put an app.
-    if (dirSt && ((typeof getuid === "function" && dirSt.uid !== getuid()) || dirSt.mode & 0o022)) throw new Refusal("unsafe-folder");
-    const appSt = lstat(finalApp);
-    let existed = false;
-    if (appSt) {
-      if (appSt.isSymbolicLink()) throw new Refusal("symlink");
-      if (appSt.isDirectory()) refuseLinks(finalApp);
-      if (!appSt.isDirectory() || !isOurs(finalApp)) throw new Refusal("not-ours");
-      existed = true;
-    }
+    const there = folderThere(appsDir, getuid);
+    appThere(finalApp);
 
-    if (!dirSt) {
-      mkdirSync(appsDir, { mode: 0o755 });
-      chmodSync(appsDir, 0o755);
+    if (!there) {
+      try {
+        mkdirSync(appsDir, { mode: 0o755 });
+        chmodSync(appsDir, 0o755);
+      } catch (e) {
+        // Another make may have made it since. It is held to the same rules.
+        if (e?.code !== "EEXIST" || !folderThere(appsDir, getuid)) throw e;
+      }
     }
     sweepTemps(appsDir);
     tmp = join(appsDir, `.${APP_NAME}.tmp-${randomBytes(6).toString("hex")}`);
-    mkdirSync(tmp, { mode: 0o755 });
+    mkdirSync(tmp, { mode: 0o700 });
     const built = join(tmp, APP_NAME);
 
     let compiled;
@@ -240,10 +262,12 @@ export function makeApp(opts = {}) {
     }
     if (!signed || signed.status !== 0) throw new Refusal("codesign-failed");
 
+    // Looked at again here: another make may have put its app in place since the start.
+    const existed = appThere(finalApp);
     // Replace by rename. An existing app moves aside first, and comes back if the new one cannot take its place.
     try {
       if (existed) {
-        const aside = join(tmp, "previous.app");
+        const aside = join(tmp, PREVIOUS);
         renameSync(finalApp, aside);
         try {
           renameSync(built, finalApp);
@@ -257,11 +281,14 @@ export function makeApp(opts = {}) {
     } catch {
       throw new Refusal("write-failed");
     }
-    rmSync(tmp, { recursive: true, force: true });
-    tmp = null;
+    try {
+      rmSync(tmp, { recursive: true, force: true });
+    } catch {
+      // the app is in place; a later make sweeps this folder
+    }
     return `${existed ? "REFRESHED" : "MADE"} ${finalApp}`;
   } catch (e) {
-    if (tmp) {
+    if (tmp && !holdsTheApp(tmp, finalApp)) {
       try {
         rmSync(tmp, { recursive: true, force: true });
       } catch {

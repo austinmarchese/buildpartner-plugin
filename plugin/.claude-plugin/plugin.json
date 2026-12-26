@@ -1,6 +1,6 @@
 {
   "name": "buildpartner",
-  "version": "0.15.64",
+  "version": "0.15.65",
   "description": "Your AI build partner. Expert guidance, coaching, and personalized training inside Claude Code.",
   "author": {
     "name": "BuildPartner.ai"
@@ -28,7 +28,7 @@
       "args": [
         "--npx",
         "-y",
-        "buildpartner@0.15.64",
+        "buildpartner@0.15.65",
         "serve"
       ],
       "env": {
@@ -38,7 +38,7 @@
     "hosted": {
       "type": "http",
       "url": "https://www.buildpartner.ai/api/mcp?via=plugin",
-      "headersHelper": "sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-auth-header\"",
+      "headersHelper": "sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-auth-header\" || \"${CLAUDE_PLUGIN_ROOT}/bin/bp-auth-header\"",
       "timeout": 300000,
       "headers": {
         "X-BuildPartner-Plugin": "1",
