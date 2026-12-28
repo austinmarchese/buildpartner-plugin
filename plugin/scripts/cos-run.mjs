@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Spec 2492: starts a Chief of Staff run on the local runner, so the member's own session never reads the mail.
 // Finds or starts the runner, pairs with it server to server, and asks it to start one run.
-// Prints exactly one word and exits 0: started, busy or unavailable, or why it was refused (issues 1918 and 1923): company, settings or no-claude.
+// Prints exactly one word and exits 0: started, busy or unavailable, or why it was refused (issues 1918 and 1923): company, settings, no-claude or no-git.
 // It prints no secret and reads only runner.json.
 import { realpathSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -31,6 +31,7 @@ function refusedWord(body) {
     if (["company_hooks_off", "company_hooks_only", "company_plugin_off"].includes(reason)) return "company";
     if (reason === "settings_unreadable") return "settings";
     if (reason === "no_claude") return "no-claude";
+    if (reason === "no_git") return "no-git";
   } catch {
     // no reason given
   }

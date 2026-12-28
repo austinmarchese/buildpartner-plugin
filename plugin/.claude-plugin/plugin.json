@@ -1,6 +1,6 @@
 {
   "name": "buildpartner",
-  "version": "0.15.67",
+  "version": "0.15.68",
   "description": "Your AI build partner. Expert guidance, coaching, and personalized training inside Claude Code.",
   "author": {
     "name": "BuildPartner.ai"
@@ -26,9 +26,8 @@
     "tools": {
       "command": "${CLAUDE_PLUGIN_ROOT}/bin/bp-node",
       "args": [
-        "--npx",
-        "-y",
-        "buildpartner@0.15.67",
+        "--server",
+        "${CLAUDE_PLUGIN_ROOT}/tools-server/cli.mjs",
         "serve"
       ],
       "env": {
@@ -58,17 +57,17 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/install-code.mjs\" #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/install-code.mjs\" #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpHook install-code}catch{};exit 0",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.mjs\" #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/gate.mjs\" #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpHook gate}catch{};exit 0",
             "timeout": 10
           },
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/plugin-update.mjs\" #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/plugin-update.mjs\" #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpHook plugin-update}catch{};exit 0",
             "timeout": 5
           }
         ]
@@ -78,7 +77,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/hooks/improve-reminder.sh\" start #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/hooks/improve-reminder.sh\" start #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpReminder start}catch{};exit 0",
             "timeout": 5
           }
         ]
@@ -89,7 +88,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/hooks/improve-reminder.sh\" ran #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/hooks/improve-reminder.sh\" ran #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpReminder ran}catch{};exit 0",
             "timeout": 3
           }
         ]
@@ -100,12 +99,12 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/flush.mjs\" #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/flush.mjs\" #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpHook flush}catch{};exit 0",
             "timeout": 15
           },
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/plugin-update.mjs\" #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/plugin-update.mjs\" #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpHook plugin-update}catch{};exit 0",
             "timeout": 5
           }
         ]
@@ -117,7 +116,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/hooks/improve-reminder.sh\" ran #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/hooks/improve-reminder.sh\" ran #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpReminder ran}catch{};exit 0",
             "timeout": 3
           }
         ]
@@ -127,7 +126,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/emit.mjs\" #>;exit 0",
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/emit.mjs\" #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpHook emit}catch{};exit 0",
             "timeout": 5
           }
         ]
@@ -139,8 +138,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs\" #>;exit 0",
-            "timeout": 5
+            "command": "set \"\\\"<#\";sh \"${CLAUDE_PLUGIN_ROOT}/bin/bp-node\" \"${CLAUDE_PLUGIN_ROOT}/hooks/permission.mjs\" #>;try{iex(gc -Raw -LiteralPath \"${CLAUDE_PLUGIN_ROOT}/hooks/hook.ps1\" -ea Stop);Start-BpHook permission}catch{};exit 0",
+            "timeout": 10
           }
         ]
       }

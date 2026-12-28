@@ -20,6 +20,12 @@ export function findSh(env = process.env, exists = existsSync) {
   return "sh";
 }
 
+/** Whether findSh would really find an sh.exe: its plain "sh" also stands for "there is none" (issue 2154). */
+export function shThere(env = process.env, exists = existsSync) {
+  const dirs = String(env.PATH || "").split(";").filter((d) => win32.isAbsolute(d));
+  return dirs.some((d) => exists(win32.join(d, "sh.exe"))) || findSh(env, exists) !== "sh";
+}
+
 /** Where the Claude desktop app keeps its own copies, as <version>/claude.exe: its data folder, which the Microsoft Store package has elsewhere (issue 616). */
 export function windowsDesktopRoots(env = process.env) {
   const roots = [];

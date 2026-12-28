@@ -3,9 +3,8 @@
     "tools": {
       "command": "${CLAUDE_PLUGIN_ROOT}/bin/bp-node",
       "args": [
-        "--npx",
-        "-y",
-        "buildpartner@0.15.67",
+        "--server",
+        "${CLAUDE_PLUGIN_ROOT}/tools-server/cli.mjs",
         "serve"
       ],
       "env": {

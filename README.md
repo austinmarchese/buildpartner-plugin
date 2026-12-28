@@ -57,7 +57,7 @@ The plugin combines four pieces:
 | Hooks (`plugin/hooks/`) | Session-boundary gating, usage flush, plugin auto-update, weekly reminders |
 | Web app ([buildpartner.ai](https://buildpartner.ai)) | Dashboard, account, payments, expert knowledge API |
 
-The MCP server is published as the `buildpartner` npm package and started by Claude Code via `npx -y buildpartner@latest serve`.
+The MCP server ships in the plugin as one built file, `plugin/tools-server/cli.mjs`, which Claude Code starts with the member's own Node. The same code is published as the `buildpartner` npm package for the sign-in command.
 
 ## Pricing
 

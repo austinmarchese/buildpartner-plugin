@@ -19,10 +19,11 @@
 # Usage:
 #   sh bp-node <script.mjs> [args...]      run a script with node
 #   sh bp-node --npx <npx args...>         run npx from the same Node
+#   sh bp-node --server <script.mjs> [args...]  run the plugin's tools server file with node
 #   sh bp-node --guard <script.mjs> [args...]  run a guard hook with node
 #
 # A hook with no usable Node exits 0 with no output, so a session never breaks
-# over telemetry. The tools server (--npx) exits 1 with a message, because a
+# over telemetry. The tools server (--npx, --server) exits 1 with a message, because a
 # silent "connected, no tools" would be worse than an honest error. A guard
 # hook (--guard, the Chief of Staff guard) exits 2 with NO_NODE_REASON from
 # cos-guard.mjs on stderr, so the call is refused: a guard that can't run must
@@ -128,7 +129,7 @@ NODE="$(exec </dev/null 2>/dev/null; find_node)" || {
     exit 2
   fi
   echo "$LINE" >> "$LOG" 2>/dev/null
-  if [ "$1" = "--npx" ]; then
+  if [ "$1" = "--npx" ] || [ "$1" = "--server" ]; then
     echo "BuildPartner: Node.js $MIN_MAJOR+ was not found. Re-run the installer: curl -fsSL https://buildpartner.ai/install.sh | bash" >&2
     exit 1
   fi
@@ -153,6 +154,10 @@ if [ "$1" = "--npx" ]; then
   [ -f "$CLI" ] && exec "$NODE" "$CLI" "$@"
   echo "BuildPartner: found Node at $NODE but no npx beside it. Re-run the installer: curl -fsSL https://buildpartner.ai/install.sh | bash" >&2
   exit 1
+fi
+
+if [ "$1" = "--server" ]; then
+  shift
 fi
 
 exec "$NODE" "$@"

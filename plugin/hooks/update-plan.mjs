@@ -48,6 +48,22 @@ export function claudeCandidates({ home, platform, desktopVersions, desktopBuild
   return [...new Set(list)];
 }
 
+// What the update asks claude, in order, for updateCommand() below and for update-run.mjs (no sh).
+// `has`: the steps run only when `plugin list` shows one of these, so a plugin is updated, never added.
+export const STEPS = [
+  { run: "plugin marketplace update buildpartner" },
+  { run: "plugin update buildpartner@buildpartner" },
+  { has: ["buildpartner-team@buildpartner"], steps: [{ run: "plugin update buildpartner-team@buildpartner" }] },
+  {
+    has: ["bp-dev@bp-dev", "bp-dev-team@bp-dev"],
+    steps: [
+      { run: "plugin marketplace update bp-dev" },
+      { has: ["bp-dev@bp-dev"], steps: [{ run: "plugin update bp-dev@bp-dev" }] },
+      { has: ["bp-dev-team@bp-dev"], steps: [{ run: "plugin update bp-dev-team@bp-dev" }] },
+    ],
+  },
+];
+
 // The sh text the hook runs. Every step is independent (`;`), so one failing
 // marketplace or plugin never skips the next. It never runs a nameless
 // `plugin marketplace update`, `plugin install` or `marketplace add`.
@@ -68,13 +84,8 @@ export function updateCommand(candidates, throttleFile, lockFile) {
   const file = shPath(throttleFile);
   const stamp = file ? ` printf 1 > ${quote(file)} 2>/dev/null || ${stop}` : "";
   const has = (id) => `"$c" plugin list 2>/dev/null | grep -q '${id}'`;
-  const steps = [
-    '"$c" plugin marketplace update buildpartner 2>/dev/null;',
-    '"$c" plugin update buildpartner@buildpartner 2>/dev/null;',
-    `if ${has("buildpartner-team@buildpartner")}; then "$c" plugin update buildpartner-team@buildpartner 2>/dev/null; fi;`,
-    `if ${has("bp-dev@bp-dev")} || ${has("bp-dev-team@bp-dev")}; then "$c" plugin marketplace update bp-dev 2>/dev/null; ` +
-      `if ${has("bp-dev@bp-dev")}; then "$c" plugin update bp-dev@bp-dev 2>/dev/null; fi; ` +
-      `if ${has("bp-dev-team@bp-dev")}; then "$c" plugin update bp-dev-team@bp-dev 2>/dev/null; fi; fi;`,
-  ];
+  const line = (step) =>
+    step.run ? `"$c" ${step.run} 2>/dev/null;` : `if ${step.has.map(has).join(" || ")}; then ${step.steps.map(line).join(" ")} fi;`;
+  const steps = STEPS.map(line);
   return `${resolve}${stamp}${unlock && ` ${unlock}`} ${steps.join(" ")}`;
 }

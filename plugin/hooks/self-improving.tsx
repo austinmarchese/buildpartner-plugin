@@ -2202,16 +2202,24 @@ const securityHasSeen = (kind: SecurityKind | 'bypass_permissions', file: string
 
 /** The path a toast names, never an absolute one: relative inside the session folder, ~/ under home, else the file name. */
 function toastPath(file: string, cwd: string, home: string): string {
+  const win = /^[A-Za-z]:[\\/]/.test(file)
+  const norm = (p: string): string => (win ? p.replace(/\\/g, '/') : p)
   const under = (root: string): string | null => {
-    const r = root.replace(/\/+$/, '')
-    return r && file.startsWith(`${r}/`) ? file.slice(r.length + 1) : null
+    const f = norm(file)
+    const r = norm(root).replace(/\/+$/, '')
+    if (!r) return null
+    const hit = win
+      ? f[0].toLowerCase() === r[0].toLowerCase() && f.slice(1).startsWith(`${r.slice(1)}/`)
+      : f.startsWith(`${r}/`)
+    return hit ? f.slice(r.length + 1) : null
   }
-  if (!file.startsWith('/')) return file
+  if (!win && !file.startsWith('/')) return file
   const rel = under(cwd)
   if (rel !== null) return rel
   const h = under(home)
   if (h !== null) return `~/${h}`
-  return file.slice(file.lastIndexOf('/') + 1)
+  const f = norm(file)
+  return f.slice(f.lastIndexOf('/') + 1)
 }
 
 /** Counts a bypass_permissions detection, once per file per session. Never a toast, never the daily limit; failures change nothing. */
@@ -2223,6 +2231,8 @@ async function sendShadowEvent($: Dollar, key: string): Promise<void> {
 
 /** Shows one warning if the session and daily limits allow, then reports the count. `file` is shown on this machine only. */
 async function showSecurityWarning($: Dollar, kind: SecurityKind, key: string, shownFile: string | undefined, line: number | undefined, text: string = kind): Promise<void> {
+  const message = warningText(text, shownFile, line)
+  if (!message) return
   const day = localDay(await $.clock.now())
   const stored = await attempt(() => $.store.get('securityWarnDay'), undefined)
   const r = mayWarn({ seen: securitySeen, warnDay: stored }, kind, key, day)
@@ -2231,7 +2241,7 @@ async function showSecurityWarning($: Dollar, kind: SecurityKind, key: string, s
   await attempt(() => $.store.set('securityWarnDay', r.state.warnDay), undefined)
   let isShown = false
   try {
-    $.ui.toast(warningText(text, shownFile, line))
+    $.ui.toast(message)
     isShown = true
   } catch {
     // A toast that fails changes nothing for the member.
@@ -2296,7 +2306,7 @@ async function runSecurityScan($: Dollar, tool: string, input: unknown, sw: Secu
   // An Edit carries only a fragment, so the whole file is read back.
   const text = await attempt(() => $.fs.read(file), null)
   if (typeof text !== 'string' || text.length > SECURITY_MAX_FILE) return
-  const home = (await attempt(async () => (await $.env.get('HOME')) ?? '', '')) || ''
+  const homeDir = ((await attempt(() => $.env.get('HOME'), '')) || (await attempt(() => $.env.get('USERPROFILE'), ''))) || ''
   const base = cwd.replace(/\/+$/, '')
   const shown = base && file.startsWith(`${base}/`) ? file.slice(base.length + 1) : file
   const seenKind = new Set<string>()
@@ -2328,7 +2338,7 @@ async function runSecurityScan($: Dollar, tool: string, input: unknown, sw: Secu
         if ((await gitRun($, cwd, ['check-ignore', '-q', '--', shown]))?.exitCode !== 1) continue
       }
     }
-    await showSecurityWarning($, sig.kind, shown, toastPath(shown, cwd, home), sig.line)
+    await showSecurityWarning($, sig.kind, shown, toastPath(shown, cwd, homeDir), sig.line)
   }
 }
 

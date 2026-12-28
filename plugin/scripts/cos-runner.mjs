@@ -25,7 +25,7 @@ import { channelsSearchInputMatches, CHAT_ID_RE, CHATS_INPUT, chatsInputMatches,
 import { claimNeeded, recordAnswer, takeForSend, takeInputOf } from "../cos-local/send-record.mjs";
 import { PLACES_ON } from "../cos-local/send-rules.mjs";
 import { companyRules, locked, moved, refusal, startsBare } from "./cos-company.mjs";
-import { findSh, killTree, startable, windowsDesktopRoots } from "./cos-win.mjs";
+import { findSh, killTree, shThere, startable, windowsDesktopRoots } from "./cos-win.mjs";
 
 export { channelsSearchInputMatches };
 
@@ -173,6 +173,11 @@ function runEnv(taint = true) {
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const isWin = process.platform === "win32";
 const SH = isWin ? findSh() : "sh";
+// Issue 2154. This runner outlives Claude, so on Windows sh is looked for again before every guard check: a Git installed since then is found.
+let shNow = SH;
+let noGit = false; // Windows: the last canary never started, because there is no sh to start
+// The canary would start SH, or a file named sh on PATH.
+const anySh = () => shThere() || String(process.env.PATH || "").split(delimiter).some((d) => d && existsSync(join(d, "sh")));
 // PR 1979: Ask and Save draft in Slack stay off on Windows until someone has tried them on a real Windows PC. Then: true, and nothing else changes.
 const WINDOWS_ASK_ON = false;
 const ASK_OFF = isWin && !WINDOWS_ASK_ON;
@@ -911,12 +916,15 @@ async function versionOk(claude) {
 const guardCommand = () => JSON.parse(readFileSync(join(ROOT, "hooks", "hooks.json"), "utf8")).hooks.PreToolUse[0].hooks[0].command;
 
 /** R5d (a): the guard hook command, fed the canary tool. It must exit 2 with the canary reason. */
-async function canaryOk(own = null) {
+async function canaryOk(own = null, SH = shNow) {
   try {
     const command = own ?? guardCommand(); // in here: a hooks.json that can't be read is a failed check
     if (typeof command !== "string") return false;
+    noGit = isWin && !anySh();
+    if (noGit) return false; // nothing is started
     const input = JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "bp_guard_canary", tool_input: {} });
     const r = await runProcess(SH, ["-c", command], { cwd: ROOT, env: { ...process.env, CLAUDE_PLUGIN_ROOT: ROOT }, input, limitMs: CANARY_TIMEOUT_MS, own: false });
+    noGit = isWin && r.code === -1 && !shThere(); // -1: it never started
     return r.code === 2 && (r.err === CANARY_REASON || r.err === CANARY_REASON + "\n");
   } catch {
     return false;
@@ -929,13 +937,15 @@ async function canaryOk(own = null) {
  * Mac that falls asleep in it passes that, and then nothing the member asks for would run. What they ask for is checked again anyway.
  */
 async function guardCheck(unasked = false) {
+  noGit = false;
   if (state.canary === "failed") return null;
   if (!settingsOk()) return null;
   const claude = findClaude();
   // A claude that can't even be started (damaged, or being replaced right now) throws here, and that is a failed check too.
   if (!claude || !(await versionOk(claude).catch(() => false))) return null;
+  if (isWin) shNow = findSh();
   if (!(await canaryOk())) {
-    if (!unasked) state.canary = "failed";
+    if (!unasked && !noGit) state.canary = "failed"; // one that never started for want of Git isn't a failed one
     return null;
   }
   return claude;
@@ -950,7 +960,8 @@ function refusalReason() {
   if (user instanceof Error) return "settings_unreadable";
   const why = performance.now() - companySaid.at < 5_000 ? companySaid.why : companyRefusal(user);
   if (why !== null) return why;
-  return settingsOk() && !findClaude() ? "no_claude" : null;
+  if (settingsOk() && !findClaude()) return "no_claude";
+  return noGit ? "no_git" : null;
 }
 
 /** POST /v1/ask and /v1/recheck. */
@@ -2802,7 +2813,7 @@ function workSettingsText(source, expectedPath) {
 const checkCommand = (expectedPath) => [process.execPath, join(ROOT, "scripts", "cos-letai-check.mjs"), expectedPath].map(shellQuote).join(" ");
 
 /** LA5: the job's own check, tried before every job on a file of its own. It must refuse Bash and allow what this job may do. */
-async function workCheckOk(dir, expected) {
+async function workCheckOk(dir, expected, SH = shNow) {
   const probe = join(dir, "probe.json");
   writeFileSync(probe, JSON.stringify(expected), { mode: 0o600, flag: "wx" });
   const tried = async (tool_name, tool_input) => {
