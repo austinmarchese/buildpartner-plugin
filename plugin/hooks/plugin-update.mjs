@@ -10,17 +10,52 @@ const THROTTLE_FILE = `${BP_DIR}/last-update-check`;
 // hand with `claude plugin marketplace update buildpartner` then
 // `claude plugin update buildpartner@buildpartner`. Delete it to resume.
 const PIN_FILE = `${BP_DIR}/no-auto-update`;
+// Held from just before the sh text starts until it has noted the check, so two
+// sessions that start together ask once.
+const LOCK_FILE = `${BP_DIR}/update-check.lock`;
+const LOCK_MS = 5 * 60 * 1000; // 5 minutes
+
+const checkedLately = () => fs.existsSync(THROTTLE_FILE) && Date.now() - fs.statSync(THROTTLE_FILE).mtimeMs < THROTTLE_MS;
+
+// "ours", "theirs" (another session is asking), or "none": the lock can't be
+// made or an old one can't be removed, and then the update goes on without it.
+function takeLock() {
+  const make = () => {
+    try {
+      fs.closeSync(fs.openSync(LOCK_FILE, "wx"));
+      return "ours";
+    } catch (e) {
+      return e.code === "EEXIST" ? "theirs" : "none";
+    }
+  };
+  const first = make();
+  if (first !== "theirs") return first;
+  try {
+    // Older than that is a session that crashed. More than 10 seconds ahead is a clock that was moved.
+    const age = Date.now() - fs.lstatSync(LOCK_FILE).mtimeMs;
+    if (age <= LOCK_MS && age >= -10_000) return "theirs";
+    fs.unlinkSync(LOCK_FILE);
+  } catch (e) {
+    if (e.code !== "ENOENT") return "none";
+  }
+  return make();
+}
+
+let locked = false;
+function giveBack() {
+  if (!locked) return;
+  locked = false;
+  try {
+    fs.unlinkSync(LOCK_FILE);
+  } catch {
+    // Already gone, or it counts as old in 5 minutes.
+  }
+}
 
 try {
   if (fs.existsSync(PIN_FILE)) process.exit(0);
 
-  // Check throttle
-  if (fs.existsSync(THROTTLE_FILE)) {
-    const stat = fs.statSync(THROTTLE_FILE);
-    if (Date.now() - stat.mtimeMs < THROTTLE_MS) {
-      process.exit(0);
-    }
-  }
+  if (checkedLately()) process.exit(0);
 
   ensureDir();
 
@@ -66,16 +101,25 @@ try {
       }
     }
   }
+  const lock = takeLock();
+  if (lock === "theirs") process.exit(0);
+  locked = lock === "ours";
+  // Another session may have noted its check and given its lock back in between.
+  if (checkedLately()) {
+    giveBack();
+    process.exit(0);
+  }
   // The command records the check only once a claude is found, so without one
   // the next session start looks again at once.
   const cmd = updateCommand(
     claudeCandidates({ home, platform: process.platform, desktopVersions, desktopBuilds, desktop }),
     THROTTLE_FILE,
+    locked ? LOCK_FILE : undefined,
   );
   // Test seam: BP_UPDATE_WAIT=1 waits for the child so a test can read its log.
   if (process.env.BP_UPDATE_WAIT === "1") {
     // windowsHide: a console window would flash on Windows.
-    spawnSync("sh", ["-c", cmd], { stdio: "ignore", windowsHide: true });
+    if (spawnSync("sh", ["-c", cmd], { stdio: "ignore", windowsHide: true }).error) giveBack();
     process.exit(0);
   }
   const child = spawn("sh", ["-c", cmd], {
@@ -84,7 +128,10 @@ try {
     // windowsHide: a console window would flash on Windows.
     windowsHide: true,
   });
+  // No sh on this computer: Node says so here, not by throwing.
+  child.on("error", giveBack);
   child.unref();
 } catch {
+  giveBack();
   // never crash
 }

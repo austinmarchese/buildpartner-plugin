@@ -68,9 +68,11 @@ const SEND_STEP_TIMEOUT_MS = Math.min(RUN_TIMEOUT_MS, 120_000);
 export const SEND_WORST_CASE_MS = VERSION_TIMEOUT_MS + CANARY_TIMEOUT_MS + SEND_STEP_TIMEOUT_MS + 3 * KILL_GRACE_MS;
 // Spec 2523 S3: every refusal the guard exports. The canary reason only ever answers the canary tool.
 // Issue 1914: what the guard's sh half says on Windows instead of NO_NODE_REASON and GUARD_FAIL_REASON (bin/bp-node, hooks/cos-guard.sh; cos-check-no-sh-1914 keeps them equal).
+// The last one is what hooks/cos-guard.ps1 says without Git for Windows (Stop-NoGit), word for word.
 const WINDOWS_REFUSALS = [
   "BuildPartner.ai's Chief of Staff check needs Node.js 18 or later and couldn't find it, so this action was stopped. To install it, open PowerShell and run: winget install --id OpenJS.NodeJS.LTS -e --source winget. Then quit and reopen Claude.",
   "BuildPartner.ai's Chief of Staff check couldn't run, so this action was stopped. To fix it, open PowerShell and run: powershell -ExecutionPolicy Bypass -c \"irm https://www.buildpartner.ai/install.ps1 -OutFile bp.ps1; .\\bp.ps1; del bp.ps1\". Then quit and reopen Claude.",
+  "BuildPartner.ai's Chief of Staff check needs Git for Windows and couldn't find it, so this action was stopped. To install it, open PowerShell and run: winget install --id Git.Git -e --source winget. Then quit and reopen Claude.",
 ];
 const GUARD_REFUSALS = [...Object.keys(guard).filter((k) => k.endsWith("_REASON") && k !== "CANARY_REASON").map((k) => guard[k]), ...WINDOWS_REFUSALS];
 const MAX_BAD_PROOFS = 3;
@@ -2223,10 +2225,13 @@ function pluginRoots() {
 /**
  * Spec 2523 S3: true only when the text is exactly Claude Code's wrapper (2.1.352) for a PreToolUse hook that exits 2, for this
  * tool, this plugin's guard command and this plugin (@inline is a --plugin-dir one), around one of the guard's own refusals.
+ * Claude also writes "command hook 5" where the command goes (seen in 2.1.35x). The rest must still be equal, word for word.
  */
 function guardRefusedSend(resultText, tool = SEND_MESSAGE_TOOL) {
   try {
     const commands = pluginRoots().map((root) => guardCommand().split("${CLAUDE_PLUGIN_ROOT}").join(root));
+    const short = /^PreToolUse:\S+ hook error: \[(command hook [1-9]\d{0,2})\]: /.exec(resultText);
+    if (short) commands.push(short[1]);
     const enabled = userSettings().enabledPlugins;
     const ids = Object.keys(enabled).filter((key) => enabled[key] === true && key.split("@")[0] === PLUGIN_NAME);
     return [`${PLUGIN_NAME}@inline`, ...ids].some((id) =>

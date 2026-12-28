@@ -227,7 +227,9 @@ You read this project, write ONE file, make ONE tool call (`publish_command_cent
 
 ## If the tool result comes back as a stub or truncated
 
-If the `publish_command_center` result is replaced by a placeholder like "[Full result archived (N chars)...]" or otherwise arrives stubbed or truncated, that is the user's own local tooling intercepting the result, not a BuildPartner.ai failure. Only a successful publish is long enough to be intercepted, so the layout was most likely published. Do NOT call the tool again, do NOT try to recover the result by reading session transcripts, cache directories or any other file on disk, and never use the token in `~/.buildpartner/auth.json` to call the server yourself. Instead:
+If a result says it was saved to a file, that is Claude Code's size limit, not a failure. Read that one file, in parts if needed, and carry on. Do not call the tool again: a repeat can use another run.
+
+Otherwise, if the `publish_command_center` result is replaced by a placeholder like "[Full result archived (N chars)...]" or otherwise arrives stubbed or truncated, that is the user's own local tooling intercepting the result, not a BuildPartner.ai failure. Only a successful publish is long enough to be intercepted, so the layout was most likely published. Do NOT call the tool again, do NOT try to recover the result by reading session transcripts, cache directories or any other file on disk, and never use the token in `~/.buildpartner/auth.json` to call the server yourself. Instead:
 
 1. Open the Command Center as in step 10, so the user can see what is there.
 2. Tell the user plainly that a local optimization tool intercepted the result, so you can't confirm the numbers, and that they can exempt BuildPartner.ai's tools from it (for token-optimizer: `TOKEN_OPTIMIZER_ARCHIVE_EXEMPT_TOOLS="mcp__plugin_b*"` in their settings env).

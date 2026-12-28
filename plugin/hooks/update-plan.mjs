@@ -5,6 +5,9 @@ const VERSION = /^\d+(\.\d+)*$/;
 
 const quote = (s) => `'${String(s).replace(/'/g, "'\\''")}'`;
 
+// A Windows path gets forward slashes: Git Bash may read a doubled backslash (\\\\server) as one.
+const shPath = (p) => (typeof p !== "string" ? "" : /^([A-Za-z]:|\\)/.test(p) ? p.replace(/\\/g, "/") : p);
+
 function compareVersionsDesc(a, b) {
   const pa = a.split(".").map(Number);
   const pb = b.split(".").map(Number);
@@ -50,15 +53,20 @@ export function claudeCandidates({ home, platform, desktopVersions, desktopBuild
 // `plugin marketplace update`, `plugin install` or `marketplace add`.
 // When throttleFile is given, the sh text records the check right after a
 // claude has been found, so without one the next session start looks again.
-export function updateCommand(candidates, throttleFile) {
+// When lockFile is given, the sh text removes it on every way out and before the
+// first real command. `command -p` finds rm even when PATH doesn't lead to it,
+// and a system that keeps rm elsewhere has it on PATH.
+export function updateCommand(candidates, throttleFile, lockFile) {
   const quoted = candidates.map(quote).join(" ");
+  const lock = shPath(lockFile);
+  const unlock = lock ? `command -p rm -f ${quote(lock)} 2>/dev/null || rm -f ${quote(lock)} 2>/dev/null;` : "";
+  const stop = unlock ? `{ ${unlock} exit 0; };` : "exit 0;";
   const resolve =
     'c=$(command -v claude 2>/dev/null); ' +
     `[ -n "$c" ] || for p in ${quoted}; do [ -x "$p" ] && { c="$p"; break; }; done; ` +
-    '[ -n "$c" ] || exit 0;';
-  // A Windows path gets forward slashes: Git Bash may read a doubled backslash (\\\\server) as one.
-  const file = typeof throttleFile !== "string" ? "" : /^([A-Za-z]:|\\)/.test(throttleFile) ? throttleFile.replace(/\\/g, "/") : throttleFile;
-  const stamp = file ? ` printf 1 > ${quote(file)} 2>/dev/null || exit 0;` : "";
+    `[ -n "$c" ] || ${stop}`;
+  const file = shPath(throttleFile);
+  const stamp = file ? ` printf 1 > ${quote(file)} 2>/dev/null || ${stop}` : "";
   const has = (id) => `"$c" plugin list 2>/dev/null | grep -q '${id}'`;
   const steps = [
     '"$c" plugin marketplace update buildpartner 2>/dev/null;',
@@ -68,5 +76,5 @@ export function updateCommand(candidates, throttleFile) {
       `if ${has("bp-dev@bp-dev")}; then "$c" plugin update bp-dev@bp-dev 2>/dev/null; fi; ` +
       `if ${has("bp-dev-team@bp-dev")}; then "$c" plugin update bp-dev-team@bp-dev 2>/dev/null; fi; fi;`,
   ];
-  return `${resolve}${stamp} ${steps.join(" ")}`;
+  return `${resolve}${stamp}${unlock && ` ${unlock}`} ${steps.join(" ")}`;
 }

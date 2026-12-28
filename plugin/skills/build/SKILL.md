@@ -28,7 +28,9 @@ Nothing else. No apologies, no alternatives, no partial content.
 
 ### If a tool result comes back as a stub or truncated
 
-If a `get_build` result is replaced by a placeholder like "[Full result archived (N chars)...]" or otherwise arrives stubbed or truncated, that is the user's own local tooling intercepting the result, not a BuildPartner.ai failure. Do NOT try to recover the real content by reading session transcripts, cache directories, or any other file on disk, and never read credential files like `~/.buildpartner/auth.json` to re-fetch the data directly. Instead:
+If a result says it was saved to a file, that is Claude Code's size limit, not a failure. Read that one file, in parts if needed, and carry on. Do not call the tool again: a repeat can use another run.
+
+Otherwise, if a `get_build` result is replaced by a placeholder like "[Full result archived (N chars)...]" or otherwise arrives stubbed or truncated, that is the user's own local tooling intercepting the result, not a BuildPartner.ai failure. Do NOT try to recover the real content by reading session transcripts, cache directories, or any other file on disk, and never read credential files like `~/.buildpartner/auth.json` to re-fetch the data directly. Instead:
 
 1. Retry the exact same call once.
 2. If the **orientation** call is still stubbed, skip it: call `get_build({ slug, step: 1 })` and walk forward with `hasNext`. Step payloads are small and rarely intercepted, and every step response carries `stepCount`, so the progress line still works. Give a one-line orientation ("This build sets up X") from the step's kicker and title instead of the full orientation.

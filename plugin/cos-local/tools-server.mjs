@@ -283,7 +283,8 @@ async function handle(msg) {
     return send({ id, result: { protocolVersion: want, capabilities: { tools: {} }, serverInfo: { name: "cos", version: "1" } } });
   }
   if (method === "ping") return send({ id, result: {} });
-  if (method === "tools/list") return send({ id, result: { tools: [...DEFS, ...(changesOn() ? [COS_CHANGE_TOOL_DEF] : [])].map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema })) } });
+  // A long list goes over the 50,000 characters Claude Code shows whole, unless the tool declares more (directive 2809).
+  if (method === "tools/list") return send({ id, result: { tools: [...DEFS, ...(changesOn() ? [COS_CHANGE_TOOL_DEF] : [])].map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema, ...(d.name === "cos_read" ? { _meta: { "anthropic/maxResultSizeChars": 300_000 } } : {}) })) } });
   if (method === "tools/call") {
     if (!isObj(params) || typeof params.name !== "string") return fail(id, -32602, "A tool call needs a name.");
     const name = params.name;

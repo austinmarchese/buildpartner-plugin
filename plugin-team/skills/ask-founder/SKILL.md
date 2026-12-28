@@ -13,7 +13,9 @@ If any MCP tool call is blocked with an upgrade/limit/403 message, STOP immediat
 
 ## If a tool result comes back as a stub or truncated
 
-If a tool result is replaced by a placeholder like "[Full result archived (N chars)...]" or otherwise arrives stubbed or truncated, that is the user's own local tooling intercepting the result, not a BuildPartner.ai failure. Do NOT try to recover the real content by reading session transcripts, cache directories, or any other file on disk, and never read credential files like `~/.buildpartner/auth.json` to re-fetch the data directly. Do not call the API directly either. Instead:
+If a result says it was saved to a file, that is Claude Code's size limit, not a failure. Read that one file, in parts if needed, and carry on. Do not call the tool again: a repeat can use another run.
+
+Otherwise, if a tool result is replaced by a placeholder like "[Full result archived (N chars)...]" or otherwise arrives stubbed or truncated, that is the user's own local tooling intercepting the result, not a BuildPartner.ai failure. Do NOT try to recover the real content by reading session transcripts, cache directories, or any other file on disk, and never read credential files like `~/.buildpartner/auth.json` to re-fetch the data directly. Do not call the API directly either. Instead:
 
 1. Retry the exact same call once.
 2. If the category fetch is still stubbed, fetch the needed frameworks individually with the `topic` param, one slug per call, which returns smaller results.

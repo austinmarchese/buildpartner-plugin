@@ -947,6 +947,15 @@
   .my-auto {
     margin-block: auto;
   }
+  .ms-3000 {
+    margin-inline-start: calc(var(--spacing) * 3000);
+  }
+  .ms-10000 {
+    margin-inline-start: calc(var(--spacing) * 10000);
+  }
+  .ms-10001 {
+    margin-inline-start: calc(var(--spacing) * 10001);
+  }
   .me-1 {
     margin-inline-end: calc(var(--spacing) * 1);
   }
@@ -1306,6 +1315,10 @@
   .size-24 {
     width: calc(var(--spacing) * 24);
     height: calc(var(--spacing) * 24);
+  }
+  .size-2809 {
+    width: calc(var(--spacing) * 2809);
+    height: calc(var(--spacing) * 2809);
   }
   .size-\[18px\] {
     width: 18px;
@@ -1692,6 +1705,9 @@
   }
   .min-h-screen {
     min-height: 100vh;
+  }
+  .w-0 {
+    width: calc(var(--spacing) * 0);
   }
   .w-0\.5 {
     width: calc(var(--spacing) * 0.5);
