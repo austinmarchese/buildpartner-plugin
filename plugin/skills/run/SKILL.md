@@ -63,6 +63,8 @@ The one routine. A Local Routine runs this every day; the server says what today
 See it here: {the dashboard link a job printed, or nothing}
 ```
 
+A job that could not start still gets its line in the summary above, even when it was the only one. It never counts as "nothing ran".
+
 When nothing ran, print this instead, from `feeds` and `run_all`. Leave out a line the plan gave nothing for, and never write a command the plan did not give:
 
 ```
@@ -85,7 +87,7 @@ To go there directly: {open_url}
 
    One page per run, never one per job. With no `open_url` (the routine's own run), open nothing and keep the "See it here" line.
 
-   With a `page_url` (a run that included the Chief of Staff, whose session stays read-only), open nothing and never read `auth.json` for it. Replace the "See it here" line of the summary with exactly `See it here: {page_url}`, with no token, ever. The token steps above apply to `open_url` only.
+   With a `page_url` (a run that included the Chief of Staff, whose session stays read-only), open nothing and never read `auth.json` for it. Replace the "See it here" line of the summary with exactly `See it here: {page_url}`, with no token, ever. When the launcher answered anything other than `started` or `busy`, the Chief of Staff could not start, so leave the "See it here" line out. The token steps above apply to `open_url` only.
 
 ## Rules
 

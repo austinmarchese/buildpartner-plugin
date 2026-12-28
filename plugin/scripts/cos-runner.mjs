@@ -1064,6 +1064,34 @@ function briefSaved(content) {
 
 const isCount = (v) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
 
+/** Directive 2836: fixed labels for saved items by source, from the same names as the sources read. */
+const SAVED_SOURCE_LABELS = new Map([
+  ["gmail", "Gmail"],
+  ["outlook_mail", "Outlook"],
+  ["google_calendar", "Google Calendar"],
+  ["outlook_calendar", "Outlook Calendar"],
+  ["slack", "Slack"],
+  ["teams_chat", "Teams"],
+  ["teams_meeting", "Teams"],
+  ["granola", "Granola"],
+  ["notion", "Notion"],
+  ["google_docs", "Google Drive"],
+  ["claude_session", "Claude history"],
+  ["goal", "Goals"],
+]);
+const SAVED_SOURCE_NAMES = new Set(SAVED_SOURCE_LABELS.values());
+
+/** Directive 2836: counts the inserted result lines of a confirmed save under fixed labels only. */
+function noteInsertedBySource(run, content) {
+  const results = resultObject(content)?.results;
+  if (!Array.isArray(results)) return;
+  for (const r of results) {
+    if (!isObject(r) || r.outcome !== "inserted" || typeof r.source !== "string") continue;
+    const label = SAVED_SOURCE_LABELS.get(r.source);
+    if (label) run.insertedBySource[label] = (run.insertedBySource[label] ?? 0) + 1;
+  }
+}
+
 /** The counts of a cos_save_items answer, or null when it has no counts object. */
 function saveCounts(content) {
   const counts = resultObject(content)?.counts;
@@ -1162,6 +1190,7 @@ function parseRunLine(run, line) {
       if (!counts) continue;
       save.confirmed = true;
       save.whole = counts.rejected === 0;
+      noteInsertedBySource(run, block.content);
       run.counts.new += counts.inserted;
       run.counts.updated += counts.updated;
       if (counts.inserted + counts.updated + counts.unchanged > 0) run.itemSaved = true;
@@ -1174,14 +1203,25 @@ function parseRunLine(run, line) {
   if (msg.type === "result" && run.quick) state.quickDay = quick.addUsed(state.quickDay, msg);
 }
 
+/** Directive 2836: only known labels with whole counts from 1 pass on. */
+function checkedSourceCounts(run) {
+  const out = {};
+  for (const [label, n] of Object.entries(run.insertedBySource ?? {})) {
+    if (SAVED_SOURCE_NAMES.has(label) && typeof n === "number" && Number.isInteger(n) && n >= 1) out[label] = n;
+  }
+  return out;
+}
+
 /** Spec 2250B RN4: the exact status answer fields. */
 function publicStatus(run) {
+  const inserted = checkedSourceCounts(run);
   return {
     run_id: run.run_id,
     status: run.status,
     step: run.step,
     sources_read: run.sources_read.slice(),
     counts: { new: run.counts.new, updated: run.counts.updated },
+    ...(Object.keys(inserted).length > 0 ? { inserted_by_source: inserted } : {}),
     // Spec 1571 Amendment 1 (B4): present only once a brief was saved, so every other status answer keeps its exact fields.
     ...(run.briefSaved ? { brief_saved: true } : {}),
     ...(run.status === "done" && run.briefTried && !run.briefSaved ? { brief_failed: true } : {}),
@@ -1296,6 +1336,7 @@ function createRun(requestId) {
     step: null,
     sources_read: [],
     counts: { new: 0, updated: 0 },
+    insertedBySource: {},
     startedMs: Date.now(),
     endedMs: null,
     error: null,

@@ -292,6 +292,8 @@ fi
 # update themselves with `claude update`; if that fails we fall back to the Git
 # catalog below rather than stopping.
 CC_MIN_VERSION="2.1.224"
+# Older than this refuses our plugin.json (measured: 2.1.75 does, 2.1.76 takes it).
+CC_PLUGIN_MIN_VERSION="2.1.76"
 
 # True when version $1 >= $2. Plain numeric sort, so it works with BSD sort on
 # older macOS that has no `sort -V`.
@@ -299,7 +301,8 @@ version_ge() {
   [ "$(printf '%s\n%s\n' "$1" "$2" | sort -t. -k1,1n -k2,2n -k3,3n | head -1)" = "$2" ]
 }
 
-claude_version() { claude --version 2>/dev/null | awk '{print $1}'; }
+# Prints nothing when no version can be read: that never updates or stops anything.
+claude_version() { claude --version 2>/dev/null | awk '$1 ~ /^[0-9]+\.[0-9]+\.[0-9]+/ {print $1}'; }
 
 CC_VERSION="$(claude_version)"
 CC_SUPPORTS_ZIP=true
@@ -310,6 +313,14 @@ if [ -n "$CC_VERSION" ] && ! version_ge "$CC_VERSION" "$CC_MIN_VERSION"; then
   if [ -n "$CC_VERSION" ] && ! version_ge "$CC_VERSION" "$CC_MIN_VERSION"; then
     CC_SUPPORTS_ZIP=false
   fi
+fi
+if [ -n "$CC_VERSION" ] && ! version_ge "$CC_VERSION" "$CC_PLUGIN_MIN_VERSION"; then
+  echo ""
+  echo "  Your Claude Code is too old for BuildPartner. Update it, then re-run this command:"
+  echo -e "    ${ORANGE}claude update${RESET}"
+  echo ""
+  INSTALL_ERROR="Your Claude Code is too old for BuildPartner"
+  exit 1
 fi
 debug "claude version=$CC_VERSION supports_zip=$CC_SUPPORTS_ZIP"
 begin_phase node
@@ -389,11 +400,16 @@ persist_node_path() {
 # A Node we installed on an earlier run is on PATH only via the rc file, which
 # a `curl | bash` shell has not read. Pick it up so a re-run doesn't download
 # it again.
+NODE_PLACEMENT=append
+NODE_FROM_BP=false
 if ! node_ok && [ -x "$BP_NODE_DIR/bin/node" ]; then
+  if command -v node >/dev/null 2>&1; then NODE_PLACEMENT=prepend; fi
   PATH="$BP_NODE_DIR/bin:$PATH"; export PATH
+  NODE_FROM_BP=true
 fi
 
 if node_ok; then
+  if [ "$NODE_FROM_BP" = true ]; then persist_node_path "$NODE_PLACEMENT"; fi
   echo -e "  ${GREEN}✓ Node.js $(node -v) found${RESET}"
 else
   NODE_PLACEMENT=append
@@ -405,7 +421,6 @@ else
   fi
   if install_private_node; then
     PATH="$BP_NODE_DIR/bin:$PATH"; export PATH
-    persist_node_path "$NODE_PLACEMENT"
   fi
   if ! node_ok; then
     echo -e "  ${YELLOW}✗ Node.js could not be installed automatically${RESET}"
@@ -416,6 +431,7 @@ else
     INSTALL_ERROR="Node.js could not be installed automatically"
     exit 1
   fi
+  persist_node_path "$NODE_PLACEMENT"
   echo -e "  ${GREEN}✓ Node.js $(node -v) installed${RESET}"
 fi
 NODE_VERSION="$(node -v 2>/dev/null)"
@@ -628,7 +644,7 @@ if [ -n "${BP_MARKETPLACE_URL:-}" ]; then
   MARKETPLACE_SOURCE="$BP_MARKETPLACE_URL"
 fi
 
-if [ "$CC_SUPPORTS_ZIP" = false ] && [ -n "$GIT_FALLBACK_SOURCE" ]; then
+if [ "$CC_SUPPORTS_ZIP" = false ] && [ -n "$GIT_FALLBACK_SOURCE" ] && [ -z "${BP_MARKETPLACE_URL:-}" ]; then
   MARKETPLACE_SOURCE="$GIT_FALLBACK_SOURCE"
 fi
 
@@ -644,6 +660,17 @@ debug "claude version: $(claude --version 2>&1 || echo 'not found')"
 debug "existing marketplaces: $(claude plugin marketplace list 2>&1 || echo 'none')"
 debug "existing plugins: $(claude plugin list 2>&1 || echo 'none')"
 
+# True when GitHub answers info/refs for a Git catalog source.
+git_answers() {
+  curl -fsSL -m 10 "https://github.com/${1%%#*}/info/refs?service=git-upload-pack" >/dev/null 2>&1
+}
+
+# True when Git is there and GitHub answers for a Git catalog source.
+git_reachable() {
+  git_answers "$1" && git_works &&
+    GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=10 ls-remote "https://github.com/${1%%#*}" </dev/null >/dev/null 2>&1
+}
+
 # True when the catalog we are about to add (or its Git fallback) answers.
 catalog_reachable() {
   for src in "$MARKETPLACE_SOURCE" "$GIT_FALLBACK_SOURCE"; do
@@ -651,63 +678,266 @@ catalog_reachable() {
       "") ;;
       http://*|https://*) if curl -fsSL -m 10 "$src" 2>/dev/null | grep '"plugins"' >/dev/null; then return 0; fi ;;
       .*|/*) return 0 ;;
-      *) if git_works && GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=true git -c http.lowSpeedLimit=1 -c http.lowSpeedTime=10 ls-remote "https://github.com/${src%%#*}" </dev/null >/dev/null 2>&1; then return 0; fi ;;
+      *) if git_reachable "$src"; then return 0; fi ;;
     esac
   done
   return 1
 }
 
-# Add marketplace (remove and re-add to ensure correct branch)
-# Removing a marketplace also uninstalls its plugins, so first make sure the new
-# one can be added: a working plugin must survive a run without internet.
-# Try both possible names (old installs used 'buildpartner-marketplace')
-CATALOG_OK=true
-if claude plugin marketplace list 2>/dev/null | grep -q "buildpartner-marketplace\|$MARKETPLACE_NAME" && ! catalog_reachable; then
-  debug "catalog not reachable, keeping what is installed"
-  CATALOG_OK=false
-elif claude plugin marketplace list 2>/dev/null | grep -q "buildpartner-marketplace"; then
-  debug "removing existing marketplace 'buildpartner-marketplace'..."
-  claude plugin marketplace remove "buildpartner-marketplace" </dev/null 2>/dev/null || true
-elif claude plugin marketplace list 2>/dev/null | grep -q "$MARKETPLACE_NAME"; then
-  debug "removing existing marketplace '$MARKETPLACE_NAME'..."
-  claude plugin marketplace remove "$MARKETPLACE_NAME" </dev/null 2>/dev/null || true
+# True when the given source answers (the Git source for older Claude Code).
+catalog_answers() {
+  case "$1" in
+    http://*|https://*) curl -fsSL -m 10 "$1" 2>/dev/null | grep '"plugins"' >/dev/null ;;
+    .*|/*) return 0 ;;
+    *) git_reachable "$1" ;;
+  esac
+}
+
+# Add first: a failed add leaves the existing marketplace and its plugins as
+# they were. The old name is removed only after the new catalog was added.
+existing_marketplaces="$(claude plugin marketplace list 2>/dev/null || true)"
+has_our_marketplace=false
+if printf '%s\n' "$existing_marketplaces" | grep -Eq "$MARKETPLACE_NAME([^a-z0-9-]|$)"; then
+  has_our_marketplace=true
+fi
+has_old_marketplace=false
+if printf '%s\n' "$existing_marketplaces" | grep -q "buildpartner-marketplace"; then
+  has_old_marketplace=true
+fi
+# True when the list ($2) names plugin $1 itself, not one whose name only starts with it.
+lists_plugin() {
+  printf '%s\n' "$2" | LC_ALL=C grep -Eq "$1([^A-Za-z0-9._-]|$)"
+}
+existing_plugins="$(claude plugin list </dev/null 2>/dev/null || true)"
+PLUGIN_INSTALLED=false
+if lists_plugin "$PLUGIN_NAME@$MARKETPLACE_NAME" "$existing_plugins"; then
+  PLUGIN_INSTALLED=true
+fi
+TEAM_WAS_INSTALLED=false
+if lists_plugin "$TEAM_PLUGIN_NAME@$MARKETPLACE_NAME" "$existing_plugins"; then
+  TEAM_WAS_INSTALLED=true
 fi
 
-debug "adding marketplace: $MARKETPLACE_SOURCE"
-if [ "$CATALOG_OK" = true ] && run_reported claude plugin marketplace add "$MARKETPLACE_SOURCE"; then
-  echo -e "  ${GREEN}✓ Marketplace added${RESET}"
-elif [ "$CATALOG_OK" = true ] && [ -n "$GIT_FALLBACK_SOURCE" ] && [ "$MARKETPLACE_SOURCE" != "$GIT_FALLBACK_SOURCE" ] && git_works &&
-     run_reported claude plugin marketplace add "$GIT_FALLBACK_SOURCE"; then
-  debug "hosted catalog failed, added the Git catalog instead"
-  echo -e "  ${GREEN}✓ Marketplace added${RESET}"
-else
-  echo -e "  ${YELLOW}✗ Failed to add marketplace${RESET}"
-  echo ""
-  if [ "$CC_SUPPORTS_ZIP" = false ]; then
-    echo "  Your Claude Code is too old for BuildPartner. Update it, then re-run this command:"
-    echo -e "    ${ORANGE}claude update${RESET}"
-  else
+# Add the hosted catalog, falling back to the Git catalog when Git works.
+ADDED_SOURCE=""
+OTHER_SOURCE=false
+# Newer Claude Code (seen in 2.1.358) refuses the add when the member's settings name
+# another address for our catalog. That catalog is updated instead, so the refusal
+# isn't shown.
+add_source() {
+  local rc=0
+  run_reported claude plugin marketplace add "$1" >/dev/null 2>&1 || rc=1
+  if [ "$rc" = 1 ] && [ "$has_our_marketplace" = true ]; then
+    case "$out" in *extraKnownMarketplaces*) OTHER_SOURCE=true; return 1 ;; esac
+  fi
+  [ -z "$out" ] || printf '%s\n' "$out"
+  return "$rc"
+}
+add_marketplace() {
+  ADDED_SOURCE="$MARKETPLACE_SOURCE"
+  if add_source "$MARKETPLACE_SOURCE"; then
+    return 0
+  elif [ -n "$GIT_FALLBACK_SOURCE" ] && [ "$MARKETPLACE_SOURCE" != "$GIT_FALLBACK_SOURCE" ] && git_works && catalog_reachable &&
+       add_source "$GIT_FALLBACK_SOURCE"; then
+    ADDED_SOURCE="$GIT_FALLBACK_SOURCE"
+    OTHER_SOURCE=false
+    debug "hosted catalog failed, added the Git catalog instead"
+    return 0
+  fi
+  return 1
+}
+
+# Stable updates: the dashboard tells these members to run this installer to go back
+# to same-day updates. When Claude Code refuses the new address, that takes a removal,
+# which also removes the plugin. So everything is downloaded and checked first.
+STABLE_SOURCE="$API_BASE/plugin/stable/marketplace.json"
+LEFT_STABLE=false
+
+# True when our catalog on this computer has exactly the stable address. The dashboard
+# gives it without www, so both count, and a member gets back the one they had.
+on_stable() {
+  local bare="${STABLE_SOURCE/:\/\/www./://}"
+  if catalog_address_is "$STABLE_SOURCE"; then return 0; fi
+  catalog_address_is "$bare" || return 1
+  STABLE_SOURCE="$bare"
+}
+
+# True when our catalog on this computer has exactly the address $1.
+catalog_address_is() {
+  printf '%s\n' "$existing_marketplaces" | tr -d '\r' | LC_ALL=C awk -v name="$MARKETPLACE_NAME" -v want="Source: URL ($1)" '
+    ours && $1 == "Source:" { sub(/^[ \t]+/, ""); sub(/[ \t]+$/, ""); if ($0 == want) found = 1; ours = 0; next }
+    NF { ours = (NF <= 2 && $NF == name) }
+    END { exit !found }'
+}
+
+# True when plugin $1's zip in catalog file $2 downloads in full (to $3) and has the
+# sha256 the catalog names.
+zip_checks_out() {
+  local entry url
+  entry="$(node -e "const p=JSON.parse(require('fs').readFileSync(process.argv[1],'utf-8')).plugins.find((p)=>p.name===process.argv[2]);if(p.source.url&&p.source.sha256)console.log(p.source.url+' '+p.source.sha256.toLowerCase())" "$2" "$1" 2>/dev/null)" || return 1
+  [ -n "$entry" ] || return 1
+  url="${entry% *}"
+  curl -fsSL -m 180 "$url" -o "$3" 2>/dev/null || return 1
+  [ "$(node -e "console.log(require('crypto').createHash('sha256').update(require('fs').readFileSync(process.argv[1])).digest('hex'))" "$3" 2>/dev/null)" = "${entry##* }" ]
+}
+
+can_leave_stable() {
+  local dir ok=1
+  dir="$(mktemp -d)" || return 1
+  if curl -fsSL -m 30 "$MARKETPLACE_SOURCE" -o "$dir/catalog" 2>/dev/null &&
+     zip_checks_out "$PLUGIN_NAME" "$dir/catalog" "$dir/plugin.zip" &&
+     { [ "$TEAM_WAS_INSTALLED" = false ] || zip_checks_out "$TEAM_PLUGIN_NAME" "$dir/catalog" "$dir/team.zip"; }; then
+    ok=0
+  fi
+  rm -rf "$dir"
+  return "$ok"
+}
+
+# The install failed after the removal: try once to put the stable plugin back.
+back_to_stable() {
+  local why="$INSTALL_ERROR" back="not put back"
+  claude plugin marketplace remove "$MARKETPLACE_NAME" </dev/null >/dev/null 2>&1 || true
+  if claude plugin marketplace add "$STABLE_SOURCE" </dev/null >/dev/null 2>&1 &&
+     claude plugin install "$PLUGIN_NAME@$MARKETPLACE_NAME" </dev/null >/dev/null 2>&1; then
+    back="put back"
+    if [ "$TEAM_WAS_INSTALLED" = true ]; then
+      claude plugin install "$TEAM_PLUGIN_NAME@$MARKETPLACE_NAME" </dev/null >/dev/null 2>&1 || back="put back without the team plugin"
+    fi
+  fi
+  echo -e "  ${YELLOW}✗ Failed to install plugin${RESET}"
+  INSTALL_ERROR="Failed to install plugin: leaving stable updates, stable plugin $back: ${why:-no output}"
+  exit 1
+}
+
+# One place decides which message a marketplace stop prints.
+marketplace_stop() {
+  if [ "$has_our_marketplace" = true ] && [ "$PLUGIN_INSTALLED" = true ] && [ "$REFUSED_ADD" = false ] && [ "$CC_SUPPORTS_ZIP" = true ]; then
     echo "  Check your internet connection and re-run this command."
-    echo -e "  ${DIM}Still stuck? Email support@buildpartner.ai${RESET}"
+  else
+    echo -e "  ${YELLOW}✗ Failed to add marketplace${RESET}"
+    echo ""
+    if [ "$CC_SUPPORTS_ZIP" = false ]; then
+      echo "  Your Claude Code is too old for BuildPartner. Update it, then re-run this command:"
+      echo -e "    ${ORANGE}claude update${RESET}"
+    else
+      echo "  Check your internet connection and re-run this command."
+      echo -e "  ${DIM}Still stuck? Email support@buildpartner.ai${RESET}"
+    fi
   fi
   echo ""
-  [ "$CATALOG_OK" = true ] || INSTALL_ERROR="catalog not reachable, kept the installed plugin"
   INSTALL_ERROR="Failed to add marketplace: ${INSTALL_ERROR:-no output}"
   exit 1
+}
+
+debug "adding marketplace: $MARKETPLACE_SOURCE"
+REFUSED_ADD=false
+ADD_OK=false
+if add_marketplace; then
+  ADD_OK=true
+elif [ "$OTHER_SOURCE" = true ] && on_stable; then
+  debug "on stable updates, checking the downloads before the switch"
+  if ! can_leave_stable; then
+    INSTALL_ERROR="on stable updates, the new plugin could not be downloaded"
+  elif run_reported claude plugin marketplace remove "$MARKETPLACE_NAME" >/dev/null 2>&1; then
+    LEFT_STABLE=true
+    run_reported claude plugin marketplace add "$MARKETPLACE_SOURCE" || back_to_stable
+    ADD_OK=true
+  fi
+elif [ "$OTHER_SOURCE" = true ]; then
+  debug "settings name another address for our catalog, updating that one"
+  if run_reported claude plugin marketplace update "$MARKETPLACE_NAME" >/dev/null 2>&1; then
+    ADD_OK=true
+  fi
+else
+  case "$out" in
+    *"already installed"*|*"already exists"*) REFUSED_ADD=true ;;
+  esac
 fi
+
+# Ask the added source before updating a catalog that was already there.
+if [ "$ADD_OK" = true ] && [ "$has_our_marketplace" = true ] && [ "$OTHER_SOURCE" = false ]; then
+  SOURCE_ANSWERED=false
+  if catalog_answers "$ADDED_SOURCE"; then
+    SOURCE_ANSWERED=true
+  fi
+  UPDATE_OK=false
+  if [ "$SOURCE_ANSWERED" = true ]; then
+    if run_reported claude plugin marketplace update "$MARKETPLACE_NAME" >/dev/null 2>&1; then
+      UPDATE_OK=true
+    fi
+  fi
+  if [ "$SOURCE_ANSWERED" = false ] || [ "$UPDATE_OK" = false ]; then
+    UPDATE_RECOVERED=false
+    if [ -n "$GIT_FALLBACK_SOURCE" ] && [ "$GIT_FALLBACK_SOURCE" != "$ADDED_SOURCE" ] && git_works &&
+       catalog_answers "$GIT_FALLBACK_SOURCE" &&
+       run_reported claude plugin marketplace add "$GIT_FALLBACK_SOURCE"; then
+      case "$out" in
+        *"already on disk"*) ;;
+        *) UPDATE_RECOVERED=true; debug "marketplace update failed, added the Git catalog instead" ;;
+      esac
+    fi
+    if [ "$UPDATE_RECOVERED" = false ]; then
+      if [ "$PLUGIN_INSTALLED" = true ] || [ "$SOURCE_ANSWERED" = false ]; then
+        marketplace_stop
+      fi
+    fi
+  fi
+fi
+
+if [ "$ADD_OK" = false ]; then
+  marketplace_stop
+fi
+
+echo -e "  ${GREEN}✓ Marketplace added${RESET}"
 
 debug "marketplaces after add: $(claude plugin marketplace list 2>&1 || echo 'none')"
 
-# Install plugin (remove and reinstall to ensure latest version)
-if claude plugin list 2>/dev/null | grep -q "$PLUGIN_NAME@$MARKETPLACE_NAME"; then
-  debug "removing existing plugin '$PLUGIN_NAME@$MARKETPLACE_NAME'..."
-  claude plugin uninstall "$PLUGIN_NAME@$MARKETPLACE_NAME" </dev/null 2>/dev/null || true
-fi
+# Prints the scope of each installation of $1 in "claude plugin list" ($2), one a
+# line. The name is the last word of its line: the mark in front of it differs.
+plugin_scopes() {
+  printf '%s\n' "$2" | tr -d '\r' | LC_ALL=C awk -v want="$1" '
+    function flush() { if (ours) print (scope == "" ? "user" : scope) }
+    NF && NF <= 2 && !/:/ && $NF ~ /@/ { flush(); ours = ($NF == want); scope = ""; next }
+    ours && $1 == "Scope:" { scope = $2 }
+    END { flush() }'
+}
+
+# Installs plugin $1, or updates it in place in each scope it is installed in, so
+# a failed download never costs the member the plugin they had. Newer Claude Code
+# answers a second install with "already installed" and updates nothing, so an
+# installation the list doesn't show clearly is updated too.
+plugin_step() {
+  local id="$1" list scopes scope failed=""
+  PLUGIN_ACTION="install"
+  list="$(claude plugin list </dev/null 2>/dev/null || true)"
+  scopes="$(plugin_scopes "$id" "$list")"
+  if [ -z "$scopes" ]; then
+    if lists_plugin "$id" "$list"; then
+      scopes="user"
+    else
+      run_reported claude plugin install "$id" || return 1
+      case "$out" in *"already installed"*) scopes="user" ;; *) return 0 ;; esac
+    fi
+  fi
+  PLUGIN_ACTION="update"
+  for scope in $scopes; do
+    # Only the company's admin can update a managed one.
+    [ "$scope" != "managed" ] || continue
+    run_reported claude plugin update "$id" --scope "$scope" >/dev/null 2>&1 || failed="$INSTALL_ERROR"
+  done
+  [ -z "$failed" ] || { INSTALL_ERROR="$failed"; return 1; }
+}
 
 debug "installing plugin: $PLUGIN_NAME@$MARKETPLACE_NAME"
 begin_phase plugin
-if run_reported claude plugin install "$PLUGIN_NAME@$MARKETPLACE_NAME"; then
+if plugin_step "$PLUGIN_NAME@$MARKETPLACE_NAME"; then
   echo -e "  ${GREEN}✓ Plugin installed${RESET}"
+elif [ "$LEFT_STABLE" = true ]; then
+  back_to_stable
+elif [ "$PLUGIN_ACTION" = "update" ]; then
+  echo "  Check your internet connection and re-run this command."
+  INSTALL_ERROR="Failed to update plugin: ${INSTALL_ERROR:-no output}"
+  exit 1
 else
   echo -e "  ${YELLOW}✗ Failed to install plugin${RESET}"
   INSTALL_ERROR="Failed to install plugin: ${INSTALL_ERROR:-no output}"
@@ -718,17 +948,19 @@ report_step plugin_installed
 begin_phase finish
 
 TEAM_INSTALLED=false
-if [ -n "$ORG_SLUG" ] || [ "$FORCE_TEAM" = true ]; then
+if [ -n "$ORG_SLUG" ] || [ "$FORCE_TEAM" = true ] || { [ "$LEFT_STABLE" = true ] && [ "$TEAM_WAS_INSTALLED" = true ]; }; then
   debug "installing team plugin: $TEAM_PLUGIN_NAME@$MARKETPLACE_NAME"
-  if claude plugin list 2>/dev/null | grep -q "$TEAM_PLUGIN_NAME@$MARKETPLACE_NAME"; then
-    claude plugin uninstall "$TEAM_PLUGIN_NAME@$MARKETPLACE_NAME" </dev/null 2>/dev/null || true
-  fi
-  if claude plugin install "$TEAM_PLUGIN_NAME@$MARKETPLACE_NAME" </dev/null; then
+  if plugin_step "$TEAM_PLUGIN_NAME@$MARKETPLACE_NAME"; then
     echo -e "  ${GREEN}✓ Team plugin installed${RESET}"
     TEAM_INSTALLED=true
   else
     echo -e "  ${YELLOW}! Team plugin install failed (rerun the install command to retry)${RESET}"
   fi
+fi
+
+if [ "$has_old_marketplace" = true ]; then
+  debug "removing existing marketplace 'buildpartner-marketplace'..."
+  claude plugin marketplace remove "buildpartner-marketplace" </dev/null 2>/dev/null || true
 fi
 
 # A dev install turns the prod plugins off, so a tester runs only bp-dev. With
@@ -765,25 +997,6 @@ if [ -n "$TOKEN" ]; then
     -H "Authorization: Bearer $TOKEN" \
     -H "Content-Type: application/json" \
     -d '{"events":[{"event":"install.completed"}]}' >/dev/null 2>&1 || true
-fi
-
-# ── Inject CLAUDE.md instructions ──────────────────────────────
-CLAUDE_MD="$HOME/.claude/CLAUDE.md"
-BP_START="<!-- buildpartner-start -->"
-BP_END="<!-- buildpartner-end -->"
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-BLOCK_FILE="$SCRIPT_DIR/../claude-md-block.txt"
-
-if [ -f "$BLOCK_FILE" ]; then
-  BP_BLOCK=$(cat "$BLOCK_FILE")
-
-  if [ -f "$CLAUDE_MD" ] && grep -q "$BP_START" "$CLAUDE_MD"; then
-    sed -i.bak "/$BP_START/,/$BP_END/d" "$CLAUDE_MD" && rm -f "$CLAUDE_MD.bak"
-  fi
-  mkdir -p "$(dirname "$CLAUDE_MD")"
-  echo "" >> "$CLAUDE_MD"
-  echo "$BP_BLOCK" >> "$CLAUDE_MD"
-  echo -e "  ${GREEN}✓ Claude Code integration configured${RESET}"
 fi
 
 echo ""

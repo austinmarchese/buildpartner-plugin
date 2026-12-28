@@ -1,4 +1,4 @@
-// buildpartner tools server 0.15.69, built by scripts/build-tools-server.mjs from packages/cli. Don't edit.
+// buildpartner tools server 0.15.70, built by scripts/build-tools-server.mjs from packages/cli. Don't edit.
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -31367,7 +31367,7 @@ function isOneFileBuild() {
   return true;
 }
 function getCliVersion() {
-  if (true) return "0.15.69";
+  if (true) return "0.15.70";
   if (cached2 !== null) return cached2;
   let dir = dirname(fileURLToPath(import.meta.url));
   for (let i = 0; i < 5; i++) {

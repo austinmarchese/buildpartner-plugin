@@ -128,6 +128,8 @@ const RUNNER_ROUTES = new Map([
   ["/runner/v1/ask", ["POST"]],
   ["/runner/v1/recheck", ["POST"]],
 ]);
+// 2834: the runner routes that ask Claude or Slack, refused in a signed-in window until its last list said local_ai true.
+const LOCAL_AI_RUNNER_ROUTES = new Set(["/runner/v1/ask", "/runner/v1/recheck", "/runner/v1/chats", "/runner/v1/draft", "/runner/v1/lookup", "/runner/v1/channels", "/runner/v1/send"]);
 // Spec 2462 Amendment 1, plus Ask, issue 1877's chats and draft, and spec 2539 B4's post with its two lookups: in local mode only these runner routes are forwarded to the local runner, with no session and no hosted call.
 const LOCAL_RUNNER_ROUTES = new Map([
   ["/runner/v1/hello", ["GET"]],
@@ -1002,6 +1004,8 @@ async function cosApi(req, res, ctx, pathname, rawQuery, method) {
   if (pathname === "/api/cos/items") {
     if (method === "GET") {
       noteOpen(sess, new URLSearchParams(rawQuery).get("tab") ?? "", r, asOf);
+      // The Goals tab's answer never says local_ai; the page skips it there too.
+      if (new URLSearchParams(rawQuery).get("tab") !== "goals") noteLocalAi(sess, r);
       if (ctx.asks && ctx.sessions.has(id)) await noteClaude(ctx, sess, r);
     }
     else openCards(sess).clear(); // this window looks again after any change of its own
@@ -1204,6 +1208,7 @@ async function runnerApi(req, res, ctx, pathname, rawQuery, method) {
   // window session (refreshSession drops it) and answers sign_in_required, so a revoked grant stops runner calls within the hour.
   // The access token itself never goes to the runner.
   if (!(await accessFor(ctx, found.id, found.sess)) || !ctx.sessions.has(found.id)) return noAccess(res, ctx, found.id);
+  if (LOCAL_AI_RUNNER_ROUTES.has(pathname) && localAiOn.get(found.sess) !== true) return sendJson(res, 404, '{"code":"not_on"}');
   if (pathname === "/runner/v1/send") return claimedSend(res, ctx, pathname, rawQuery, method, body);
   if (pathname === "/runner/v1/run" && method === "POST") await wakeRunner();
   return forwardToRunner(res, ctx, pathname, rawQuery, method, body, runHook(ctx, found.id, pathname, method) ?? startJob(req, ctx, found.id, pathname, method, body));
@@ -1256,6 +1261,20 @@ const mayPost = (c) => OPEN_STATES.includes(c.state) && (!c.send || !!c.send.can
 
 /** Issue 2009: whose notes about people a signed-in window may open, by window: the account its last list was answered for. */
 const notesOwner = new WeakMap();
+/** 2834: whether the last list answer for a signed-in window's session said local_ai true. A new sign-in gets a new session object. */
+const localAiOn = new WeakMap();
+function noteLocalAi(sess, r) {
+  if (!r || r.over || r.status >= 500 || r.status === 429) return; // the site didn't answer, or asked to wait: the last list still counts
+  let on = false;
+  if (r.status === 200) {
+    try {
+      on = JSON.parse(r.buf.toString("utf8"))?.local_ai === true;
+    } catch {
+      on = false;
+    }
+  }
+  localAiOn.set(sess, on);
+}
 
 /**
  * Keeps, by tab, which cards the list answers passed on to this window show as open and free to post. A newer answer for a tab replaces the one

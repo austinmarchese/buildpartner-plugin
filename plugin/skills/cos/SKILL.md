@@ -30,11 +30,11 @@ Otherwise:
    - If it starts with any other `FAILED`, say the window could not open, quote the reason after `FAILED`, and stop.
    - If it is empty or anything else, say the window could not open, and stop.
 2. Call `cos_app_status` with `{}`.
-3. If the tool is missing, errors, or answers anything other than `{ "local_app": true }`, run the board launcher once: `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-open"`, or on Windows `& "${CLAUDE_PLUGIN_ROOT}/bin/cos-open.cmd"`. Then, for that launcher's output only:
+3. If the tool is missing, errors, or its answer does not have `local_app` true, or on Windows the answer has `"windows": false`, run the board launcher once: `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-open"`, or on Windows `& "${CLAUDE_PLUGIN_ROOT}/bin/cos-open.cmd"`. Then, for that launcher's output only:
    - If the output starts with `OPENED`, say "Your Chief of Staff is open." and stop.
    - If it starts with `FALLBACK`, say the board opened in the browser, give the url after `FALLBACK`, and stop.
    - If it is anything else, or empty, run it once with the Bash or PowerShell tool: on Windows `& "${CLAUDE_PLUGIN_ROOT}/bin/cos-open.cmd"`, on Mac and Linux `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-open"`. If that also fails, give the member the board url to open themselves, https://www.buildpartner.ai/dashboard/chief-of-staff, and stop.
-   This branch ends here. Step 4 and its wording never apply to it.
+   This branch ends here. Step 4 and its wording never apply to it. On a Mac the `windows` field changes nothing.
 4. If `local_app` is true, run the window launcher once: `sh "${CLAUDE_PLUGIN_ROOT}/bin/cos-app"`, or on Windows `& "${CLAUDE_PLUGIN_ROOT}/bin/cos-app.cmd"`. Then, for that launcher's output only:
    - If the output starts with `OPENED`, say "Your Chief of Staff is open in its own window." and stop.
    - If it starts with `FAILED`, say the window could not open, quote the reason after `FAILED`, and stop.

@@ -2,8 +2,9 @@
 // opens no connection, and nothing but the People page's own route (server.mjs) reads them. Plain ESM, Node built-ins and the store's folder and lock.
 //
 // people-notes.json in the store folder (0600):
-//   { "schema": 1, "owners": { "<owner>": [ { id, name, ref, role, owns, note, updated_at } ] } }
+//   { "schema": 1, "owners": { "<owner>": [ { id, name, ref, role, owns, note, team?, updated_at } ] } }
 // The owner is "local" in local mode, and signed in it is the account the server knows, so two members who share a Mac never see each other's notes.
+// team is { role, owns }: what the Team list said when role and owns were made from it.
 // ref is the person's id on the Team list, or null for someone who isn't on it. The page says which entry it means by id: nothing here ever
 // decides that two people are the same one.
 // A file that can't be read is never taken as empty, so nothing is written over it.
@@ -48,7 +49,8 @@ const only = (o, keys) => Object.keys(o).every((k) => keys.includes(k));
 const long = (s) => Array.from(s).length;
 
 // ------------------------------------------------------------------------------------------------------------------ the file
-const isPerson = (p) => isObj(p) && typeof p.id === "string" && typeof p.name === "string" && ["ref", ...FIELDS].every((k) => p[k] === null || typeof p[k] === "string");
+const isPerson = (p) => isObj(p) && typeof p.id === "string" && typeof p.name === "string" && ["ref", ...FIELDS].every((k) => p[k] === null || typeof p[k] === "string")
+  && (p.team == null || (isObj(p.team) && ["role", "owns"].every((k) => p.team[k] === null || typeof p.team[k] === "string")));
 
 /** What is kept in a file by owner, or null when the file is there but isn't one this module wrote. */
 function readAll(name = NAME, fits = isPerson) {
@@ -130,7 +132,7 @@ function entryFor(list, sent, adds) {
 /** The owner's list after one change, as { list }, or { fail }. Pure. A field that isn't sent stays, and an entry that says nothing any more goes away.
  *  add and drop are one line more or less of the note as it is in the file now. With was, nothing changes when the note isn't that any more. */
 function planned(list, body, now) {
-  if (!isObj(body) || body.action !== "save" || !only(body, ["action", "person", "add", "drop", "was", ...FIELDS])) return { fail: no(400, "bad_request") };
+  if (!isObj(body) || body.action !== "save" || !only(body, ["action", "person", "add", "drop", "was", "team", ...FIELDS])) return { fail: no(400, "bad_request") };
   if (["add", "drop"].some((k) => k in body && (typeof body[k] !== "string" || "note" in body))) return { fail: no(400, "bad_request") };
   const { was, entry, fail } = entryFor(list, body.person, "add" in body);
   if (fail) return { fail };
@@ -138,11 +140,21 @@ function planned(list, body, now) {
   if ("add" in body) body = { ...body, note: [...linesOf(entry.note), body.add].join("\n") };
   else if ("drop" in body) { const lines = linesOf(entry.note), i = lines.findIndex((l) => l.trim() === body.drop.trim()); body = { ...body, note: lines.filter((_, n) => n !== i).join("\n") }; }
   const next = { ...entry, updated_at: now };
+  const refused = (code, key) => ({ fail: no(400, code, code === "too_long" ? `Keep it under ${LONGEST[key]} characters.` : undefined) });
   for (const key of FIELDS) {
     if (!(key in body)) continue;
     const text = textOf(body[key], LONGEST[key], key === "note");
-    if (text.code) return { fail: no(400, text.code, text.code === "too_long" ? `Keep it under ${LONGEST[key]} characters.` : undefined) };
+    if (text.code) return refused(text.code, key);
     next[key] = text.value;
+  }
+  if ("team" in body) {
+    if (body.team !== null && !(isObj(body.team) && only(body.team, ["role", "owns"]))) return { fail: no(400, "bad_request") };
+    next.team = body.team && {};
+    for (const key of body.team ? ["role", "owns"] : []) {
+      const text = textOf(body.team[key] ?? null, LONGEST[key]);
+      if (text.code) return refused(text.code, key);
+      next.team[key] = text.value;
+    }
   }
   const kept = was ? list.map((p) => (p === was ? next : p)) : [...list, next];
   return { list: kept.filter((p) => p !== next || FIELDS.some((k) => p[k] !== null)) };
