@@ -42,8 +42,12 @@ The one routine. A Local Routine runs this every day; the server says what today
        - winget missing or the install fails: "I couldn't install Git here. Get it from git-scm.com/download/win, then quit Claude and open it again." No second try, no other way of installing.
        - Any other reply: install nothing, print "Okay. The Chief of Staff can't run without Git."
        - `asked` is `due`: no question, install nothing, report "Chief of Staff: didn't run. It needs Git, and that isn't on this computer."
-     - `unavailable`: report "Chief of Staff: couldn't start its own session here. Open Command Center and click Run now.", and run nothing in this session.
-     - Any launcher output other than exactly `started` or `busy`, with `no-git` as the one exception, including empty output (when the launcher prints nothing because it found no Node), counts as `unavailable`, with the same line and nothing run in this session.
+     - `company`: report "Chief of Staff: your company's Claude settings block this. Ask IT to allow the BuildPartner.ai plugin.", and run nothing in this session.
+     - `settings`: report "Chief of Staff: Claude's settings on this computer can't be read. If your company manages them, ask IT to check them.", and run nothing in this session.
+     - `no-claude`: report "Chief of Staff: couldn't find Claude Code on this computer. Install it from https://code.claude.com/docs/en/setup, then try again.", and run nothing in this session.
+     - Empty output (the launcher prints nothing because it found no Node): report "Chief of Staff: couldn't find Node.js on this computer. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then try again.", and run nothing in this session.
+     - `unavailable`: report "Chief of Staff: couldn't start its own session here. Update Claude Code and restart your computer, then try again.", and run nothing in this session.
+     - Any launcher output other than exactly `started` or `busy`, with `no-git`, `company`, `settings`, `no-claude` and empty output as the exceptions, counts as `unavailable`, with the same line and nothing run in this session.
    - Never call `run_plan finish` for the Chief of Staff job unless it ran in this session, whatever the launcher answered. For a handed-off job the runner's own session reports it. This wins over step 4 and the Rules below.
 
 4. **Report each job** as soon as it finishes: `run_plan({ action: "finish", job: "<id>", summary: "<one line>" })`. Once per job. A failed job is reported too, with the error as its summary.
