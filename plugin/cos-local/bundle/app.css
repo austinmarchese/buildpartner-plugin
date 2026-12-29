@@ -8651,6 +8651,11 @@
       flex-shrink: 0;
     }
   }
+  .max-sm\:basis-full {
+    @media (width < 40rem) {
+      flex-basis: 100%;
+    }
+  }
   .max-sm\:grid-cols-1 {
     @media (width < 40rem) {
       grid-template-columns: repeat(1, minmax(0, 1fr));
@@ -8679,6 +8684,11 @@
   .max-sm\:items-stretch {
     @media (width < 40rem) {
       align-items: stretch;
+    }
+  }
+  .max-sm\:justify-end {
+    @media (width < 40rem) {
+      justify-content: flex-end;
     }
   }
   .max-sm\:gap-0 {
@@ -14322,6 +14332,40 @@ body {
       .rest .btn {
         flex: 1 1 100%;
         min-height: 44px;
+      }
+    }
+    .rw .drop {
+      flex: none;
+      margin-left: 8px;
+      min-width: 36px;
+      text-align: right;
+    }
+    @media (max-width:900px) {
+      .rw:has(>.drop) .tt {
+        flex-basis: calc(100% - 36px);
+      }
+      .rw:has(>.drop)>:is(.btn,.menu,.work) {
+        flex: 1 1 calc(100% - 112px);
+        min-width: 0;
+        max-width: none;
+      }
+      .rw>.menu {
+        margin-left: 36px;
+      }
+      .rw>.menu>.btn {
+        width: 100%;
+        margin-left: 0;
+      }
+      .rw:has(>.drop)>.lnk:not(.drop) {
+        flex: 1 0 calc(100% - 36px);
+        margin-left: 36px;
+        text-align: left;
+      }
+      .three .rw:has(>.drop)>:is(.menu,.work,.lnk:not(.drop)) {
+        margin-left: 0;
+      }
+      .rw .drop {
+        min-width: 44px;
       }
     }
   }

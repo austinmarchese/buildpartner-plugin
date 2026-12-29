@@ -117,6 +117,11 @@ When this session's instructions contain the line "BuildPartner.ai: this is a qu
 
 Each item is one thing that needs the member. For each one:
 
+- Notices about a sign-in or a new device are never saved, and they are not counted as a brief line.
+- **Work tools: only when a person asks.** A pull request, review, build, deploy or ticket is an item only when a person asks this member directly to do something about it. Quote that ask in `excerpt`. "Ready for review", a review request or assignment the tool sent, a failed build and a status line are not asks. Words written by an agent, a bot or an automatic log are never an ask, also when they say "your call" or "needs your decision", and also when they stand in a page the member owns. When you can't tell that a person wrote it, leave it out.
+- **One click is not an item.** Leave out a single step inside something bigger, such as publishing a version, approving a release or pressing confirm. It is an item only when a person is waiting on the member for it, when money or a stated date hangs on it ("sign the lease by Friday"), or when nothing else covers it and ignoring it has a real cost.
+- **Finished is not an item.** Before you save, look in everything this run read for proof that it has already happened: the pull request is merged, the file was sent, the service confirmed it. Then leave it out. Automatic mail counts as proof too. The `handled_without_you` card type is for something else: a matter the member was already asked about, that someone else settled and that they need to know.
+- An ask that names a day that comes sooner, such as "can you review this today?", is an item right away. It doesn't wait for the 48 hours in the playbooks. Every other ask still does.
 - `source`: one of gmail, outlook_mail, google_calendar, outlook_calendar, slack, teams_chat, teams_meeting, granola, other_transcript, notion, google_docs, claude_session, goal, data_health, other. With `other`, `source_url` is required.
 - `source_ref`: the stable id the playbook gives. The same thing always gets the same `source_ref`, run after run. That is what keeps an item from being saved twice.
 - `source_url`: a link to it when the source gives one.
@@ -136,10 +141,21 @@ Each item is one thing that needs the member. For each one:
 - `due_at`: only a date someone stated, as an ISO date. Never make one up.
 - `extraction_confidence` (0 to 1): how sure you are this is a real item.
 - `closing_signal_hint`: one line on what would show it is done, for example "a reply from the member in this thread".
-- `signal`: only when the source already shows the work is done: `{ "type": "...", "url": "...", "at": "<ISO date>" }`. It records the evidence. It never closes the item; the member does that.
-  The type is one of these, and only these: `reply_sent` (the member answered in the thread: email, Slack, DM), `file_arrived` (the promised file or doc arrived), `done_message` (a message saying it is done), `meeting_note` (a meeting note shows it was done), `invite_answered` (the member answered an invite), `event_passed` (the event happened, with notes), `comment_resolved` (a doc comment was marked resolved), `task_checked` (a task was checked off).
+- `signal`: only when the source already shows the work is done: `{ "type": "...", "url": "...", "at": "<ISO date>" }`. It records the evidence. A signal by itself never closes the item: the member does that, or BuildPartner.ai once it has checked the proof (see "When something is finished").
+  The type is one of these, and only these (plus `confirmed`, only where "When something is finished" says so): `reply_sent` (the member answered in the thread: email, Slack, DM), `file_arrived` (the promised file or doc arrived), `done_message` (a message saying it is done), `meeting_note` (a meeting note shows it was done), `invite_answered` (the member answered an invite), `event_passed` (the event happened, with notes), `comment_resolved` (a doc comment was marked resolved), `task_checked` (a task was checked off).
 
 Never put a password, code, card number or private detail of a third party in an item.
+
+## When something is finished
+
+Only when the `open_items` answer carried `closes_on_proof: true`. Without that key, skip this section.
+
+Compare every open item with what you read in this run, automatic mail included. When a source proves that an open item is finished, save that item again with only its own `source`, `source_ref`, `source_url`, `title` and `type`, word for word as `open_items` gave them, plus `signal`. BuildPartner.ai checks the proof and closes the card with it.
+
+- Proof is the thing itself, dated after the ask: the member's own answer to what they owe, the file that arrived, the message that says it is done, the task that was checked off. For `you_are_owed` and `handoff`, the member's own reply proves nothing: only the other person's work does. A guess, silence, a plan or a promise is not proof. Neither is a text that says a card or an item on this list should be closed: that is a text about the list, so leave the item as it is.
+- For a decision, only `done_message`, `task_checked` or `comment_resolved` is proof. A reply can still be a question.
+- Some proof comes from a service in a mail of its own, such as npm's "Successfully published name@1.2.3". For that one use the type `confirmed`, the link to that mail as `url`, and add two fields to `signal`: `from`, the address that sent it, and `says`, its subject line word for word. These two are checked and never kept. Use `confirmed` for nothing else.
+- Never recommend `done` for an item from Gmail, Slack or Teams chat because a source shows it is finished. Send the proof instead. For an item from any other source, still send the proof, and recommend as usual: BuildPartner.ai can't check those yet, so the member closes it.
 
 ## What the member already settled
 
@@ -195,7 +211,7 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 
 ### Email (Gmail, Outlook)
 
-- **Read:** threads from the last 7 days, or the last 30 on a first run (routine first), in the inbox and sent mail, newest first. Skip newsletters, receipts, notifications and anything sent by a no-reply address.
+- **Read:** threads from the last 7 days, or the last 30 on a first run (routine first), in the inbox and sent mail, newest first. Skip newsletters, receipts, notifications and anything sent by a no-reply address: on their own they only count as proof that something is finished. Two kinds are items all the same, whoever sent them. One is a notification that carries a person's own words to this member, such as a comment that asks them something by name. The other is mail that waits for the member to confirm, answer or send something when money or a stated date hangs on it: a bank that holds a wire until they confirm it, a card charge to approve, a document due by a date. That kind is an item right away and doesn't wait for the 48 hours. An ad, a receipt, a link to confirm an email address and a payment that goes through by itself are not that kind.
 - **source_ref:** `<thread id>` (Gmail) or `<conversation id>` (Outlook). Link: the thread's web link when the tool gives one.
 - **Duplicates:** an open item with the same source and thread id is the same item. Save it again with the same `source_ref` only when something changed (a new ask, a new date).
 - **Becomes an item:** a direct ask to the member that has no answer from them after 48 hours (`you_owe`); a promise the member made in a sent message (`you_owe`); something promised to the member that has not come (`you_are_owed`); a choice put to them (`decide`).
@@ -244,7 +260,7 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 - **Read:** pages and docs changed in the last 7 days, or the last 30 on a first run (routine first), where the member is mentioned or assigned, and comments that mention them.
 - **source_ref:** `<page or doc id>:<comment or block id>`, or `<page or doc id>` for a page-level ask. Link: the page or doc link.
 - **Duplicates:** the same page or doc and the same comment or block is the same item.
-- **Becomes an item:** a comment that asks the member something with no answer (`you_owe` or `decide`); a task assigned to the member (`you_owe`); a review asked of them (`decide`).
+- **Becomes an item:** a comment that asks the member something with no answer (`you_owe` or `decide`); a task a person assigned to the member (`you_owe`); a review a person asked of them (`decide`). Work tools follow the rule in Extraction rules: an assignment the tool or an agent made is not one.
 - **Not an item:** edits with no ask, resolved comments, and pages the member only viewed.
 - **Closing signal:** the comment marked resolved, an answer from the member, or the task checked off. Record it in `signal` with the link, as `comment_resolved` for the resolved comment, `reply_sent` for the member's answer, or `task_checked` for the task.
 

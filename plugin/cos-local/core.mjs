@@ -1,5 +1,268 @@
 // Built from apps/web/lib/cos/local-core.ts by sync:cos-local-plugin. Do not edit.
 
+// lib/cos/own-host-local.ts
+var OWN_HOST = "";
+var BARE_HOST = /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i;
+function setOwnHost(host) {
+  const bare = typeof host === "string" ? host.replace(/^www\./i, "").replace(/\.+$/, "") : "";
+  OWN_HOST = BARE_HOST.test(bare) ? bare.toLowerCase() : "";
+}
+function ownHostSet() {
+  return OWN_HOST !== "";
+}
+
+// lib/cos/source-url.ts
+var FORBIDDEN = /[\\\u0000-\u001f\u007f-\u009f؜‎‏‪-‮⁦-⁩]/;
+var WHITESPACE = /\s/;
+var LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+function parseShape(raw) {
+  if (typeof raw !== "string") return null;
+  if (!/^https:\/\//i.test(raw)) return null;
+  if (FORBIDDEN.test(raw) || WHITESPACE.test(raw) || LONE_SURROGATE.test(raw)) return null;
+  let u;
+  try {
+    u = new URL(raw);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== "https:" || u.username !== "" || u.password !== "" || u.port !== "" || u.hostname === "") return null;
+  return u;
+}
+var SLACK_RESERVED = /* @__PURE__ */ new Set(["join", "files", "api", "hooks", "app"]);
+var OUTLOOK_HOSTS = /* @__PURE__ */ new Set(["outlook.office.com", "outlook.office365.com", "outlook.live.com", "outlook.cloud.microsoft"]);
+var TEAMS_HOSTS = /* @__PURE__ */ new Set([
+  "teams.microsoft.com",
+  "teams.cloud.microsoft",
+  "teams.live.com",
+  // #1609 T2: the government clouds, under the same paths.
+  "gov.teams.microsoft.us",
+  "dod.teams.microsoft.us"
+]);
+var TEAMS_PATHS = ["/l/message/", "/l/meetup-join/", "/l/channel/", "/l/meeting/", "/meet/", "/l/chat/"];
+var NOTION_HOSTS = /* @__PURE__ */ new Set(["notion.so", "www.notion.so", "notion.com", "www.notion.com"]);
+var starts = (path, prefixes) => prefixes.some((p) => path.startsWith(p));
+var outlook = (host, path, search, hash) => OUTLOOK_HOSTS.has(host) && starts(path, ["/mail/", "/owa/", "/calendar/"]) && !/compose/i.test(path) && !/compose/i.test(search) && !/compose/i.test(hash) && !starts(path, ["/book", "/owa/calendar/"]);
+function teamsSegments(path) {
+  let decoded2;
+  try {
+    decoded2 = decodeURIComponent(path);
+  } catch {
+    return null;
+  }
+  if (/[?#]/.test(decoded2)) return null;
+  const out = [];
+  for (const raw of decoded2.split("/")) {
+    const seg = raw.split(";")[0];
+    if (seg === "" || seg === ".") continue;
+    if (seg === "..") out.pop();
+    else out.push(seg);
+  }
+  return out;
+}
+function paramNames(part, isFragment) {
+  let text = part.replace(isFragment ? /^#/ : /^\?/, "");
+  if (isFragment && text.includes("?")) text = text.slice(text.indexOf("?") + 1);
+  return [...new URLSearchParams(text).keys()].map((k) => k.toLowerCase());
+}
+var teams = (host, path, search, hash) => {
+  if (!TEAMS_HOSTS.has(host) || !starts(path, TEAMS_PATHS)) return false;
+  const segs = teamsSegments(path);
+  if (segs === null) return false;
+  const canonical2 = `/${segs.join("/")}`;
+  if (!starts(canonical2, TEAMS_PATHS)) return false;
+  const lower = canonical2.toLowerCase();
+  if (lower === "/l/chat/0/0" || lower === "/l/meeting/new") return false;
+  if (segs.length >= 3 && segs[0] === "l" && segs[1] === "chat" && /^0+$/.test(segs[2])) return false;
+  if (segs.length >= 3 && segs[0] === "l" && segs[1] === "meeting" && segs[2].replace(/[.\u0000]+$/, "").toLowerCase() === "new") return false;
+  for (const n of [...paramNames(search, false), ...paramNames(hash, true)]) {
+    if (n === "message" || n === "users") return false;
+  }
+  return ![path, canonical2, search, hash].some((x) => /compose/i.test(x));
+};
+var slack = (host, path) => {
+  if (host === "app.slack.com") return path.startsWith("/client/");
+  const labels = host.split(".");
+  const ws = labels.length === 3 ? labels[0] : labels.length === 4 && labels[1] === "enterprise" ? labels[0] : null;
+  if (ws === null || labels[labels.length - 2] !== "slack" || labels[labels.length - 1] !== "com") return false;
+  return /^[a-z0-9-]+$/.test(ws) && !SLACK_RESERVED.has(ws) && starts(path, ["/archives/", "/docs/", "/files/"]);
+};
+var TABLE = {
+  gmail: (host, path) => host === "mail.google.com" && path.startsWith("/mail/"),
+  outlook_mail: outlook,
+  outlook_calendar: outlook,
+  google_calendar: (host, path) => host === "calendar.google.com" && path.startsWith("/calendar/") && !path.startsWith("/calendar/appointments/") || host === "www.google.com" && path === "/calendar/event",
+  slack,
+  teams_chat: teams,
+  teams_meeting: teams,
+  granola: (host, path) => host === "notes.granola.ai" && starts(path, ["/d/", "/t/"]),
+  notion: (host) => NOTION_HOSTS.has(host),
+  google_docs: (host, path) => host === "docs.google.com" && starts(path, ["/document/d/", "/spreadsheets/d/", "/presentation/d/"]) || host === "drive.google.com" && (starts(path, ["/file/d/", "/drive/folders/"]) || path === "/open"),
+  bp_suggestion: (host) => host === OWN_HOST || host === `www.${OWN_HOST}`
+};
+function namedHost(host) {
+  if (host.startsWith("[") || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
+  const labels = host.split(".");
+  return labels.length >= 2 && labels.every((l) => l.length > 0);
+}
+var isOther = (source) => source === "other" || source === "other_transcript";
+function isBuildPartnerUrl(raw) {
+  if (typeof raw !== "string") return false;
+  let host;
+  try {
+    host = new URL(raw).hostname.toLowerCase().replace(/\.+$/, "");
+  } catch {
+    return false;
+  }
+  return host === OWN_HOST || host.endsWith(`.${OWN_HOST}`);
+}
+function checkSourceUrl(source, raw) {
+  const u = parseShape(raw);
+  if (!u) return { ok: false };
+  const host = u.hostname.toLowerCase();
+  if (isOther(source)) {
+    if (namedHost(host)) return { ok: true, href: u.href };
+    return source === "other" ? { ok: false } : { ok: true, href: null };
+  }
+  const rule2 = Object.prototype.hasOwnProperty.call(TABLE, source) ? TABLE[source] : void 0;
+  return { ok: true, href: rule2 && rule2(host, u.pathname, u.search, u.hash) ? u.href : null };
+}
+
+// lib/cos/auto-close.ts
+var AUTO_CLOSE_STATES = ["proposed", "open", "in_progress", "handed_off", "done_claimed"];
+var AUTO_CLOSE_TYPES = ["you_owe", "you_are_owed", "handoff", "decide"];
+var DECIDE_EVIDENCE = ["done_message", "task_checked", "comment_resolved"];
+var THEIR_MOVE_TYPES = ["you_are_owed", "handoff"];
+var AUTO_CLOSE_CAP = 10;
+var AUTO_CLOSE_FUTURE_MS = 5 * 6e4;
+var REOPENED_REASON = "reopened";
+var AUTO_CLOSED_REASON = "auto_closed";
+var asRecord = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : null;
+var str = (v) => typeof v === "string" && v.length > 0 ? v : null;
+var no = (reason) => ({ ok: false, reason });
+function decoded(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch {
+    return null;
+  }
+}
+var segmentsOf = (path) => path.split("/").filter((x) => x !== "");
+function gmailThread(ref, u) {
+  if (!/^[A-Za-z0-9_-]{1,200}$/.test(ref)) return false;
+  const parts = segmentsOf(u.hash.replace(/^#/, ""));
+  return parts.length >= 2 && parts[parts.length - 1] === ref;
+}
+function slackThread(ref, u) {
+  const m = /^([A-Za-z0-9]{2,40}):(\d{1,12}\.\d{1,9})$/.exec(ref);
+  if (!m) return false;
+  const [, channel, ts] = m;
+  const parts = segmentsOf(u.pathname);
+  if (parts.length !== 3 || parts[0] !== "archives" || parts[1] !== channel) return false;
+  const p = /^p(\d+)$/.exec(parts[2]);
+  if (!p) return false;
+  if (p[1] === ts.replace(".", "")) return false;
+  return u.searchParams.get("thread_ts") === ts;
+}
+var WHOLE_CHAT_SUFFIXES = ["@thread.v2", "@unq.gbl.spaces"];
+function teamsThread(ref, u) {
+  const i = ref.lastIndexOf(":");
+  if (i <= 0) return false;
+  const chat = ref.slice(0, i), message = ref.slice(i + 1);
+  if (!/^\d{1,20}$/.test(message)) return false;
+  const parts = segmentsOf(u.pathname);
+  if (parts.length !== 4 || parts[0] !== "l" || parts[1] !== "message" || !/^\d{1,20}$/.test(parts[3])) return false;
+  if (decoded(parts[2]) !== chat || parts[3] === message) return false;
+  if (WHOLE_CHAT_SUFFIXES.some((x) => chat.endsWith(x))) return BigInt(parts[3]) > BigInt(message);
+  return u.searchParams.get("parentMessageId") === message;
+}
+var RECEIPT_TYPE = "confirmed";
+var RECEIPT_SERVICES = {
+  "npmjs.com": { done: /^\s*successfully published\s+((?:@[\w.-]+\/)?[\w.-]+)@(\d[\w.+-]*?)\s*\.?\s*$/i, task: /^\s*(?:please\s+)?(?:(?:run|approve)\s+)?(?:the\s+)?(?:npm\s+)?(?:publish|release)\b/i }
+};
+var mailDomain = (from) => /^(?:[^<>@]*<)?[^\s<>@"]+@([a-z0-9.-]+)>?$/i.exec(from.trim())?.[1].toLowerCase() ?? null;
+var TASK_WORDS = /* @__PURE__ */ new Set(["please", "run", "approve", "publish", "release", "npm", "plugin", "package", "version", "the", "of", "for", "to"]);
+function titleIsOnly(title, name, version) {
+  const parts = name.toLowerCase().split(/[@/._-]+/).filter(Boolean);
+  const own = (name.split("/").pop() ?? "").toLowerCase().split(/[._-]+/).filter(Boolean);
+  const words = [];
+  let versions = 0;
+  for (const raw of title.toLowerCase().split(/[\s@/]+/)) {
+    const w = raw.replace(/^["'(]+|[.,:;!?"')]+$/g, "");
+    if (!w) continue;
+    if (/^v?\d+\./.test(w)) {
+      if (w.replace(/^v/, "") !== version.toLowerCase()) return false;
+      versions++;
+    } else words.push(...w.split(/[._-]+/).filter(Boolean));
+  }
+  return versions === 1 && own.length > 0 && ` ${words.join(" ")} `.includes(` ${own.join(" ")} `) && words.every((w) => parts.includes(w) || TASK_WORDS.has(w));
+}
+function isServiceReceipt(title, signal, receipt) {
+  const sig = asRecord(signal), t = str(title);
+  if (!sig || sig.type !== RECEIPT_TYPE || !t || !receipt || typeof receipt.from !== "string" || typeof receipt.says !== "string") return false;
+  if (receipt.from.length > 200 || receipt.says.length > 200) return false;
+  const domain = mailDomain(receipt.from);
+  const service = domain && Object.prototype.hasOwnProperty.call(RECEIPT_SERVICES, domain) ? RECEIPT_SERVICES[domain] : null;
+  const said2 = service?.done.exec(receipt.says);
+  if (!service || !said2 || !service.task.test(t)) return false;
+  if (!["gmail", "outlook_mail"].some((s) => {
+    const kept = checkSourceUrl(s, sig.url);
+    return kept.ok && kept.href !== null;
+  })) return false;
+  return titleIsOnly(t, said2[1], said2[2]);
+}
+var THREADS = {
+  gmail: gmailThread,
+  slack: slackThread,
+  teams_chat: teamsThread
+};
+function sameThread(source, sourceRef, url) {
+  const src = str(source), ref = str(sourceRef);
+  if (!src || !ref || !Object.prototype.hasOwnProperty.call(THREADS, src)) return false;
+  const kept = checkSourceUrl(src, url);
+  if (!kept.ok || kept.href === null) return false;
+  let u;
+  try {
+    u = new URL(kept.href);
+  } catch {
+    return false;
+  }
+  return THREADS[src](ref, u);
+}
+function normalUrl(v) {
+  try {
+    return new URL(v.trim()).href;
+  } catch {
+    return v.trim();
+  }
+}
+function isOwnLink(sourceUrl, url) {
+  const stored = str(sourceUrl), link = str(url);
+  return stored !== null && link !== null && normalUrl(stored) === normalUrl(link);
+}
+function autoCloseCheck(existing, signal, now, closedToday, receipt) {
+  try {
+    const row = asRecord(existing), sig = asRecord(signal);
+    if (!row || !sig || !(now instanceof Date) || Number.isNaN(now.getTime())) return no("bad_input");
+    if (typeof row.state !== "string" || !AUTO_CLOSE_STATES.includes(row.state)) return no("state");
+    if (row.state_reason === REOPENED_REASON) return no("reopened");
+    if (typeof row.type !== "string" || !AUTO_CLOSE_TYPES.includes(row.type)) return no("type");
+    const byService = isServiceReceipt(row.title, sig, receipt);
+    if (!byService && row.type === "decide" && (typeof sig.type !== "string" || !DECIDE_EVIDENCE.includes(sig.type))) return no("type");
+    if (sig.type === RECEIPT_TYPE && !byService) return no("type");
+    if (THEIR_MOVE_TYPES.includes(row.type) && (sig.type === "reply_sent" || sig.type === "email_reply")) return no("type");
+    if (row.source !== "gmail" && isOwnLink(row.source_url, sig.url)) return no("self");
+    if (!sameThread(row.source, row.source_ref, sig.url) && !byService) return no("thread");
+    const at2 = typeof sig.at === "string" ? Date.parse(sig.at) : NaN;
+    const opened = typeof row.opened_at === "string" ? Date.parse(row.opened_at) : NaN;
+    if (Number.isNaN(at2) || Number.isNaN(opened) || at2 < opened) return no("evidence_stale");
+    if (at2 > now.getTime() + AUTO_CLOSE_FUTURE_MS) return no("evidence_future");
+    if (typeof closedToday !== "number" || !Number.isFinite(closedToday) || closedToday >= AUTO_CLOSE_CAP) return no("cap");
+    return { ok: true };
+  } catch {
+    return no("bad_input");
+  }
+}
+
 // lib/cos/card-types.ts
 var CARD_TYPES = [
   "decision",
@@ -71,29 +334,35 @@ function effectiveCardType(row, gateOk) {
 }
 
 // lib/cos/card-pure.ts
-var str = (v) => typeof v === "string" ? v : null;
+var str2 = (v) => typeof v === "string" ? v : null;
 var num = (v) => v === null || v === void 0 || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null;
+function proofOf(row, sig) {
+  if (row.state !== "verified" || row.state_reason !== AUTO_CLOSED_REASON || !sig || typeof sig.url !== "string" || !/^https:\/\//i.test(sig.url)) return null;
+  return { type: str2(sig.type) ?? "", url: sig.url, at: str2(sig.at) };
+}
 function cardFields(row, excerpt, scores = true) {
   const sig = row.signal && typeof row.signal === "object" && !Array.isArray(row.signal) ? row.signal : null;
+  const proof = proofOf(row, sig);
   return {
+    ...proof ? { proof } : {},
     id: String(row.id),
-    title: str(row.title) ?? "",
+    title: str2(row.title) ?? "",
     excerpt,
-    source: str(row.source) ?? "",
-    source_url: str(row.source_url),
-    type: str(row.type) ?? "",
-    owner_guess: str(row.owner_guess),
+    source: str2(row.source) ?? "",
+    source_url: str2(row.source_url),
+    type: str2(row.type) ?? "",
+    owner_guess: str2(row.owner_guess),
     owner_confidence: num(row.owner_confidence),
-    due_at: str(row.due_at),
+    due_at: str2(row.due_at),
     score: scores ? num(row.score) : null,
-    score_reason: scores ? str(row.score_reason) : null,
-    state: str(row.state) ?? "",
-    opened_at: str(row.opened_at) ?? "",
-    last_verified_at: str(row.last_verified_at),
-    signal: sig ? { type: str(sig.type) ?? "", at: str(sig.at) } : null,
+    score_reason: scores ? str2(row.score_reason) : null,
+    state: str2(row.state) ?? "",
+    opened_at: str2(row.opened_at) ?? "",
+    last_verified_at: str2(row.last_verified_at),
+    signal: sig ? { type: str2(sig.type) ?? "", at: str2(sig.at) } : null,
     // Issue 1834: who the item is with and what closes it, as stored (both short text the upsert already checked).
-    counterpart: str(row.counterpart),
-    closing_signal_hint: str(row.closing_signal_hint)
+    counterpart: str2(row.counterpart),
+    closing_signal_hint: str2(row.closing_signal_hint)
   };
 }
 var SINCE_AHEAD_MS = 5 * 6e4;
@@ -103,9 +372,9 @@ function cardV2From(base, v2, open, now) {
   const gate = v2 ? contextGateOk(v2.extraction_confidence) : false;
   const card_type = effectiveCardType({ type: base.type, source: base.source, ...v2 ?? {} }, gate);
   const handledBy = gate ? open("handled_by") : null;
-  const handledAt = gate ? str(v2?.handled_at) : null;
+  const handledAt = gate ? str2(v2?.handled_at) : null;
   const handled = handledBy && handledAt ? { by: handledBy, at: handledAt } : null;
-  const sinceAt = gate ? str(v2?.since_at) : null;
+  const sinceAt = gate ? str2(v2?.since_at) : null;
   const who = gate ? open("since_who") : null;
   const text = gate ? open("since") : null;
   const written = time(handled ? handledAt : base.opened_at);
@@ -116,12 +385,12 @@ function cardV2From(base, v2, open, now) {
     card_type,
     choices: strings(v2?.choices),
     chosen,
-    recommendation: str(v2?.recommendation),
-    recommendation_why: str(v2?.recommendation_why),
+    recommendation: str2(v2?.recommendation),
+    recommendation_why: str2(v2?.recommendation_why),
     only_you: v2?.only_you === true,
     only_you_steps: strings(v2?.only_you_steps),
-    speaker: str(v2?.speaker),
-    goal_ref: str(v2?.goal_ref),
+    speaker: str2(v2?.speaker),
+    goal_ref: str2(v2?.goal_ref),
     stands: gate ? open("stands") : null,
     since,
     handled
@@ -199,6 +468,8 @@ var TRANSITIONS = Object.freeze([
   rule("proposed", "open", EXEC),
   rule("proposed", "dropped", EXEC, "reason"),
   rule("proposed", "expired", ["server"]),
+  // Directive 2862: proof closes a card the member has not touched yet. The server only, through the auto-close guards.
+  rule("proposed", "done_claimed", ["server"]),
   // #1783: a rule matched at save (server) or the member tapped Hide (exec); Show it, Undo or Remove rule brings it back (exec only).
   rule("proposed", "hidden", EXEC_SERVER),
   rule("hidden", "proposed", EXEC),
@@ -347,7 +618,7 @@ var settledSince = (now, sinceDays) => new Date(now.getTime() - (sinceDays ?? SE
 var NOT_FROM_A_RUN = ["manual", "bp_suggestion"];
 function settledAnswer(rows, now, sinceDays, used = 0) {
   const since = Date.parse(settledSince(now, sinceDays));
-  const settled = rows.map(asRecord).flatMap((r) => {
+  const settled = rows.map(asRecord2).flatMap((r) => {
     const at2 = typeof r.closed_at === "string" ? Date.parse(r.closed_at) : NaN;
     if (!SETTLED_STATES.includes(r.state) || typeof r.type !== "string" || !(at2 >= since)) return [];
     const outcome = r.state === "dropped" ? r.state_reason === NOT_USEFUL ? "not_useful" : "dropped" : r.state_reason === "auto_closed" ? "closed_by_itself" : "done";
@@ -370,24 +641,24 @@ function settledAnswer(rows, now, sinceDays, used = 0) {
   }
   return { settled: newest2, habits, note: SETTLED_NOTE };
 }
-var SAVE_CODES = { duplicate: "duplicate_in_batch", locked: "locked_after_accept", badText: "bad_text", goneOrClosed: "gone_or_closed", saveFailed: "save_failed" };
+var SAVE_CODES = { duplicate: "duplicate_in_batch", locked: "locked_after_accept", badText: "bad_text", goneOrClosed: "gone_or_closed", saveFailed: "save_failed", signInNotice: "sign_in_notice" };
 var EVIDENCE_FIELDS = ["signal", "closing_signal_hint"];
 var keyOf = (source, ref) => `${String(source)}\0${String(ref)}`;
 var echo = (v) => typeof v === "string" ? Array.from(v).slice(0, 300).join("") : null;
-var asRecord = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
+var asRecord2 = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : {};
 var CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
 var CONTROL_EXCERPT = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
-var LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
+var LONE_SURROGATE2 = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 function isBadCosText(v, long = false) {
-  return (long ? CONTROL_EXCERPT : CONTROL).test(v) || LONE_SURROGATE.test(v);
+  return (long ? CONTROL_EXCERPT : CONTROL).test(v) || LONE_SURROGATE2.test(v);
 }
 function hasBadText(input) {
-  const r = asRecord(input);
-  const bad2 = (v, excerpt) => typeof v === "string" && ((excerpt ? CONTROL_EXCERPT : CONTROL).test(v) || LONE_SURROGATE.test(v));
+  const r = asRecord2(input);
+  const bad2 = (v, excerpt) => typeof v === "string" && ((excerpt ? CONTROL_EXCERPT : CONTROL).test(v) || LONE_SURROGATE2.test(v));
   for (const [k, v] of Object.entries(r)) {
     if (k === "source_url") continue;
     if (k === "signal") {
-      if (Object.values(asRecord(v)).some((x) => bad2(x, false))) return true;
+      if (Object.values(asRecord2(v)).some((x) => bad2(x, false))) return true;
       continue;
     }
     if (bad2(v, k === "excerpt")) return true;
@@ -405,6 +676,12 @@ function normaliseItem(it) {
     if (out.score_reason === null) delete out.score_reason;
   }
   return out;
+}
+function splitReceipt(it) {
+  const r = asRecord2(it), sig = asRecord2(r.signal);
+  if (!Object.hasOwn(sig, "from") && !Object.hasOwn(sig, "says")) return { item: it, receipt: null };
+  const { from, says, ...signal } = sig;
+  return { item: { ...r, signal }, receipt: typeof from === "string" && typeof says === "string" ? { from, says } : null };
 }
 function payload(lines2) {
   const counts = { inserted: 0, updated: 0, unchanged: 0, rejected: 0 };
@@ -429,133 +706,6 @@ function applyPrefer(plan, input, sender, rules, storedType = null) {
   const merged = { ...locked, recommendation: hit.prefer_action, recommendation_why: PREFER_WHY };
   if (plan.kind === "none") return { kind: "ok", locked: merged, notes: {}, recommendation: true };
   return plan.kind === "ok" ? { ...plan, locked: merged, recommendation: true } : { ...plan, locked: merged };
-}
-
-// lib/cos/own-host-local.ts
-var OWN_HOST = "";
-var BARE_HOST = /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i;
-function setOwnHost(host) {
-  const bare = typeof host === "string" ? host.replace(/^www\./i, "").replace(/\.+$/, "") : "";
-  OWN_HOST = BARE_HOST.test(bare) ? bare.toLowerCase() : "";
-}
-function ownHostSet() {
-  return OWN_HOST !== "";
-}
-
-// lib/cos/source-url.ts
-var FORBIDDEN = /[\\\u0000-\u001f\u007f-\u009f؜‎‏‪-‮⁦-⁩]/;
-var WHITESPACE = /\s/;
-var LONE_SURROGATE2 = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
-function parseShape(raw) {
-  if (typeof raw !== "string") return null;
-  if (!/^https:\/\//i.test(raw)) return null;
-  if (FORBIDDEN.test(raw) || WHITESPACE.test(raw) || LONE_SURROGATE2.test(raw)) return null;
-  let u;
-  try {
-    u = new URL(raw);
-  } catch {
-    return null;
-  }
-  if (u.protocol !== "https:" || u.username !== "" || u.password !== "" || u.port !== "" || u.hostname === "") return null;
-  return u;
-}
-var SLACK_RESERVED = /* @__PURE__ */ new Set(["join", "files", "api", "hooks", "app"]);
-var OUTLOOK_HOSTS = /* @__PURE__ */ new Set(["outlook.office.com", "outlook.office365.com", "outlook.live.com", "outlook.cloud.microsoft"]);
-var TEAMS_HOSTS = /* @__PURE__ */ new Set([
-  "teams.microsoft.com",
-  "teams.cloud.microsoft",
-  "teams.live.com",
-  // #1609 T2: the government clouds, under the same paths.
-  "gov.teams.microsoft.us",
-  "dod.teams.microsoft.us"
-]);
-var TEAMS_PATHS = ["/l/message/", "/l/meetup-join/", "/l/channel/", "/l/meeting/", "/meet/", "/l/chat/"];
-var NOTION_HOSTS = /* @__PURE__ */ new Set(["notion.so", "www.notion.so", "notion.com", "www.notion.com"]);
-var starts = (path, prefixes) => prefixes.some((p) => path.startsWith(p));
-var outlook = (host, path, search, hash) => OUTLOOK_HOSTS.has(host) && starts(path, ["/mail/", "/owa/", "/calendar/"]) && !/compose/i.test(path) && !/compose/i.test(search) && !/compose/i.test(hash) && !starts(path, ["/book", "/owa/calendar/"]);
-function teamsSegments(path) {
-  let decoded2;
-  try {
-    decoded2 = decodeURIComponent(path);
-  } catch {
-    return null;
-  }
-  if (/[?#]/.test(decoded2)) return null;
-  const out = [];
-  for (const raw of decoded2.split("/")) {
-    const seg = raw.split(";")[0];
-    if (seg === "" || seg === ".") continue;
-    if (seg === "..") out.pop();
-    else out.push(seg);
-  }
-  return out;
-}
-function paramNames(part, isFragment) {
-  let text = part.replace(isFragment ? /^#/ : /^\?/, "");
-  if (isFragment && text.includes("?")) text = text.slice(text.indexOf("?") + 1);
-  return [...new URLSearchParams(text).keys()].map((k) => k.toLowerCase());
-}
-var teams = (host, path, search, hash) => {
-  if (!TEAMS_HOSTS.has(host) || !starts(path, TEAMS_PATHS)) return false;
-  const segs = teamsSegments(path);
-  if (segs === null) return false;
-  const canonical2 = `/${segs.join("/")}`;
-  if (!starts(canonical2, TEAMS_PATHS)) return false;
-  const lower = canonical2.toLowerCase();
-  if (lower === "/l/chat/0/0" || lower === "/l/meeting/new") return false;
-  if (segs.length >= 3 && segs[0] === "l" && segs[1] === "chat" && /^0+$/.test(segs[2])) return false;
-  if (segs.length >= 3 && segs[0] === "l" && segs[1] === "meeting" && segs[2].replace(/[.\u0000]+$/, "").toLowerCase() === "new") return false;
-  for (const n of [...paramNames(search, false), ...paramNames(hash, true)]) {
-    if (n === "message" || n === "users") return false;
-  }
-  return ![path, canonical2, search, hash].some((x) => /compose/i.test(x));
-};
-var slack = (host, path) => {
-  if (host === "app.slack.com") return path.startsWith("/client/");
-  const labels = host.split(".");
-  const ws = labels.length === 3 ? labels[0] : labels.length === 4 && labels[1] === "enterprise" ? labels[0] : null;
-  if (ws === null || labels[labels.length - 2] !== "slack" || labels[labels.length - 1] !== "com") return false;
-  return /^[a-z0-9-]+$/.test(ws) && !SLACK_RESERVED.has(ws) && starts(path, ["/archives/", "/docs/", "/files/"]);
-};
-var TABLE = {
-  gmail: (host, path) => host === "mail.google.com" && path.startsWith("/mail/"),
-  outlook_mail: outlook,
-  outlook_calendar: outlook,
-  google_calendar: (host, path) => host === "calendar.google.com" && path.startsWith("/calendar/") && !path.startsWith("/calendar/appointments/") || host === "www.google.com" && path === "/calendar/event",
-  slack,
-  teams_chat: teams,
-  teams_meeting: teams,
-  granola: (host, path) => host === "notes.granola.ai" && starts(path, ["/d/", "/t/"]),
-  notion: (host) => NOTION_HOSTS.has(host),
-  google_docs: (host, path) => host === "docs.google.com" && starts(path, ["/document/d/", "/spreadsheets/d/", "/presentation/d/"]) || host === "drive.google.com" && (starts(path, ["/file/d/", "/drive/folders/"]) || path === "/open"),
-  bp_suggestion: (host) => host === OWN_HOST || host === `www.${OWN_HOST}`
-};
-function namedHost(host) {
-  if (host.startsWith("[") || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return false;
-  const labels = host.split(".");
-  return labels.length >= 2 && labels.every((l) => l.length > 0);
-}
-var isOther = (source) => source === "other" || source === "other_transcript";
-function isBuildPartnerUrl(raw) {
-  if (typeof raw !== "string") return false;
-  let host;
-  try {
-    host = new URL(raw).hostname.toLowerCase().replace(/\.+$/, "");
-  } catch {
-    return false;
-  }
-  return host === OWN_HOST || host.endsWith(`.${OWN_HOST}`);
-}
-function checkSourceUrl(source, raw) {
-  const u = parseShape(raw);
-  if (!u) return { ok: false };
-  const host = u.hostname.toLowerCase();
-  if (isOther(source)) {
-    if (namedHost(host)) return { ok: true, href: u.href };
-    return source === "other" ? { ok: false } : { ok: true, href: null };
-  }
-  const rule2 = Object.prototype.hasOwnProperty.call(TABLE, source) ? TABLE[source] : void 0;
-  return { ok: true, href: rule2 && rule2(host, u.pathname, u.search, u.hash) ? u.href : null };
 }
 
 // lib/cos/upsert.ts
@@ -847,7 +997,7 @@ function laterUntil({ now, tz, days, date }) {
 }
 
 // lib/cos/local-writes.ts
-var str2 = (v) => typeof v === "string" ? v : null;
+var str3 = (v) => typeof v === "string" ? v : null;
 var isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var chars3 = (v) => Array.from(v).length;
 var DAY_MS = 864e5;
@@ -950,13 +1100,13 @@ var fail = (status, error, code) => ({ status, body: code ? { error, code } : { 
 var conflict = (code) => fail(409, CONFLICT_TEXT[code] ?? "This change can't be made right now. Refresh and try again.", code);
 var LOCAL_TEXT = { handled_by: "handled_by", stands: "stands", since_who: "since_who", since: "since_text" };
 function senderKeysOf(row) {
-  const sender = str2(row.sender)?.trim() ?? "";
+  const sender = str3(row.sender)?.trim() ?? "";
   return sender ? { has_sender: true, sender_label: sender } : { has_sender: false };
 }
 function cardOf(row, now) {
-  const base = cardFields(row, str2(row.excerpt));
-  const v2 = cardV2From(base, row, (f) => str2(row[LOCAL_TEXT[f]]), now);
-  return { ...base, ...v2, ...senderKeysOf(row), goal: null, handed_off_to: str2(row.handed_off_to), handed_off_to_ref: str2(row.handed_off_to_ref) };
+  const base = cardFields(row, str3(row.excerpt));
+  const v2 = cardV2From(base, row, (f) => str3(row[LOCAL_TEXT[f]]), now);
+  return { ...base, ...v2, ...senderKeysOf(row), goal: null, handed_off_to: str3(row.handed_off_to), handed_off_to_ref: str3(row.handed_off_to_ref) };
 }
 var replaceRow = (items, row) => items.map((r) => r.id === row.id ? row : r);
 var SEND_ACTIONS = /* @__PURE__ */ new Set(["send_request", "send_cancel", "send_claim", "send_candidates", "send_resolved", "send_channel", "send_confirm", "send_done", "send_failed", "mark_not_sent", "send_release"]);
@@ -1223,23 +1373,23 @@ var RULE_ERRORS = {
 var ruleFail = (code) => fail(RULE_ERRORS[code].status, RULE_ERRORS[code].text, code);
 var onlyKeys = (body, allowed) => Object.keys(body).every((k) => allowed.includes(k));
 var domainOf = (sender) => {
-  const s = str2(sender);
+  const s = str3(sender);
   const at2 = s ? s.lastIndexOf("@") : -1;
   return s && at2 > 0 ? s.slice(at2 + 1).trim().toLowerCase().replace(/\.+$/, "") || null : null;
 };
 var domainAllowed = (d) => !!d && d.includes(".") && !/\s|@/.test(d) && !FREE_MAIL_DOMAINS.has(d);
-var active = (r) => !str2(r.removed_at);
+var active = (r) => !str3(r.removed_at);
 var createdMs = (r) => typeof r.created_at === "string" ? Date.parse(r.created_at) : NaN;
 var matchOf = (r) => isObj(r.match) ? r.match : {};
 function ruleOut(r) {
   const m = matchOf(r);
   const scope = String(r.scope);
   const kind = scope === "domain" ? "domain" : scope === "channel" ? "channel" : scope === "just_this_one" ? "ref" : "email";
-  const label = str2(m.sender_key) ?? str2(m.domain) ?? str2(m.channel);
-  return { id: String(r.id), scope, match_kind: kind, label: scope === "just_this_one" ? null : label, created_at: String(r.created_at), undone_at: str2(r.removed_at), ...str2(r.prefer_action) ? { prefer_action: str2(r.prefer_action), prefer_card_type: str2(r.prefer_card_type) } : {} };
+  const label = str3(m.sender_key) ?? str3(m.domain) ?? str3(m.channel);
+  return { id: String(r.id), scope, match_kind: kind, label: scope === "just_this_one" ? null : label, created_at: String(r.created_at), undone_at: str3(r.removed_at), ...str3(r.prefer_action) ? { prefer_action: str3(r.prefer_action), prefer_card_type: str3(r.prefer_card_type) } : {} };
 }
 function ruleCovers(r, item) {
-  if (!active(r) || str2(r.prefer_action)) return false;
+  if (!active(r) || str3(r.prefer_action)) return false;
   const scope = String(r.scope);
   const m = matchOf(r);
   if (m.source !== item.source) return false;
@@ -1249,7 +1399,7 @@ function ruleCovers(r, item) {
   return false;
 }
 function withoutHidden(rows, rules) {
-  const live = rules.filter((r) => active(r) && !str2(r.prefer_action) && ["sender", "domain", "channel"].includes(String(r.scope)));
+  const live = rules.filter((r) => active(r) && !str3(r.prefer_action) && ["sender", "domain", "channel"].includes(String(r.scope)));
   if (!live.length) return rows;
   return rows.filter((it) => !(it && it.state === "proposed" && live.some((r) => ruleCovers(r, it))));
 }
@@ -1259,7 +1409,7 @@ var purgeAt = (hiddenAt) => {
 };
 function rulesResponse(items, rules, now) {
   const hiddenItems = awakeRows(items, now.getTime()).filter((r) => r && r.state === "hidden" && typeof r.id === "string");
-  const card = (r) => ({ ...cardOf(r, now), hidden_at: str2(r.hidden_at), hidden_rule_id: str2(r.hidden_rule_id), purge_at: purgeAt(r.hidden_at) });
+  const card = (r) => ({ ...cardOf(r, now), hidden_at: str3(r.hidden_at), hidden_rule_id: str3(r.hidden_rule_id), purge_at: purgeAt(r.hidden_at) });
   const hiddenAt = (r) => typeof r.hidden_at === "string" ? Date.parse(r.hidden_at) : 0;
   const since = now.getTime() - COS_HIDDEN_KEEP_DAYS * DAY_MS;
   const newest2 = (a, b) => createdMs(b) - createdMs(a);
@@ -1280,14 +1430,14 @@ function ruleRow(ctx, scope, match, extra = {}) {
 }
 var sameMatch = (a, b) => ["source", "sender_key", "domain", "channel"].every((k) => (a[k] ?? null) === (b[k] ?? null));
 function matchFor(item, scope) {
-  const source = str2(item.source) ?? "";
-  if (scope === "sender") return str2(item.sender) ? { match: { source, sender_key: str2(item.sender) } } : { code: "no_sender" };
+  const source = str3(item.source) ?? "";
+  if (scope === "sender") return str3(item.sender) ? { match: { source, sender_key: str3(item.sender) } } : { code: "no_sender" };
   if (scope === "domain") {
-    if (!str2(item.sender)) return { code: "no_sender" };
+    if (!str3(item.sender)) return { code: "no_sender" };
     const d = domainOf(item.sender);
     return d && domainAllowed(d) ? { match: { source, domain: d } } : { code: "domain_not_allowed" };
   }
-  if (scope === "channel") return str2(item.channel) ? { match: { source, channel: str2(item.channel) } } : { code: "no_sender" };
+  if (scope === "channel") return str3(item.channel) ? { match: { source, channel: str3(item.channel) } } : { code: "no_sender" };
   return { match: { source } };
 }
 function hideItem(ctx, item, rule2) {
@@ -1298,7 +1448,7 @@ function hide(ctx, item, scope) {
   if (item.state !== "proposed") return ruleFail("not_proposed");
   const m = matchFor(item, scope);
   if ("code" in m) return ruleFail(m.code);
-  const same2 = ctx.rules.find((r) => active(r) && r.scope === scope && !str2(r.prefer_action) && sameMatch(matchOf(r), m.match) && (scope !== "just_this_one" || r.item_id === String(item.id)));
+  const same2 = ctx.rules.find((r) => active(r) && r.scope === scope && !str3(r.prefer_action) && sameMatch(matchOf(r), m.match) && (scope !== "just_this_one" || r.item_id === String(item.id)));
   let rule2 = same2;
   const rules = [...ctx.rules];
   if (!rule2) {
@@ -1395,7 +1545,7 @@ function planRules(stored, body) {
 var TEAM_MAX = 50;
 var NAME_MAX = 80;
 var REACH_MAX = 120;
-var teamResponse = (people) => ({ people: people.map((p) => ({ id: String(p.id), name: String(p.name), reach: str2(p.reach) })) });
+var teamResponse = (people) => ({ people: people.map((p) => ({ id: String(p.id), name: String(p.name), reach: str3(p.reach) })) });
 function planTeam(ctx, body) {
   if (body.action === "remove") {
     const id = uuidOf(body.id);
@@ -1415,6 +1565,70 @@ function planTeam(ctx, body) {
   if (ctx.people.length >= TEAM_MAX) return fail(409, `Your team can have up to ${TEAM_MAX} people. Remove someone first.`, "team_full");
   const person = { id: ctx.uuid(), name: name.trim(), reach, added_at: ctx.now.toISOString() };
   return { status: 200, body: { person: { id: person.id, name: person.name, reach } }, people: [...ctx.people, person], teamEvent: { action: "team_added", id: String(person.id) } };
+}
+
+// lib/cos/sign-in-notice.ts
+var HIDE_SIGN_IN_NOTICES = false;
+var CLOSED_STATES = ["verified", "closed_unverified", "dropped", "expired"];
+var MAIL_SOURCES = ["gmail", "outlook_mail"];
+var NOUN = "(?:log[\\s-]?ins?|sign[\\s-]?ins?|logons?)";
+var ODD = "(?:new|recent|unusual|unknown|suspicious|unrecogni[sz]ed|unfamiliar)";
+var THING = "(?:device|browser|location|place|computer|laptop|phone|iphone|ipad|tablet|android|mac|macbook|windows|linux|chrome|safari|firefox|edge)";
+var ACCOUNT = "(?:your|my|the member'?s) (?:[\\w.'-]+ ){0,3}?(?:account|profile)";
+var NOTICES = [
+  // "New sign-in to your account", "new device login on your account", "unusual login activity detected"
+  new RegExp(`\\b${ODD} (?:device )?${NOUN}(?: (?:attempts?|activity|alert))? (?:(?:was |were )?(?:detected|noticed)\\b|(?:to|on|in|at|for|from) ${ACCOUNT}\\b)`),
+  // "sign-in from a new place", "login attempt from an iPhone", "sign-in from a device we don't recognize"
+  new RegExp(`\\b(?:${ODD}|noticed an?|detected an?) (?:device )?${NOUN}(?: attempts?)? from (?:an? |your )?(?:${ODD} )?${THING}\\b`),
+  new RegExp(`\\b${NOUN}(?: attempts?)? from (?:an? )?${ODD} ${THING}\\b`),
+  new RegExp(`\\b${NOUN}(?: attempts?)? from an? ${THING} (?:that )?(?:you|we) (?:do not|don't)\\b`),
+  // "A new device was used to sign in", "your ID was used to sign in to iCloud on a new iPhone"
+  new RegExp(`\\b(?:${ODD} device was used to (?:sign|log)[\\s-]?in|was used to (?:sign|log)[\\s-]?in to [\\w.' -]{1,30} (?:on|from) an? ${ODD} ${THING})\\b`),
+  // "You signed in from a new location", "a new device just logged in", "someone logged in to your account"
+  new RegExp(`\\b(?:you|someone|somebody|${ODD} device) (?:just |has |have )?(?:logged|signed)[\\s-]?(?:in|on)(?: to ${ACCOUNT}\\b| (?:from|on|with|using) (?:an? )?${ODD} ${THING}\\b| to your [\\w.'-]{1,30} from\\b)`),
+  new RegExp(`\\b${ODD} device (?:just )?(?:logged|signed)[\\s-]?in\\b`),
+  // "We noticed a new login to StreamBox, was it you?", "check that the login from an iPhone was yours", "a new sign-in, don't worry if this was you"
+  new RegExp(`\\b(?:noticed|detected|check that|confirm|verify)\\b[^.?!]{0,60}\\b${NOUN}\\b[^?!]{0,100}\\b(?:was (?:it |this |that )?you(?:rs)?|(?:it|this|that) was(?:n't| not)? you)\\b`),
+  // French, Spanish, Portuguese, German (accents are already gone)
+  /\bnouvelle connexion (?:a|sur) (?:votre|ton) compte\b/,
+  /\bnouvelle connexion (?:depuis|a partir d)[^.]{0,30}\b(?:appareil|navigateur)\b/,
+  /\binicio de sesion (?:[^.]{0,20})(?:dispositivo|navegador|en (?:tu|su) cuenta)\b/,
+  /\bnuevo (?:inicio de sesion|acceso) (?:a|en) (?:tu|su) cuenta\b/,
+  /\bnovo (?:login|acesso|inicio de sessao) (?:na|a|em) (?:sua |tua )?conta\b/,
+  /\bneue anmeldung (?:bei|in|an|von) (?:deinem|ihrem|einem neuen) (?:[\w-]+ )?(?:konto|account|gerat)\b/
+];
+var LEAD = `^["'\\u201c]?(?:(?:security|account|login|sign-in) (?:alert|notice): )?(?:was this you\\? )?(?:an? )?`;
+var TITLE_NOTICES = [
+  new RegExp(`${LEAD}${ODD} (?:device )?${NOUN}(?: attempts?)?(?: from (?!the )[\\w ,'-]{2,40})?["'\\u201d]?[.:!]?(?: (?:was (?:this|it) you\\b|if this\\b|review your (?:active|recent)\\b|check your (?:email|activity)\\b|secure your\\b).*)?$`),
+  new RegExp(`${LEAD}${ODD} ${NOUN}(?: attempts?)? to [\\w.' -]{1,30} from (?:an? |your )?(?:${ODD} )?${THING}\\w*(?: (?:on|for|in) [\\w .]{2,20})?$`),
+  new RegExp(`^[\\w.' -]{0,30}\\b${ODD} ${NOUN} activity$`),
+  /^did you (?:just )?(?:sign|log)[\s-]?in to [\w.' -]{1,30}\?$/
+];
+var EMPTY_TITLE = /^(?:[\w.'&-]+ ){0,3}(?:alerts?|notices?|notifications?|activity|warning)$/;
+var STAKES = /[$\u20ac\u00a3]|\b(?:wires?|wired|transfer(?:s|red)?|payees?|payments?|refunds?|sent|deleted|stolen|hacked|breach(?:ed)?|can you|could you|would you|needs? (?:an?|your|you)|approv(?:e|al)|sign off|asap|urgent|deadline|due|(?:by|before|until) (?:mon|tues|wednes|thurs|fri|satur|sun)day|(?:by|before|until) (?:today|tonight|tomorrow|noon|the end|end of|\d))\b/;
+var WORK_TITLE = /^(?:please )?(?:reply|respond|answer|tell|ask|send|fix|build|ship|give|decide|draft|write|update|set up|create|design|test|debug|migrate|add|remove|move|get|have|make|help|call|follow up|finish|plan|document|translate|schedule|explain|discuss|talk|email|log in|sign in|renew|pay)\b/;
+var OTHER_IN_TITLE = /\b(?:passwords?|passcode|recovery|charg(?:e|es|ed|ing)|payments?|lock(?:ed)?|certificates?|two-factor|two factor|2fa|invoices?|verification|expired|expir(?:es|ing)|again|reconnect)\b/;
+var OTHER_HAPPENED = /\b(?:passwords?|passcode|recovery (?:email|phone)(?: number)?|two-factor[\w ]{0,20}|2fa|payments?|invoices?|account|card) (?:was|were|is|has been|have been) (?:just )?(?:changed|reset|updated|added|removed|turned off|disabled|locked|charged|pending|made)\b|\bcharges? of\b|\bpayments? of\b/;
+var PERSON_ASKS = /\b(?:asks|asked|asking|wants? to know|wonders?|wondering|please tell me|let me know)\b/;
+var READ = 600;
+var norm = (v) => typeof v === "string" ? v.slice(0, READ).normalize("NFD").replace(new RegExp("\\p{M}", "gu"), "").toLowerCase().replace(/[\u2018\u2019\u02bc]/g, "'").replace(/\s+/g, " ").trim() : "";
+var any = (list, text) => list.some((re) => re.test(text));
+function isSignInNotice(item) {
+  if (!HIDE_SIGN_IN_NOTICES) return false;
+  if (!item || typeof item !== "object") return false;
+  if (typeof item.source === "string" && !MAIL_SOURCES.includes(item.source)) return false;
+  if (item.type === "data_health") return false;
+  const title = norm(item.title), quote = norm(item.excerpt);
+  if (WORK_TITLE.test(title) || OTHER_IN_TITLE.test(title) || PERSON_ASKS.test(title)) return false;
+  if (OTHER_HAPPENED.test(quote) || STAKES.test(title) || STAKES.test(quote) || / and /.test(title)) return false;
+  if (any(TITLE_NOTICES, title) || any(NOTICES, title)) return true;
+  return (!title || EMPTY_TITLE.test(title)) && any(NOTICES, quote) && !PERSON_ASKS.test(quote);
+}
+function hideSignInNotice(item) {
+  if (!HIDE_SIGN_IN_NOTICES) return false;
+  if (!item || typeof item !== "object") return false;
+  if (typeof item.state === "string" && (item.state === "hidden" || CLOSED_STATES.includes(item.state))) return false;
+  return isSignInNotice(item);
 }
 
 // lib/cos/card-v2.ts
@@ -1520,110 +1734,15 @@ function planCardV2(raw, base, now, seal, bad2) {
   return { kind: "ok", locked, notes, recommendation: has2("recommendation") };
 }
 
-// lib/cos/auto-close.ts
-var AUTO_CLOSE_STATES = ["open", "in_progress", "handed_off", "done_claimed"];
-var AUTO_CLOSE_TYPES = ["you_owe", "you_are_owed", "handoff"];
-var AUTO_CLOSE_CAP = 10;
-var AUTO_CLOSE_FUTURE_MS = 5 * 6e4;
-var REOPENED_REASON = "reopened";
-var AUTO_CLOSED_REASON = "auto_closed";
-var asRecord2 = (v) => v && typeof v === "object" && !Array.isArray(v) ? v : null;
-var str3 = (v) => typeof v === "string" && v.length > 0 ? v : null;
-var no = (reason) => ({ ok: false, reason });
-function decoded(s) {
-  try {
-    return decodeURIComponent(s);
-  } catch {
-    return null;
-  }
-}
-var segmentsOf = (path) => path.split("/").filter((x) => x !== "");
-function gmailThread(ref, u) {
-  if (!/^[A-Za-z0-9_-]{1,200}$/.test(ref)) return false;
-  const parts = segmentsOf(u.hash.replace(/^#/, ""));
-  return parts.length >= 2 && parts[parts.length - 1] === ref;
-}
-function slackThread(ref, u) {
-  const m = /^([A-Za-z0-9]{2,40}):(\d{1,12}\.\d{1,9})$/.exec(ref);
-  if (!m) return false;
-  const [, channel, ts] = m;
-  const parts = segmentsOf(u.pathname);
-  if (parts.length !== 3 || parts[0] !== "archives" || parts[1] !== channel) return false;
-  const p = /^p(\d+)$/.exec(parts[2]);
-  if (!p) return false;
-  if (p[1] === ts.replace(".", "")) return false;
-  return u.searchParams.get("thread_ts") === ts;
-}
-var WHOLE_CHAT_SUFFIXES = ["@thread.v2", "@unq.gbl.spaces"];
-function teamsThread(ref, u) {
-  const i = ref.lastIndexOf(":");
-  if (i <= 0) return false;
-  const chat = ref.slice(0, i), message = ref.slice(i + 1);
-  if (!/^\d{1,20}$/.test(message)) return false;
-  const parts = segmentsOf(u.pathname);
-  if (parts.length !== 4 || parts[0] !== "l" || parts[1] !== "message" || !/^\d{1,20}$/.test(parts[3])) return false;
-  if (decoded(parts[2]) !== chat || parts[3] === message) return false;
-  if (WHOLE_CHAT_SUFFIXES.some((x) => chat.endsWith(x))) return true;
-  return u.searchParams.get("parentMessageId") === message;
-}
-var THREADS = {
-  gmail: gmailThread,
-  slack: slackThread,
-  teams_chat: teamsThread
-};
-function sameThread(source, sourceRef, url) {
-  const src = str3(source), ref = str3(sourceRef);
-  if (!src || !ref || !Object.prototype.hasOwnProperty.call(THREADS, src)) return false;
-  const kept = checkSourceUrl(src, url);
-  if (!kept.ok || kept.href === null) return false;
-  let u;
-  try {
-    u = new URL(kept.href);
-  } catch {
-    return false;
-  }
-  return THREADS[src](ref, u);
-}
-function normalUrl(v) {
-  try {
-    return new URL(v.trim()).href;
-  } catch {
-    return v.trim();
-  }
-}
-function isOwnLink(sourceUrl, url) {
-  const stored = str3(sourceUrl), link = str3(url);
-  return stored !== null && link !== null && normalUrl(stored) === normalUrl(link);
-}
-function autoCloseCheck(existing, signal, now, closedToday) {
-  try {
-    const row = asRecord2(existing), sig = asRecord2(signal);
-    if (!row || !sig || !(now instanceof Date) || Number.isNaN(now.getTime())) return no("bad_input");
-    if (typeof row.state !== "string" || !AUTO_CLOSE_STATES.includes(row.state)) return no("state");
-    if (row.state_reason === REOPENED_REASON) return no("reopened");
-    if (typeof row.type !== "string" || !AUTO_CLOSE_TYPES.includes(row.type)) return no("type");
-    if (row.source !== "gmail" && isOwnLink(row.source_url, sig.url)) return no("self");
-    if (!sameThread(row.source, row.source_ref, sig.url)) return no("thread");
-    const at2 = typeof sig.at === "string" ? Date.parse(sig.at) : NaN;
-    const opened = typeof row.opened_at === "string" ? Date.parse(row.opened_at) : NaN;
-    if (Number.isNaN(at2) || Number.isNaN(opened) || at2 < opened) return no("evidence_stale");
-    if (at2 > now.getTime() + AUTO_CLOSE_FUTURE_MS) return no("evidence_future");
-    if (typeof closedToday !== "number" || !Number.isFinite(closedToday) || closedToday >= AUTO_CLOSE_CAP) return no("cap");
-    return { ok: true };
-  } catch {
-    return no("bad_input");
-  }
-}
-
 // lib/cos/sender-pure.ts
-var MAIL_SOURCES = ["gmail", "outlook_mail", "google_calendar", "outlook_calendar", "teams_meeting"];
+var MAIL_SOURCES2 = ["gmail", "outlook_mail", "google_calendar", "outlook_calendar", "teams_meeting"];
 var CHANNEL_SOURCES = ["slack", "teams_chat"];
 var EMAIL_RE = /^[^\s@<>,;"()[\]\\]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+$/;
 var SLACK_RE = /^[A-Z0-9]{2,30}$/;
 var TEAMS_RE = /^[A-Za-z0-9:._@-]{1,100}$/;
 function classifySender(source, raw) {
   if (typeof raw !== "string" || raw.length === 0) return null;
-  if (MAIL_SOURCES.includes(source)) {
+  if (MAIL_SOURCES2.includes(source)) {
     const v = raw.trim().toLowerCase();
     return EMAIL_RE.test(v) ? { kind: "email", value: v } : null;
   }
@@ -1720,7 +1839,7 @@ var covered = (row, rules) => row.state === "proposed" && withoutHidden([row], r
 function preferRulesOf(rules) {
   const out = [];
   for (const r of rules) {
-    const m = asRecord(r.match);
+    const m = asRecord2(r.match);
     if (!isActive(r) || r.scope !== "prefer" || typeof m.source !== "string" || typeof m.sender_key !== "string") continue;
     const c = classifySender(m.source, m.sender_key);
     const action = str4(r.prefer_action), type = str4(r.prefer_card_type);
@@ -1729,49 +1848,49 @@ function preferRulesOf(rules) {
   return out;
 }
 var scoreFields = (input) => {
-  const r = asRecord(input);
+  const r = asRecord2(input);
   if (typeof r.score !== "number") return {};
   return { score: r.score, score_reason: typeof r.score_reason === "string" ? r.score_reason : null };
 };
 function scoreDelta(existing, input) {
-  const r = asRecord(input);
+  const r = asRecord2(input);
   const out = {};
   if (typeof r.score === "number" && r.score !== existing.score) out.score = r.score;
   const reason = typeof r.score_reason === "string" ? r.score_reason : out.score !== void 0 ? null : void 0;
   if (reason !== void 0 && reason !== (existing.score_reason ?? null)) out.score_reason = reason;
   return out;
 }
-function writeAccepted(existing, input, ctx) {
+function writeAccepted(existing, input, ctx, receipt, closing) {
   const plan = planUpsert({ ...existing, state: "open" }, input, ctx.now, { skillScore: true });
   if (plan.kind === "reject") return { outcome: "rejected", code: plan.code };
   const changed3 = plan.kind === "update" ? plan.row : {};
   const allowed = Object.fromEntries(Object.entries(changed3).filter(([k]) => EVIDENCE_FIELDS.includes(k)));
-  const r = asRecord(input);
+  const r = asRecord2(input);
   const excerpt = plan.kind === "update" ? plan.excerpt : void 0;
   const locked = Object.keys(changed3).some((k) => !EVIDENCE_FIELDS.includes(k)) || r.type !== existing.type || excerpt !== void 0 && existing.excerpt !== excerpt;
   const lockCode = locked ? { code: SAVE_CODES.locked } : {};
   const score = scoreDelta(existing, input);
   if (isTerminal(String(existing.state)) || Object.keys(allowed).length === 0 && Object.keys(score).length === 0) return { outcome: "unchanged", ...lockCode };
   let row = { ...existing, ...allowed, ...score, updated_at: ctx.now.toISOString() };
-  if (allowed.signal !== void 0 && ctx.autoClose === true) row = autoClosed(row, existing, allowed.signal, ctx);
+  if (allowed.signal !== void 0 && ctx.autoClose === true) row = autoClosed(row, existing, allowed.signal, ctx, receipt, closing);
   return { outcome: "updated", ...lockCode, row };
 }
-function autoClosed(row, existing, signal, ctx) {
+function autoClosed(row, existing, signal, ctx, receipt, closing = 0) {
   const since = ctx.now.getTime() - DAY_MS3;
-  const closedToday = ctx.items.filter((x) => x.state_reason === AUTO_CLOSED_REASON && Date.parse(String(x.closed_at)) >= since).length;
-  if (!autoCloseCheck(existing, signal, ctx.now, closedToday).ok) return row;
+  const closedToday = ctx.items.filter((x) => x.state_reason === AUTO_CLOSED_REASON && Date.parse(String(x.closed_at)) >= since).length + closing;
+  if (!autoCloseCheck(existing, signal, ctx.now, closedToday, receipt).ok || !autoCloseCheck(row, signal, ctx.now, closedToday, receipt).ok) return row;
   const from = String(existing.state);
   const item = { ...row, state: from, signal };
   const one = from === "done_claimed" ? { ok: true, item } : applyTransition(item, { to: "done_claimed", actor: "server", reason: AUTO_CLOSED_REASON, now: ctx.now });
   const two = one.ok ? applyTransition(one.item, { to: "verified", actor: "server", reason: AUTO_CLOSED_REASON, now: ctx.now }) : one;
   return two.ok ? two.item : row;
 }
-function writeOne(existing, input, ctx) {
+function writeOne(existing, input, ctx, receipt, closing = 0) {
   if (existing && covered(existing, ctx.rules)) return { outcome: "unchanged", hid: true };
-  if (existing && existing.state !== "proposed") return writeAccepted(existing, input, ctx);
+  if (existing && existing.state !== "proposed") return writeAccepted(existing, input, ctx, receipt, closing);
   const plan = planUpsert(existing, input, ctx.now, { skillScore: true });
   if (plan.kind === "reject") return { outcome: "rejected", code: plan.code };
-  const r = asRecord(input);
+  const r = asRecord2(input);
   const iso = ctx.now.toISOString();
   if (plan.kind === "insert") {
     const source = String(plan.row.source), ref = String(plan.row.source_ref);
@@ -1790,7 +1909,7 @@ function writeOne(existing, input, ctx) {
   if (excerpt !== void 0 && existing?.excerpt !== excerpt) fields.excerpt = excerpt;
   if (existing) Object.assign(fields, scoreDelta(existing, input));
   if (Object.keys(fields).length === 0) return { outcome: "unchanged" };
-  return { outcome: "updated", row: { ...existing, ...fields, updated_at: iso } };
+  return { outcome: "updated", row: { ...existing, ...fields, updated_at: iso }, ...fields.signal !== void 0 ? { proof: fields.signal } : {} };
 }
 function writeV2(row, hidAtInsert, plan, state) {
   if (plan.kind === "none" || plan.kind === "unknown_card_type") return { row };
@@ -1815,8 +1934,11 @@ function localSaveItems(ctx, sent, now = ctx.now) {
   if (!ownHostSet()) return NO_OWN_HOST;
   const c = { ...ctx, now, items: awakeRows(ctx.items, now.getTime()) };
   const v2Raw = [];
-  const items = sent.map(normaliseItem).map((it) => {
-    const r = asRecord(it);
+  const receipts = [];
+  const items = sent.map(normaliseItem).map((sentItem) => {
+    const { item: it, receipt } = splitReceipt(sentItem);
+    receipts.push(receipt);
+    const r = asRecord2(it);
     const keys = COS_V2_FIELDS.filter((k) => Object.hasOwn(r, k));
     if (!keys.length) {
       v2Raw.push(null);
@@ -1832,7 +1954,7 @@ function localSaveItems(ctx, sent, now = ctx.now) {
     return out2;
   });
   const lines2 = items.map((it) => {
-    const r = asRecord(it);
+    const r = asRecord2(it);
     return { source: echo(r.source), source_ref: echo(r.source_ref), outcome: "rejected" };
   });
   const v2Plans = /* @__PURE__ */ new Map();
@@ -1843,12 +1965,16 @@ function localSaveItems(ctx, sent, now = ctx.now) {
       lines2[i].code = SAVE_CODES.badText;
       return;
     }
+    if (isSignInNotice(asRecord2(it))) {
+      lines2[i].code = SAVE_CODES.signInNotice;
+      return;
+    }
     const first = planUpsert(null, it, now, { skillScore: true });
     if (first.kind === "reject") {
       lines2[i].code = first.code;
       return;
     }
-    const r = asRecord(it);
+    const r = asRecord2(it);
     const plan = planCardV2(v2Raw[i], r, now, (plain) => plain, isBadCosText);
     if (plan.kind === "unknown_card_type") {
       lines2[i].code = "unknown_card_type";
@@ -1869,11 +1995,12 @@ function localSaveItems(ctx, sent, now = ctx.now) {
   const next = /* @__PURE__ */ new Map();
   const order = [];
   const stamp = /* @__PURE__ */ new Set();
+  const closing = () => [...next].filter(([k, x]) => x.state_reason === AUTO_CLOSED_REASON && byKey.get(k)?.state_reason !== AUTO_CLOSED_REASON).length;
   for (const i of todo) {
-    const r = asRecord(items[i]);
+    const r = asRecord2(items[i]);
     const k = keyOf(r.source, r.source_ref);
     const existing = byKey.get(k) ?? null;
-    const out2 = writeOne(existing, items[i], c);
+    const out2 = writeOne(existing, items[i], c, receipts[i], closing());
     lines2[i].outcome = out2.outcome;
     if (out2.code) lines2[i].code = out2.code;
     else delete lines2[i].code;
@@ -1894,6 +2021,7 @@ function localSaveItems(ctx, sent, now = ctx.now) {
       if (w.row && w.row !== base) row = w.row;
       else if (w.row && !row && base && base !== existing) row = w.row;
     }
+    if (row && existing && out2.proof !== void 0 && c.autoClose === true) row = autoClosed(row, existing, out2.proof, c, receipts[i], closing());
     if (row && row !== existing) {
       const withTime = { ...row, updated_at: row.updated_at ?? now.toISOString() };
       next.set(k, withTime);
@@ -1918,24 +2046,24 @@ function localReadCos(ctx, what, sinceDays, now = ctx.now) {
     const t = new Date(String(v)).getTime();
     return Number.isNaN(t) ? 0 : t;
   };
-  const live = (rows2) => withoutHidden(rows2, ctx.rules).filter((r) => typeof r.state === "string" && !isTerminal(r.state) && r.state !== "hidden");
+  const live = (rows2) => withoutHidden(rows2, ctx.rules).filter((r) => typeof r.state === "string" && !isTerminal(r.state) && r.state !== "hidden" && !hideSignInNotice(r));
   if (what === "open_items") {
     const sinceMs = typeof sinceDays === "number" ? now.getTime() - sinceDays * DAY_MS3 : null;
     const items = live(rows).filter((r) => sinceMs === null || time3(r.opened_at) >= sinceMs).sort((a, b) => time3(b.opened_at) - time3(a.opened_at)).slice(0, MAX_OPEN_ITEMS).map((r) => Object.fromEntries(OPEN_ITEM_FIELDS.map((f) => [f, r[f] ?? null])));
-    return answer({ items, note: OPEN_ITEMS_NOTE, card_v2: true });
+    return answer({ items, note: OPEN_ITEMS_NOTE, card_v2: true, ...ctx.autoClose === true ? { closes_on_proof: true } : {} });
   }
   if (what === "directory") return answer({ items: ctx.people.map((p) => ({ id: p.id, name: p.name, reach: p.reach ?? null })) });
   if (what === "rules") {
     return answer({
       items: ctx.rules.filter(isActive).map((r) => {
-        const m = asRecord(r.match);
+        const m = asRecord2(r.match);
         return { id: r.id, scope: r.scope, label: str4(m.sender_key) ?? str4(m.domain) ?? str4(m.channel), prefer_action: str4(r.prefer_action), prefer_card_type: str4(r.prefer_card_type) };
       })
     });
   }
   if (what === "decisions") {
     const items = live(rows).map((r) => ({ r, card: cardOf(r, now) })).filter((x) => x.card.card_type === "decision").map(({ r, card }) => ({ id: r.id, title: card.title, choices: card.choices, chosen: card.chosen, state: r.state }));
-    const runs = (ctx.runs ?? []).map(asRecord);
+    const runs = (ctx.runs ?? []).map(asRecord2);
     const daily = () => readSince(localReports(runs.filter((r) => r.quick !== true)), now);
     const since = ctx.quick ? { check_since: checkSince(localReports(runs), now) } : ctx.shorterReads ?? SHORTER_READS_ON ? { read_since: daily() } : {};
     return answer({ items, ...settledAnswer(rows, now, sinceDays, JSON.stringify(items).length), ...since });
@@ -2461,7 +2589,7 @@ function step2(ctx, change) {
   }
   if (badWords(c.card)) return refuse(NOT_NOW);
   const words = c.card;
-  const list = withoutHidden(what === "bring_back" ? ctx.items : awakeRows(ctx.items, ctx.now.getTime()), ctx.rules);
+  const list = withoutHidden(what === "bring_back" ? ctx.items : awakeRows(ctx.items, ctx.now.getTime()), ctx.rules).filter((r) => !hideSignInNotice(r));
   const found = findCard(list, words, what, ctx.shown === true);
   if (!("one" in found)) return refuse(say(words, { found }));
   const card = found.one;
@@ -2532,7 +2660,7 @@ function localItemsResponse(rows, nowMs, rules = [], tab = "needs_you", extra = 
   const tomorrowMs = at(tomorrow);
   const doneSinceMs = at(doneSince);
   const todayStartMs = at(todayStart);
-  const list = withoutHidden(awakeRows(rows, nowMs).filter((r) => r && typeof r === "object" && typeof r.id === "string"), rules);
+  const list = withoutHidden(awakeRows(rows, nowMs).filter((r) => r && typeof r === "object" && typeof r.id === "string"), rules).filter((r) => !hideSignInNotice(r));
   const state = (r) => str6(r.state) ?? "";
   const dueBeforeTomorrow = (r) => state(r) === "open" && at(r.due_at) < tomorrowMs;
   const inNeeds = (r) => state(r) === "proposed" || state(r) === "done_claimed" || dueBeforeTomorrow(r) || broughtBack(r);
