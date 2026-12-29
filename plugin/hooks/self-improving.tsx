@@ -772,11 +772,11 @@ async function hasCosRecord($: Dollar, sessionId: string): Promise<boolean> {
 }
 
 /**
- * A Chief of Staff tool: exactly cos_read or cos_save_items, bare or as mcp__<server>__<tool> on any server, split the
+ * A Chief of Staff tool that brings other people's words: exactly cos_read, cos_save_items or cos_card, bare or as mcp__<server>__<tool> on any server, split the
  * way cos-guard.mjs's mcpParts splits it (the tool part is everything after the first "__" past "mcp__").
  */
 function isCosToolName(name: string): boolean {
-  const cos = (t: string) => t === 'cos_read' || t === 'cos_save_items'
+  const cos = (t: string) => t === 'cos_read' || t === 'cos_save_items' || t === 'cos_card'
   if (cos(name)) return true
   if (!name.startsWith('mcp__')) return false
   const rest = name.slice(5)

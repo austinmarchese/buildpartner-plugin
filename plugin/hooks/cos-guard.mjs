@@ -16,7 +16,7 @@
 //     other work. When anything is already at the path, its content is left
 //     alone and only its mtime is touched. Nothing here ever removes, renames
 //     or rewrites a record (one exception, raiseRecord: kind "read" becomes
-//     "run"), and the folder is never pruned: at 20,000 records
+//     "run", and "card" either of them), and the folder is never pruned: at 20,000 records
 //     a session with no record can't start a run (CAP_REASON). Entries in the
 //     older ~/.buildpartner/cos-taint folder (the #1164 guard's) count the same
 //     way, in any shape, and nothing here writes there. If the record can't be
@@ -136,6 +136,10 @@
 // with cosPushVerdict's fixed sentence (a count and nothing else) or the fixed start sentence (spec 2276A),
 // for the run's owner and a session guarded after a run. A guest session is denied every push with GUEST_DENY_REASON.
 //
+// Send to Claude (directives 2861 and 2865): a session that reads one card with cos_card gets a record of kind "card" before the card comes back.
+// It isn't locked. It may read files, and every other call is put to the member (cardCall). cos_read makes it a "read" record, locked as ever; a
+// session forked from it gets the record without a kind that every fork gets, which is locked too.
+//
 // Exported for the tests: cosToolVerdict(toolName, toolInput) -> "allow" | "deny", and
 // cosPushVerdict(input) -> "allow" | "deny".
 
@@ -147,6 +151,11 @@ import { basename, dirname, isAbsolute, join, posix, resolve } from "node:path";
 
 /** Directive 2671 (slice G): the fixed reason of the one "ask". No text from the call is ever in it. */
 const ASK_REASON = "This session has read your Chief of Staff list. Check the changes below before you allow them.";
+/** Send to Claude: the fixed reasons a session on one card asks with. What it would do is Claude Code's own text, above or below this. */
+const CARD_ASK_REASON = "This session works on a card from your Chief of Staff. The card was written from other people's messages, so check this before you allow it.";
+const steersReason = (what) => `This touches ${what}, which every later Claude session or terminal follows. Allow it only if you asked for it.`;
+const secretReason = "This can read passwords or keys on your computer. Allow it only if you asked for it.";
+const CARD_MODE_REASON = "This session works on a card from your Chief of Staff, and in this permission mode it can't ask you first. Change the mode, then try again.";
 export const DENY_REASON = "This Claude session read your email and messages in a Chief of Staff run, so it can only read now. Start a new Claude session to keep working.";
 /** A denied call from the owner of the live run (Issue 1925, D3): the run goes on, so it says so. */
 export const RUN_DENY_REASON = "During a Chief of Staff run, this Claude session can only read your connected sources. This call isn't a read Chief of Staff knows, so it was refused. The run continues. To do other work, start a new Claude session.";
@@ -206,6 +215,8 @@ export const NO_NODE_REASON = "BuildPartner.ai's Chief of Staff check needs Node
 export const GUARD_FAIL_REASON = "BuildPartner.ai's Chief of Staff check couldn't run, so this Claude session is paused. In a terminal, run curl -fsSL https://buildpartner.ai/install.sh | bash, then start a new Claude session.";
 /** Issue 2124 (D4): the reason for any call that reaches the local Chief of Staff store, ~/.buildpartner/cos. */
 export const COS_LOCAL_REASON = "BuildPartner.ai keeps your Chief of Staff's private notes in a folder Claude can't open. Ask in the Chief of Staff window instead.";
+/** The reason of the "ask" for a search that starts above the local store and would go through it. */
+const COS_LOCAL_SEARCH_REASON = "This search covers the folder where your Chief of Staff keeps its private notes, so Claude could read them. Allow it only if that's OK with you.";
 /** Issue 2437 (S2b): with local mode on, the hosted Chief of Staff tools are refused and the local ones are used. */
 export const COS_LOCAL_TOOLS_REASON = "Your Chief of Staff keeps its list on this Mac. Use the local tools.";
 /** Issue 2460: the settings file exists but can't be read, so the hosted cos tools and every run_plan are refused. */
@@ -217,10 +228,15 @@ export const COS_LOCAL_SUMMARY_REASON = 'Your Chief of Staff keeps its list on t
 const LOCAL_SUMMARY = "Ran on this Mac.";
 /** Issue 1699: with local mode on, a hosted-shaped Chief of Staff tool is denied on every server but these two local ones. */
 const LOCAL_COS_SERVERS = new Set(["plugin_buildpartner_cos", "plugin_bp-dev_cos"]);
-/** Directive 2671 (slice G): cos_change on one of the two local servers, by its exact name: the only tool that is ever asked. */
+/** Directive 2671 (slice G): cos_change on one of the two local servers, by its exact name: the only tool a session that read the list is ever asked about. */
 const isLocalChange = (name) => {
   const p = typeof name === "string" ? mcpParts(name) : null;
   return !!p && LOCAL_COS_SERVERS.has(p.server) && p.tool === "cos_change";
+};
+/** Send to Claude: the two tools of the card a session was opened for, on the local servers only. */
+const isCardTool = (name) => {
+  const p = typeof name === "string" ? mcpParts(name) : null;
+  return !!p && LOCAL_COS_SERVERS.has(p.server) && (p.tool === "cos_card" || p.tool === "cos_card_done");
 };
 const LOCAL_HOSTED_TOOLS = new Set(["cos_read", "cos_save_items", "cos_save_brief"]);
 /** Issue 1699: the one deny line for a run_plan call whose only, job or keys are not fixed values in local mode. */
@@ -1111,7 +1127,7 @@ const anyRecord = () => [sessionsDir(), oldDir()].some((d) => {
  * it still counts, as long as it is there. With `cap`, a session with no record is refused once the
  * folder holds RECORD_CAP entries (P5). `extra` goes into a new record beside "since" (a fork's
  * record says "inherited": true, a start's kind "run", a cos_read's kind "read"); an existing one is never
- * rewritten, except that kind "run" raises a "read" record (raiseRecord). Returns "ok" or "cap"; throws
+ * rewritten, except that kind "run" raises a "read" record, and "run" and "read" a "card" one (raiseRecord). Returns "ok" or "cap"; throws
  * when there is no record afterwards, and when $HOME is not set, so the caller makes no marker.
  */
 function ensureRecord(sid, now = Date.now(), cap = true, extra = {}) {
@@ -1142,7 +1158,7 @@ function ensureRecord(sid, now = Date.now(), cap = true, extra = {}) {
       quietRemove(tmp);
     }
   }
-  if (extra.kind === "run") raiseRecord(sid);
+  if (extra.kind === "run" || extra.kind === "read") raiseRecord(sid, extra.kind);
   try {
     const t = new Date(now);
     lutimesSync(p, t, t);
@@ -1156,6 +1172,9 @@ function ensureRecord(sid, now = Date.now(), cap = true, extra = {}) {
 /** Slice G: whether a parsed record says the session only read the list: exactly since and kind "read", nothing beside them. */
 const onlyRead = (r) => r !== null && r.kind === "read" && typeof r.since === "string" && Object.keys(r).length === 2;
 
+/** Send to Claude: the same for a session that read one card and nothing else of the list. */
+const onlyCard = (r) => r !== null && r.kind === "card" && typeof r.since === "string" && Object.keys(r).length === 2;
+
 /** A record's "since" in the form this code writes, in milliseconds; NaN for anything else. */
 const sinceMs = (since) => (typeof since === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(since) ? Date.parse(since) : NaN);
 
@@ -1164,17 +1183,18 @@ const sinceMs = (since) => (typeof since === "string" && /^\d{4}-\d\d-\d\dT\d\d:
  * old or the new record. Any other record is left alone. Throws when it can't be read or replaced.
  * Directive 2687: the new "since" is the earliest time the old record stands for, its own "since" or its file
  * times, so a clock that was wrong when it was written can't make the computer's first record later.
+ * Send to Claude: a "card" record is raised the same way, to "read" by a cos_read and to "run" by a run.
  */
-function raiseRecord(sid) {
+function raiseRecord(sid, kind = "run") {
   // The times come before the read: another hook's raise in between must not hand this one the new file's times.
   const st = lstatSync(join(sessionsDir(), recordName(sid)));
   const r = readRecord(sid);
-  if (!onlyRead(r)) return;
+  if (!onlyCard(r) && !(onlyRead(r) && kind === "run")) return;
   const born = st.birthtimeMs > 0 && st.birthtimeMs !== st.ctimeMs ? st.birthtimeMs : NaN;
   r.since = new Date(Math.min(...[sinceMs(r.since), st.mtimeMs, born].filter(Number.isFinite))).toISOString();
   const tmp = tmpPath();
   try {
-    writeFileSync(tmp, JSON.stringify({ since: r.since, kind: "run" }), { flag: "wx", mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ since: r.since, kind }), { flag: "wx", mode: 0o600 });
     renameSync(tmp, join(sessionsDir(), recordName(sid)));
   } finally {
     quietRemove(tmp);
@@ -1329,6 +1349,7 @@ function readPath(input, cwd = process.cwd()) {
 }
 
 /** "start", "end" (the end Read), "finish" (run_plan finish for chief_of_staff), "read" (a cos_read call) or "" for one event. */
+// Send to Claude adds "card" (a cos_card call).
 export function markerAction(toolName, toolInput, cwd = process.cwd()) {
   try {
     if (toolName === "Read") {
@@ -1342,6 +1363,8 @@ export function markerAction(toolName, toolInput, cwd = process.cwd()) {
     // Any server: a cos_read from a name this guard doesn't list (the claude.ai add-link name, the old CLI
     // name) still gets its record, and cosToolVerdict then refuses that call. Exact tool part only.
     if (typeof toolName === "string" && (toolName === "cos_read" || mcpParts(toolName)?.tool === "cos_read")) return "read";
+    // The same for one card, which other people wrote too: its session asks before it does anything but read files.
+    if (typeof toolName === "string" && mcpParts(toolName)?.tool === "cos_card") return "card";
     if (typeof toolName === "string" && isBpTool(toolName) && /run_plan$/.test(toolName)) {
       const i = toolInput;
       if (i && typeof i === "object" && !Array.isArray(i) && i.action === "finish" && i.job === MARKER_RUN) return "finish";
@@ -1673,6 +1696,9 @@ function opensLocalStore(event, toolName, toolInput) {
       return r !== "" && (r === store || r.startsWith(store.endsWith("/") ? store : store + "/"));
     };
     const input = toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput) ? toolInput : {};
+    // Claude Code trims a path before it uses it, and the hook can get it untrimmed. A folder of spaces is the one the call is made in.
+    if (PATH_TOOLS.has(toolName) && [input.file_path, input.notebook_path].some((p) => typeof p === "string" && inside(p.trim()))) return true;
+    if (SEARCH_TOOLS.has(toolName) && typeof input.path === "string" && inside(input.path.trim() || cwd)) return true;
     if (PATH_TOOLS.has(toolName)) return inside(input.file_path) || inside(input.notebook_path);
     if (SEARCH_TOOLS.has(toolName)) {
       if (typeof input.pattern === "string" && ABSOLUTE_LOOKING.test(input.pattern) && inside(input.pattern)) return true;
@@ -1680,6 +1706,304 @@ function opensLocalStore(event, toolName, toolInput) {
     }
     if (SHELL_TOOLS.has(toolName)) return typeof input.command === "string" && STORE_TEXT.test(input.command);
     return stringsOf(toolInput).some((t) => STORE_TEXT.test(t));
+  } catch {
+    return true;
+  }
+}
+
+// ---------------------------------------------------------------------------------------------- searches that go through the local store
+
+// opensLocalStore refuses a call that names the store. A search that starts above it (the home folder) goes through it
+// without naming it, so that one is put to the member: asked and not refused, because an ordinary search of the home
+// folder is theirs to allow. Only where the store exists, and only for a call nothing else here refuses (main).
+// Grep and Glob are judged by their folder. A shell command is judged by its text, best effort like STORE_TEXT: a
+// script, a variable or a copy of a whole folder is not seen.
+
+/** The places the store has, as lists of folder names: where it is, where a link there leads, and a Mac's second name for both. */
+function storePlaces(cwd) {
+  const own = join(home(), ".buildpartner");
+  const at = [guardPath(join(own, "cos"), cwd), `${guardPath(own, cwd)}/cos`];
+  if (process.platform === "darwin") at.push(...at.map((p) => `/system/volumes/data${p}`));
+  return [...new Set(at)].map((p) => p.split("/").filter(Boolean));
+}
+
+/** Whether one folder name of an unquoted shell path can be `name`. A wildcard in front doesn't match a dot, as in sh and zsh. */
+function nameFits(part, name) {
+  if (part === name) return true;
+  if (!/[*?[\x7b]/.test(part) || (name.startsWith(".") && /^[*?[]/.test(part))) return false;
+  if (part.length > 40) return true;
+  const re = part.replace(/\*+/g, "*").replace(/\[!/g, "[^").replace(/[.+^$|()\\](?![^[]*\])/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".").replace(/\{/g, "(?:").replace(/\}/g, ")").replace(/,/g, "|");
+  try {
+    return new RegExp(`^${re}$`).test(name);
+  } catch {
+    // An open bracket with no end is no wildcard to a shell either.
+    return false;
+  }
+}
+
+/**
+ * Where a path is, seen from the store: { up: 0 } at the store or inside it, { up: n } n folders above it, null anywhere else.
+ * `dotted`: whether a folder that starts with a dot lies between. `at` is the store's own folder the path stands for.
+ */
+function fromStore(p, cwd, places, wild = false) {
+  const r = guardPath(p, cwd);
+  if (r === "") return null;
+  const parts = r.split("/").filter(Boolean);
+  for (const store of places) {
+    if (!parts.slice(0, store.length).every((part, i) => (wild ? nameFits(part, store[i]) : part === store[i]))) continue;
+    const rest = store.slice(parts.length);
+    return { up: rest.length, dotted: rest.some((n) => n.startsWith(".")), at: `/${store.slice(0, parts.length).join("/")}` };
+  }
+  return null;
+}
+
+/** The folder a Grep or a Glob starts in. A Glob's pattern moves it by its part before the first wildcard, unless it is a "not" pattern. */
+function searchFolder(toolName, input, cwd) {
+  const from = typeof input.path === "string" && input.path.trim() !== "" ? input.path.trim() : cwd;
+  const pattern = toolName === "Glob" && typeof input.pattern === "string" ? input.pattern.trim() : "";
+  const fixed = pattern.startsWith("!") ? "" : pattern.slice(0, /[*?[\x7b\\]|$/.exec(pattern).index).replace(/[^/]*$/, "");
+  return fixed === "" ? from : ABSOLUTE_LOOKING.test(fixed) ? fixed : `${from}/${fixed}`;
+}
+
+/** The text of a here-document is data, not commands (a commit message, a file that is written). */
+const HEREDOC = /(?<!<)<<-?[ \t]*["'\\]?([A-Za-z_]\w*)["']?([^\n]*)\n(?:[\s\S]*?\n)?[ \t]*\1[ \t]*(?=\n|\)|$)/g;
+
+/** Where the $( ) that opens at `i` ends, or the backticks do: the index of the last character. */
+function runEnd(cmd, i) {
+  if (cmd[i] === "`") {
+    const to = cmd.indexOf("`", i + 1);
+    return to < 0 ? cmd.length : to;
+  }
+  let open = 0;
+  for (let k = i + 1; k < cmd.length; k++) {
+    if (cmd[k] === "(") open++;
+    else if (cmd[k] === ")" && --open === 0) return k;
+  }
+  return cmd.length;
+}
+
+/**
+ * A shell command as a flat list: words { t, wild, redir } and operators { op }. Quotes, backslashes, comments and here-documents are
+ * taken off; `wild` is an unquoted wildcard, `redir` a file of < or >. What a $( ) or backticks run comes after the command it is in.
+ */
+function shellParts(text, depth = 0) {
+  const cmd = depth === 0 ? text.replace(HEREDOC, " $2\n") : text;
+  const out = [];
+  let inner = [];
+  let w = null;
+  let redir = false;
+  const word = () => (w ??= { t: "", wild: false, redir });
+  const end = () => {
+    if (w) {
+      out.push(w);
+      redir = false;
+    }
+    w = null;
+  };
+  const op = (o) => {
+    end();
+    redir = false;
+    const run = inner;
+    inner = [];
+    for (const t of run) out.push({ op: "(" }, ...shellParts(t, depth + 1), { op: ")" });
+    out.push({ op: o });
+  };
+  /** Takes the $( ) or backticks at `i` into the word as they are written, and keeps what they run for later. */
+  const runs = (i) => {
+    const to = runEnd(cmd, i);
+    word().t += cmd.slice(i, to + 1);
+    if (depth < 8) inner.push(cmd.slice(cmd[i] === "`" ? i + 1 : i + 2, to));
+    return to;
+  };
+  const opens = (i) => cmd[i] === "`" || (cmd[i] === "$" && cmd[i + 1] === "(");
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (c === "\\") {
+      if (cmd[++i] !== "\n") word().t += cmd[i] ?? "";
+    } else if (c === "'") {
+      const to = cmd.indexOf("'", i + 1);
+      word().t += cmd.slice(i + 1, to < 0 ? undefined : to);
+      i = to < 0 ? cmd.length : to;
+    } else if (c === '"') {
+      word();
+      for (i++; i < cmd.length && cmd[i] !== '"'; i++) {
+        if (opens(i)) i = runs(i);
+        else word().t += cmd[i] === "\\" ? (cmd[++i] ?? "") : cmd[i];
+      }
+    } else if (opens(i)) {
+      i = runs(i);
+    } else if (c === "#" && !w) {
+      while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++;
+    } else if (c === "&" && (cmd[i + 1] === ">" || cmd[i - 1] === ">")) {
+      end();
+    } else if ((c === "&" || c === "|") && cmd[i + 1] === c) {
+      op(c + c);
+      i++;
+    } else if (/[\n;|&()]/.test(c)) {
+      op(c === "\n" || c === "&" ? ";" : c);
+    } else if (/\s/.test(c)) {
+      end();
+    } else if (c === "<" || c === ">") {
+      if (w && /^\d$/.test(w.t)) w = null;
+      end();
+      redir = true;
+    } else {
+      if (/[*?[\x7b]/.test(c) && !(c === "\x7b" && word().t.endsWith("$"))) word().wild = true;
+      word().t += c;
+    }
+  }
+  op(";");
+  return out;
+}
+
+const GREPS = new Set(["grep", "egrep", "fgrep", "zgrep", "ggrep"]);
+const FINDS = new Set(["find", "gfind", "bfs"]);
+/** The searches that take a pattern first, and read a pipe when they get no folder. */
+const PIPED = new Set(["rg", "ag", "ack", "ugrep"]);
+const SEARCHES = new Set([...GREPS, ...FINDS, ...PIPED, "fd", "fdfind", "tree", "ls"]);
+/** What can stand in front of a command. After one, the command is the first search named. */
+const IN_FRONT = new Set(["sudo", "doas", "env", "command", "builtin", "time", "nohup", "nice", "timeout", "exec", "stdbuf", "xargs", "caffeinate", "watch", "if", "then", "else", "do", "while", "until", "!", "{"]);
+/** Options whose value is the next word, so that it isn't taken for the pattern or a folder. */
+const GREP_VALUE = /^(?:-[a-zA-Z0-9]*[ABCmefdD]|--(?:regexp|file|max-count|context|after-context|before-context|directories|include|exclude|exclude-dir))$/;
+const RG_VALUE = /^(?:-[a-zA-Z0-9.]*[ABCmefgtTdjMEr]|--(?:regexp|file|glob|iglob|type|type-not|type-add|type-clear|max-count|max-depth|maxdepth|max-filesize|max-columns|context|after-context|before-context|encoding|engine|replace|pre|pre-glob|ignore-file|threads|sort|sortr|color|colors))$/;
+const FD_VALUE = /^(?:-[a-zA-Z0-9]*[teEdSjc]|--(?:type|extension|exclude|max-depth|min-depth|exact-depth|size|threads|color|changed-within|changed-before|owner|ignore-file))$/;
+const TAKES_VALUE = {
+  ls: /^-I$/,
+  tree: /^(?:-[a-zA-Z]*[LPIoHT]|--(?:filelimit|timefmt|charset|sort|gitfile|infofile))$/,
+  fd: FD_VALUE,
+  fdfind: FD_VALUE,
+  rg: RG_VALUE,
+  ag: /^(?:-[a-zA-Z0-9]*[ABCGmpW]|--(?:after|before|context|depth|file-search-regex|ignore|ignore-dir|max-count|path-to-ignore|pager|width))$/,
+  ack: /^(?:-[a-zA-Z0-9]*[ABCmgt]|--(?:type|type-add|type-set|ignore-dir|ignore-file|max-count|pager|match|after-context|before-context|context))$/,
+  ugrep: /^(?:-[a-zA-Z0-9]*[ABCmefgtOMJ]|--(?:regexp|file|glob|iglob|include|exclude|exclude-dir|max-count|context|after-context|before-context))$/,
+};
+const GOES_DOWN = /^(?:-[A-Za-z0-9]*[rR][A-Za-z0-9]*|--recursive|--dereference-recursive|--directories=recurse|-d=?recurse)$/;
+/** What makes a search that skips dot folders look in them. One that skips them never gets to the store from above .buildpartner. */
+const HIDDEN = {
+  rg: (a) => a.some((t) => /^--hidden$|^-[A-Za-z]*\.$|(?:^|[/=])\.[^./]/.test(t)) || a.filter((t) => /^-[a-z]*u|^--unrestricted$/i.test(t)).join("").replace(/--unrestricted/g, "u").replace(/[^u]/g, "").length > 1,
+  ag: (a) => a.some((t) => /^(?:--hidden|--unrestricted|-[A-Za-z]*u[A-Za-z]*)$/.test(t)),
+  fd: (a) => a.some((t) => /^(?:--hidden|--unrestricted|-[A-Za-z0-9]*[Hu][A-Za-z0-9]*)$/.test(t)),
+  tree: (a) => a.some((t) => /^-[A-Za-z]*a[A-Za-z]*$/.test(t)),
+};
+HIDDEN.fdfind = HIDDEN.fd;
+
+/** The words that name the folders one search starts in, or null when it doesn't go down through folders. None named: the folder it runs in. */
+function searchWords(cmd, words, piped) {
+  const texts = words.map((w) => w.t);
+  const here = [{ t: ".", wild: false }];
+  if (FINDS.has(cmd)) {
+    let i = 0;
+    while (i < texts.length && /^-(?:[HLPEXdsx]+|O\d|f)$/.test(texts[i])) i++;
+    const stop = words.findIndex((w, k) => k >= i && /^[-(!]/.test(w.t));
+    const roots = words.slice(i, stop < 0 ? undefined : stop);
+    return roots.length ? roots : here;
+  }
+  if (GREPS.has(cmd) && !texts.some((t, i) => GOES_DOWN.test(t) || (t === "recurse" && /^(?:-[a-zA-Z]*d|--directories)$/.test(texts[i - 1] ?? "")))) return null;
+  if (cmd === "ls" && !texts.some((t) => /^-[A-Za-z0-9]*R/.test(t) || t === "--recursive")) return null;
+  const takes = TAKES_VALUE[cmd] ?? GREP_VALUE;
+  const named = [];
+  let given = cmd === "ls" || cmd === "tree";
+  let rest = false;
+  for (let i = 0; i < words.length; i++) {
+    const t = texts[i];
+    if (rest || !t.startsWith("-") || t === "-") named.push(words[i]);
+    else if (t === "--") rest = true;
+    // What fd runs on each file it finds comes last, and names no folder.
+    else if (/^fd/.test(cmd) && /^(?:-[a-zA-Z0-9]*[xX]|--exec|--exec-batch)$/.test(t)) break;
+    else {
+      if (!given && /^(?:-[a-zA-Z]*[ef]|--(?:regexp|file)(?:=.*)?|--files)$/.test(t) && !/^fd/.test(cmd)) given = true;
+      if (takes.test(t)) i++;
+    }
+  }
+  if (!given) named.shift();
+  if (named.length) return named;
+  return piped && PIPED.has(cmd) ? null : here;
+}
+
+/** Whether a shell command searches through the store, or gets to it by a wildcard or from a folder it goes to first. */
+function shellReachesStore(command, cwd, places) {
+  let from = [cwd];
+  const outer = [];
+  const homeward = (t) => t.replace(/^\$\{HOME\}/, "$HOME").replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|`pwd`)(?=\/|$)/, ".");
+  const seen = (w) => from.map((d) => fromStore(homeward(w.t), d, places, w.wild)).filter(Boolean);
+  /** The places a "cd X && ..." left when X isn't there: they count again where the && chain ends. */
+  let left = [];
+  const both = (a, b) => {
+    const all = [...new Set([...a, ...b])];
+    // At most four, or a long script would double them each time.
+    return all.length > 4 ? [all[0], ...all.slice(-3)] : all;
+  };
+  const judge = (all, piped, next, leaves) => {
+    if (all.length === 0) return false;
+    // Any word that is the store or lies in it, the value of an --option=value included.
+    if (all.some((w) => seen(w).some((s) => s.up === 0) || (/^-.*=./.test(w.t) && seen({ ...w, t: w.t.slice(w.t.indexOf("=") + 1) }).some((s) => s.up === 0)))) return true;
+    const words = all.filter((w) => !w.redir);
+    const base = (w) => w.t.replace(/^.*\//, "");
+    let i = 0;
+    while (i < words.length && /^[A-Za-z_]\w*=/.test(words[i].t)) i++;
+    if (i < words.length && IN_FRONT.has(base(words[i]))) i = words.findIndex((w, k) => k > i && (SEARCHES.has(base(w)) || /^(?:cd|pushd|eval|(?:ba|z|da|k)?sh)$/.test(base(w))));
+    if (i < 0 || i >= words.length) return false;
+    // "command -v find" only asks where find is.
+    if (words.slice(0, i).some((w, k) => base(w) === "command" && /^-[a-zA-Z]*[vV]/.test(words[k + 1].t))) return false;
+    const cmd = base(words[i]);
+    const rest = words.slice(i + 1);
+    if (cmd === "eval" || /^(?:ba|z|da|k)?sh$/.test(cmd)) {
+      const c = rest.findIndex((w) => /^-[a-z]*c$/.test(w.t));
+      const text = cmd === "eval" ? rest.map((w) => w.t).join(" ") : c >= 0 ? (rest[c + 1]?.t ?? "") : "";
+      return text !== "" && from.some((d) => shellReachesStore(text, d, places));
+    }
+    if (cmd === "cd" || cmd === "pushd") {
+      const to = rest.find((w) => !/^-./.test(w.t)) ?? { t: "~", wild: false };
+      const name = homeward(to.t).replace(/^\$HOME(?=\/|$)/, "~");
+      // "cd -", and a folder only the shell knows the name of: the one before still counts.
+      if (name === "-" || /[$`]/.test(name)) return false;
+      const there = from.map((d) => (to.wild && fromStore(name, d, places, true)?.at) || guardPath(name, d)).filter(Boolean);
+      // So it does when this one isn't there and what follows runs all the same.
+      if ((next === "||" && leaves) || there.every((d) => existsSync(d))) from = there;
+      else if (next === "&&") [left, from] = [both(left, from), there];
+      else from = both(from, there);
+      return false;
+    }
+    if (!SEARCHES.has(cmd)) return false;
+    const texts = rest.map((w) => w.t);
+    const roots = searchWords(cmd, rest, piped);
+    if (roots === null) return false;
+    const deep = texts.findIndex((t) => /^(?:-maxdepth|--maxdepth|--max-depth)(?:=\d+)?$/.test(t) || (cmd === "tree" && /^-[a-zA-Z]*L$/.test(t)));
+    const depth = deep < 0 ? Infinity : Number(texts[deep].split("=")[1] ?? texts[deep + 1]);
+    return roots.some((w) => seen(w).some((s) => !(depth <= s.up) && (!s.dotted || !HIDDEN[cmd] || HIDDEN[cmd](texts))));
+  };
+  let words = [];
+  let piped = false;
+  const parts = shellParts(command);
+  for (const [i, part] of parts.entries()) {
+    if (part.op === undefined) {
+      words.push(part);
+      continue;
+    }
+    if (judge(words, piped, part.op, /^(?:exit|return)$/.test(parts[i + 1]?.t ?? ""))) return true;
+    // The chain ends at a || or a ;, but not at the line break after a &&. A group has places of its own.
+    const ends = part.op === "||" || (part.op === ";" && !(words.length === 0 && /^(?:&&|\|\|?)$/.test(parts[i - 1]?.op ?? "")));
+    if (ends && left.length) [from, left] = [both(from, left), []];
+    words = [];
+    piped = part.op === "|";
+    if (part.op === "(") {
+      outer.push([from, left]);
+      left = [];
+    }
+    if (part.op === ")" && outer.length) [from, left] = outer.pop();
+  }
+  return false;
+}
+
+/** Whether this call is a search that would go through the local store without naming it. Never throws: one that can't be judged is asked. */
+function searchesLocalStore(event, toolName, toolInput) {
+  if ((!SEARCH_TOOLS.has(toolName) && toolName !== "Bash") || !there(join(home(), ".buildpartner", "cos"))) return false;
+  try {
+    const cwd = cwdOf(event);
+    const input = toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput) ? toolInput : {};
+    const places = storePlaces(cwd);
+    if (toolName === "Bash") return typeof input.command === "string" && shellReachesStore(input.command, cwd, places);
+    return fromStore(searchFolder(toolName, input, cwd), cwd, places) !== null;
   } catch {
     return true;
   }
@@ -1766,8 +2090,11 @@ function bindingVerdict(run, sid, tainted, b) {
 }
 
 /** Slice G: answer "ask", so Claude Code shows its question whatever its permission rules say. An answer that can't be written whole is a refusal. */
-function ask() {
-  const out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "ask", permissionDecisionReason: ASK_REASON } }) + "\n";
+function ask(reason = ASK_REASON) {
+  say({ permissionDecision: "ask", permissionDecisionReason: reason });
+}
+function say(answer) {
+  const out = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", ...answer } }) + "\n";
   try {
     if (writeSync(1, out) !== Buffer.byteLength(out)) block();
   } catch {
@@ -1784,6 +2111,130 @@ function askable(sid) {
   } catch {
     return false;
   }
+}
+
+/** Send to Claude: whether this session read one card and nothing else, so its calls go by cardCall and not by cosToolVerdict. */
+function cardOnly(sid) {
+  if (process.env.BP_COS_TAINT || process.env.BP_COS_RUN !== undefined) return false;
+  try {
+    return !there(join(oldDir(), recordName(sid))) && onlyCard(readRecord(sid));
+  } catch {
+    return false;
+  }
+}
+
+/** The reads a session on a card makes without a question. ToolSearch only loads a tool's schema. */
+const CARD_READS = new Set(["Read", "Glob", "Grep", "ToolSearch"]);
+/**
+ * The permission modes in which the real Claude Code was seen to put a hook's "ask" to the member, over any allow rule and for a subagent too, and to
+ * refuse the call where nobody can answer (claude -p): 2.1.337, the oldest a record is made under, and 2.1.358. A mode nobody has tried refuses.
+ */
+const ASKING_MODES = new Set(["default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions"]);
+/** What later sessions or terminals follow, by the names in a path or a command. Only the words of the question: every such call is asked anyway. */
+const EDGE = "(?![A-Za-z0-9_-])";
+const STEERS = [
+  [new RegExp(`(?:claude(?:\\.local)?|agents)\\.md${EDGE}`, "i"), "instructions Claude reads by itself (CLAUDE.md)"],
+  [new RegExp(`\\.mcp\\.json${EDGE}|\\bclaude\\s+mcp\\b`, "i"), "the tools Claude can use (.mcp.json)"],
+  [new RegExp(`\\.claude[/\\\\]+plugins${EDGE}|\\bclaude\\s+plugins?\\b`, "i"), "Claude's plugins"],
+  [new RegExp(`\\.claude[/\\\\]+hooks${EDGE}`, "i"), "Claude's hooks"],
+  [new RegExp(`\\.claude(?:\\.json)?${EDGE}|managed-settings|\\bclaude\\s+config\\b`, "i"), "Claude's own settings"],
+  [new RegExp(`\\.(?:zshrc|zshenv|zprofile|zlogin|zlogout|bashrc|bash_profile|bash_login|bash_logout|profile|kshrc|cshrc|tcshrc|envrc)${EDGE}|fish[/\\\\]+(?:config\\.fish|conf\\.d)|(?:microsoft\\.)?(?:powershell_)?profile\\.ps1`, "i"), "a file every terminal starts with"],
+];
+/** Where passwords and keys are kept. A read there is asked too. Our own folder holds the member's sign-in. */
+const SECRETS = new RegExp(`(?:^|[/\\\\])(?:\\.(?:ssh|aws|azure|gnupg|kube|docker|buildpartner|netrc|pgpass|npmrc|pypirc|git-credentials|claude\\.json|env[^/\\\\]*)|keychains|gcloud|gh)(?:[/\\\\]|$)|(?:^|[/\\\\])id_(?:rsa|dsa|ecdsa|ed25519)|\\.(?:pem|p12|pfx|key|env|jks|kdbx|keystore|ppk)(?:~|\\.(?:bak|old|orig))?$|(?:credentials?|secrets?)(?:\\.[a-z.]+)?$|(?:^|[/\\\\])\\.(?:npmrc|netrc|pgpass|pypirc|dev\\.vars)(?:\\.[^/\\\\]*)?$|\\.env\\.[^/\\\\]*$|\\.tfvars(?:\\.json)?$|service-?_?account[^/\\\\]*\\.json$|(?:^|[/\\\\])\\.git[/\\\\]config$|^/proc/`, "i");
+/** A path as a Mac compares it, whatever its case. The disk that holds a Mac's home folder has a second name, which is taken off. */
+const lowPath = (p, cwd) => guardPath(p, cwd).toLowerCase().replaceAll("\\", "/").replace(/^\/system\/volumes\/data(?=\/)/, "").replace(/\/+$/, "");
+/** Whether a path is in a part of the home folder that programs keep for themselves: anything there that starts with a dot, and Library. Sign-ins, histories and messages are there. */
+function homePrivate(named, cwd) {
+  const root = lowPath(named, cwd);
+  const h = lowPath(home(), cwd);
+  return /^\/(?:\.|library(?:\/|$))/.test(root.startsWith(`${h}/`) ? root.slice(h.length) : "");
+}
+/** Whether a search from here goes through places where keys and other cards are kept: the home folder or one that holds it, or a private part of it. */
+function searchesWide(named, cwd) {
+  const root = lowPath(named, cwd);
+  return !guardPath(named, cwd) || [home(), markerDir()].some((h) => `${lowPath(h, cwd)}/`.startsWith(`${root}/`)) || homePrivate(named, cwd);
+}
+/** A Glob pattern that can climb out of the folder it starts in. */
+const CLIMBS = /(?:^|[^\w.-])\.\.(?:[^\w.-]|$)|\{[^}]*[/\\~]|[{,]\.*[,}]|[?*+@!]\(/;
+/** The one shape of a Grep's glob that asks nothing: folders by name, then files by their ending ("src/**\/*.{ts,tsx}"). */
+const PLAIN_GLOB = /^(?:(?:[\w-]+|\*\*)\/)*[\w*-]*\.(?:(\w+)|\{(\w+(?:,\w+)*)\})$/;
+/** Endings (and ripgrep's names for types) of source and prose. A list of what is fine, because any other ending can hold a key: "*.local" finds .env.local, "*.json" finds credentials.json. */
+const SOURCE = new Set("ts tsx mts cts js jsx mjs cjs css scss less html htm vue svelte astro md mdx markdown py go rs rust java kt kotlin swift rb ruby php c h cc cpp hpp cs csharp".split(" "));
+const plainGlob = (g, prints) => {
+  const m = PLAIN_GLOB.exec(g);
+  return !!m && (m[1] ?? m[2]).split(",").every((end) => (prints ? SOURCE.has(end) : !SECRETS.test(`x.${end}`)));
+};
+/** Whether a Grep prints the lines it finds. The other two modes give names and counts. */
+const printsLines = (input) => ![undefined, null, "", "files_with_matches", "count"].includes(input.output_mode);
+/** How much of a folder is looked through for a file of keys. A bigger one is asked about. */
+const LOOK_MAX = 20000;
+const LOOK_MS = 1500;
+/** Whether a Grep could print lines of a file of keys somewhere under the folder it starts in. What a package brings (node_modules) is not looked at, and Claude Code leaves .git out itself. */
+function printsKeys(input, from, cwd) {
+  if (!printsLines(input) || input.glob) return false;
+  // ripgrep's "java" also takes *.properties, where passwords are kept.
+  if (input.type === "java") return true;
+  if (SOURCE.has(input.type)) return false;
+  const until = performance.now() + LOOK_MS;
+  const todo = [guardPath(from, cwd)];
+  // Left out of a search only when it starts above it. Its config can hold a sign-in.
+  if (/(?:^|[/\\])\.git$/i.test(todo[0])) return true;
+  let seen = 0;
+  for (let i = 0; i < todo.length; i++) {
+    let list;
+    try {
+      list = readdirSync(todo[i], { withFileTypes: true });
+    } catch (err) {
+      // A file, no such folder, or one that a search can't open either. Anything else is a folder this can't vouch for.
+      if (err?.code === "EACCES" || (i === 0 && (err?.code === "ENOTDIR" || err?.code === "ENOENT"))) continue;
+      return true;
+    }
+    seen += list.length;
+    if (seen > LOOK_MAX || performance.now() > until) return true;
+    for (const f of list) {
+      if (f.name === ".git" || f.name === "node_modules") continue;
+      if (SECRETS.test(f.name)) return true;
+      if (f.isDirectory()) todo.push(join(todo[i], f.name));
+    }
+  }
+  return false;
+}
+/** Where a Glob or a Grep starts. A Glob's own pattern can name a folder too: the part before its first wildcard, or all of it when it climbs. */
+function searchRoots(toolName, input, cwd) {
+  const from = typeof input.path === "string" && input.path !== "" ? input.path : cwd;
+  const pattern = toolName === "Glob" && typeof input.pattern === "string" ? input.pattern : "";
+  const fixed = pattern.slice(0, /[*?[\x7b]|$/.exec(pattern).index).replace(/[^/\\]*$/, "");
+  return [from, ...(fixed ? [/^(?:[/\\~]|[a-z]:)/i.test(fixed) ? fixed : `${from}/${fixed}`] : [])];
+}
+
+/** One call of a session on a card. Never returns "allow" for anything but the card's own two tools: a plain read goes on to Claude Code's own rules. */
+function cardCall(event, toolName, toolInput) {
+  if (typeof toolName !== "string" || !toolName) block(CHECK_FAIL_REASON);
+  if (isCardTool(toolName)) say({ permissionDecision: "allow" });
+  const input = toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput) ? { ...toolInput } : {};
+  const cwd = cwdOf(event);
+  // Claude Code trims a search's folder before it uses it, and the hook gets it untrimmed, so " ~" is the home folder.
+  for (const k of ["file_path", "notebook_path", "path", "glob"]) if (typeof input[k] === "string") input[k] = input[k].trim();
+  if (opensLocalStore(event, toolName, input)) block(COS_LOCAL_REASON);
+  let reason = CARD_ASK_REASON;
+  if (CARD_READS.has(toolName)) {
+    const given = [input.file_path, input.path, input.glob, toolName === "Glob" ? input.pattern : null].filter((p) => p !== undefined && p !== null && p !== "");
+    const odd = given.some((p) => typeof p !== "string");
+    // As it was named and as it is once links are followed.
+    const named = given.filter((p) => typeof p === "string");
+    const roots = SEARCH_TOOLS.has(toolName) ? searchRoots(toolName, input, cwd) : [];
+    const wide = roots.some((p) => searchesWide(p, cwd) || SECRETS.test(guardPath(p, cwd))) || (toolName === "Glob" && CLIMBS.test(String(input.pattern ?? ""))) || (toolName === "Grep" && ((!!input.glob && !plainGlob(String(input.glob), printsLines(input))) || printsKeys(input, roots[0], cwd)));
+    const own = toolName === "Read" && homePrivate(String(input.file_path ?? ""), cwd);
+    if (!odd && !wide && !own && !named.some((p) => SECRETS.test(p) || SECRETS.test(guardPath(p, cwd)))) return;
+    reason = secretReason;
+  } else {
+    const named = PATH_TOOLS.has(toolName) ? [input.file_path, input.notebook_path].filter((p) => typeof p === "string").flatMap((p) => [p, guardPath(p, cwd)]) : SHELL_TOOLS.has(toolName) ? [String(input.command ?? "")] : [];
+    const what = STEERS.find(([names]) => named.some((p) => names.test(p)))?.[1];
+    if (what) reason = steersReason(what);
+  }
+  if (!ASKING_MODES.has(event.permission_mode)) block(CARD_MODE_REASON);
+  ask(reason);
 }
 
 async function main() {
@@ -1885,6 +2336,8 @@ async function main() {
       let extra = {};
       const full = (listing(sessionsDir()) ?? []).length >= RECORD_CAP;
       if (process.env.BP_COS_RUN) extra = { kind: "run" };
+      // Send to Claude: a session on one card that reads the list is locked from here on, as any session that reads it.
+      else if (known.found && cardOnly(sid)) extra = { kind: "read" };
       else if (!known.found && !known.failed && !full && (there(checkedPath(sid)) || (await judgeLineage(sid, event.transcript_path, true)) === "untainted")) extra = { kind: "read" };
       got = ensureRecord(sid, Date.now(), true, extra);
     } catch {
@@ -1892,6 +2345,25 @@ async function main() {
     }
     if (got === "cap") block(CAP_REASON);
     if (got !== "ok") block(CHECK_FAIL_REASON);
+  }
+  if (act === "card") {
+    // As a cos_read: the record comes before the card does, and without one the call is refused. A run, a session that read more, and one that
+    // came from either keep the record they have, and are refused below. Only a session that came from nowhere guarded gets a card.
+    if (!sid) block(NOID_REASON);
+    if (process.env.BP_COS_TAINT || process.env.BP_COS_RUN !== undefined) block(DENY_REASON);
+    const known = lookUp(sid);
+    if (known.failed) block(CHECK_FAIL_REASON);
+    if (!known.found) {
+      if (!claudeNewEnough()) block(OLD_CLI_REASON);
+      let got;
+      try {
+        const from = there(checkedPath(sid)) ? "untainted" : await judgeLineage(sid, event.transcript_path, true);
+        got = from === "untainted" ? ensureRecord(sid, Date.now(), true, { kind: "card" }) : from;
+      } catch {
+        got = "fail";
+      }
+      if (got !== "ok") block({ cap: CAP_REASON, tainted: DENY_REASON, pending: PENDING_REASON, unjudgeable: UNJUDGEABLE_REASON, unwritable: CHECK_DIR_REASON }[got] ?? CHECK_FAIL_REASON);
+    }
   }
   if (act === "end" || act === "finish") {
     const run = liveRun(Date.now(), sid);
@@ -1930,7 +2402,11 @@ async function main() {
   }
   const runGuards = guardApplies(event, now, run);
   const guarded = runGuards || tainted || lookFailed || idless === "young" || pending || unjudgeable || unwritable;
+  // A search that would go through the local store is asked. Only here, so that it is never asked in place of a refusal.
+  if (!guarded && ok && searchesLocalStore(event, toolName, toolInput)) ask(COS_LOCAL_SEARCH_REASON);
   if (!guarded) return;
+  // Send to Claude: a session on one card. A run it is in, or was refused in, guards it as any other.
+  if (look.found && !lookFailed && !runGuards && cardOnly(sid)) return cardCall(event, toolName, toolInput);
   let verdict = ok ? cosToolVerdict(toolName, toolInput) : "deny";
   // Issue 2180: a guest read nothing and never gets the push exception, good sentence or not.
   if (verdict === "allow" && toolName === "PushNotification" && run && run.session && sid !== run.session && isGuardedGuest(run, sid, now)) verdict = "deny";
@@ -2044,6 +2520,8 @@ function cosActivity(o) {
     const n = b.name;
     const tool = mcpParts(n)?.tool;
     const input = b.input !== null && typeof b.input === "object" ? b.input : {};
+    // Send to Claude: a card is text other people wrote, so a session forked from one that read it is no new session either.
+    if (tool === "cos_card") return true;
     if (n === "cos_read" || n === "cos_save_items" || n === "cos_save_brief" || tool === "cos_read" || tool === "cos_save_items" || tool === "cos_save_brief") return true;
     if ((n === "run_plan" || tool === "run_plan") && input.job === "chief_of_staff") return true;
     if (n === "Read" && typeof input.file_path === "string") {

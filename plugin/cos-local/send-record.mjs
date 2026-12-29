@@ -15,10 +15,11 @@
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { BEATEN, KEEP_MS, PLACES_ON, SEC, cardRefusal, claimRefusal, inTakeTime, isId, isObject, placeRefusal, readAnswer, sameSend, stateOf, timeRefusal } from "./send-rules.mjs";
+import { BEATEN, HAND_PLACES, KEEP_MS, PLACES_ON, SEC, cardRefusal, claimRefusal, inTakeTime, isId, isObject, placeRefusal, readAnswer, sameSend, stateOf, timeRefusal } from "./send-rules.mjs";
 import { readItems, readTeam, storeDir } from "./store.mjs";
 
 const MAX_BYTES = 4096;
+const LINK_WAIT_MS = 10 * 60 * SEC;
 const MAX_SETTINGS_BYTES = 65_536;
 const MAX_LEDGER_BYTES = 4096;
 const TEMP_KEEP_MS = 24 * 60 * 60 * SEC;
@@ -206,7 +207,7 @@ function readLedger(sendId) {
 function readClaim(cardId, n) {
   const v = readSmall(path.join(recordsDir(), `${cardId}.${n}.json`), MAX_BYTES);
   if (v === null) return null; // pruned between the listing and now
-  if (v === "unreadable" || v.card_id !== cardId || !isId(v.send_id) || !isTime(v.at) || !["post", "draft"].includes(v.kind) || typeof v.message_sha !== "string" || placeRefusal(v, [v.place]) !== null) return "unreadable";
+  if (v === "unreadable" || v.card_id !== cardId || !isId(v.send_id) || !isTime(v.at) || !["post", "draft"].includes(v.kind) || typeof v.message_sha !== "string" || placeRefusal(v, [v.place], v.hand_send === true) !== null) return "unreadable";
   return v;
 }
 
@@ -216,6 +217,8 @@ const look = (claim, now) => stateOf(claim, { handed: readHanded(claim.send_id),
 function settle(claim, now) {
   const seen = look(claim, now);
   if (seen.todo === "void") makeOnce(`${claim.send_id}.handed`, { how: "void", at: now, code: "never_started" });
+  // A hand-off message's link comes a moment after the ledger's word, and what is written here first stays. So that link gets its time.
+  else if (seen.todo === "keep_sent" && claim.hand_send === true && now - claim.at < LINK_WAIT_MS) return seen;
   else if (seen.todo === "keep_sent") makeOnce(`${claim.send_id}.result`, { state: "sent", code: null, at: claim.at, ended_at: now, ts: null, link: null });
   else return seen;
   return look(claim, now);
@@ -282,10 +285,13 @@ function sendsOf(cardId, now, mine) {
  *
  * signedIn comes from the window's server, never from the page: the card and the Team list then live on buildpartner.ai, so this Mac can't
  * check them (the server checks the card against the list it just passed on). Every other rule is the same, and the claim keeps its mode.
+ *
+ * handSend, also from the server and never from the page: a hand-off message, for a member who has cos_hand_to_send. It may go to a chat or a
+ * thread too, or be a draft, and only takeForSend(input, { handSend: true }) can take it.
  */
-export function claim(input, { signedIn = false } = {}) {
+export function claim(input, { signedIn = false, handSend = false } = {}) {
   return guarded(() => {
-    const wrong = claimRefusal(input);
+    const wrong = claimRefusal(input, handSend === true);
     if (wrong) return refuse(wrong === "bad_request" ? 400 : 409, wrong);
     // A signed-in window left open from before "keep everything on this Mac" was turned on: its card was never checked here, so it may not post.
     if (signedIn && localOnly()) return refuse(409, "card_moved");
@@ -302,7 +308,7 @@ export function claim(input, { signedIn = false } = {}) {
 
     if (!makeOnce(`${input.send_id}.id`, { send_id: input.send_id, card_id: input.card_id, at: now })) return refuse(409, "already_claimed");
     const { send_id, card_id, kind, place, channel_id, channel_name, thread_ts, to_user_id, person_id, handoff, after, message_sha } = input;
-    const fact = { send_id, card_id, kind, place, channel_id, channel_name, thread_ts, to_user_id, person_id, handoff, after, message_sha, confirmed_at: new Date(input.confirmed_at).toISOString(), at: now, signed_in: signedIn };
+    const fact = { send_id, card_id, kind, place, channel_id, channel_name, thread_ts, to_user_id, person_id, handoff, after, message_sha, confirmed_at: new Date(input.confirmed_at).toISOString(), at: now, signed_in: signedIn, ...(handSend === true ? { hand_send: true } : {}) };
     for (let tries = 0; !makeOnce(`${card_id}.${card.next}.json`, fact); tries++) {
       // Another window took the number: look at the card again, with its claim there.
       card = sendsOf(card_id, now, send_id);
@@ -327,12 +333,12 @@ export function claim(input, { signedIn = false } = {}) {
  * It asks the card's other sends again: one marked as not sent may have turned out sent since the claim. The runner writes its ledger
  * before it takes another send, so by now that shows.
  */
-function takeable(input) {
-  const wrong = placeRefusal(input, PLACES_ON);
+function takeable(input, hand = false) {
+  const wrong = hand ? placeRefusal(input, HAND_PLACES, true) : placeRefusal(input, PLACES_ON);
   if (wrong === "place_off") return wrong;
   if (wrong || !isId(input.send_id)) return "no_claim";
   const found = claimOf(input.send_id);
-  if (!found || !sameSend(found, input) || !inTakeTime(found.at, Date.now())) return "no_claim";
+  if (!found || (found.hand_send === true) !== hand || !sameSend(found, input) || !inTakeTime(found.at, Date.now())) return "no_claim";
   // Claimed signed in, so without the card and Team checks. Once this Mac keeps everything local (or that can't be read), it doesn't go.
   if (found.signed_in !== false && localOnly()) return "no_claim";
   if (readHanded(found.send_id) !== null || readResult(found.send_id) !== null || readClosed(found.send_id) !== null || readLedger(found.send_id) !== null) return "no_claim";
@@ -355,9 +361,9 @@ const asGate = (fn) => {
  * SL7: the last gate before Slack. { send_id, kind, place, channel_id, thread_ts, to_user_id, message_sha } goes through once, and only
  * when it is exactly what was claimed, within a minute of the claim. Everything else, an error too, is { ok: false }.
  */
-export function takeForSend(input) {
+export function takeForSend(input, { handSend = false } = {}) {
   return asGate(() => {
-    const found = takeable(input);
+    const found = takeable(input, handSend === true);
     if (typeof found === "string") return found;
     if (!makeOnce(`${found.send_id}.handed`, { how: "forwarded", at: Date.now(), code: null })) return "no_claim";
     // The Mac may have slept in the write above, or the send may have been ended meanwhile.
@@ -379,6 +385,10 @@ export function takeInputOf(body) {
   const { send_id, channel_id, to_user_id, place = "channel", thread_ts = null } = body;
   return { send_id, kind: "post", place, channel_id, thread_ts, to_user_id, message_sha: createHash("sha256").update(body.message, "utf8").digest("hex") };
 }
+
+/** The same for a hand-off message, from the place the runner found and the text it was given. */
+export const handInputOf = (sendId, kind, { place, channel_id, thread_ts, to_user_id }, message) =>
+  ({ send_id: sendId, kind, place, channel_id: place === "dm" ? null : channel_id, thread_ts, to_user_id, message_sha: createHash("sha256").update(message, "utf8").digest("hex") });
 
 /** A4.1: claimMatches for the raw body of a POST /v1/send, as the window's server holds it. */
 export function claimMatchesBody(buf) {
@@ -422,7 +432,7 @@ const answerOf = (found, seen) => ok({ state: seen.state, code: seen.code, kind:
 
 /**
  * Call 2: { send_id, status, body } exactly as /runner/send answered (status 0 and body null for no answer), or the member's own
- * { status: 0, body: { code: "member_not_sent" | "draft_deleted" } }. The first certain answer is kept. Anything uncertain is written nowhere.
+ * { status: 0, body: { code: "member_not_sent" | "draft_deleted" | "draft_sent" } }. The first certain answer is kept. Anything uncertain is written nowhere.
  */
 export function result(input) {
   return guarded(() => {
@@ -434,8 +444,8 @@ export function result(input) {
     const answer = readAnswer(input.status, input.body, found);
     const keep = (state, code, more = {}) => makeOnce(`${id}.result`, { state, code, at: now, ended_at: now, ts: null, link: null, ...more });
 
-    if (answer.as === "sent" || answer.as === "drafted") keep(answer.as, null, answer.as === "sent" ? { ts: answer.ts } : { link: answer.link });
-    if (answer.as === "member_not_sent" || answer.as === "draft_deleted") {
+    if (answer.as === "sent" || answer.as === "drafted") keep(answer.as, null, answer.as === "sent" ? { ts: answer.ts, link: answer.link ?? null } : { link: answer.link });
+    if (answer.as === "member_not_sent" || answer.as === "draft_deleted" || answer.as === "draft_sent") {
       const seen = settle(found, now);
       if (answer.as === "member_not_sent" && seen.state === "still_posting") return refuse(409, "still_posting");
       if (seen.state === (answer.as === "member_not_sent" ? "unclear" : "drafted")) makeOnce(`${id}.closed`, { code: answer.as, at: now });
@@ -474,7 +484,8 @@ export function list() {
       if (sends.length === 0) continue;
       const shown = ({ found, seen }) => {
         const { state, code, kind, at, channel_name, link, handoff } = answerOf(found, seen).body;
-        return { send_id: found.send_id, kind, place: found.place, state, code, at, channel_name, link, handoff };
+        // A hand-off message says who it was for by their id, so a window opened later can still hand the card over.
+        return { send_id: found.send_id, kind, place: found.place, state, code, at, channel_name, link, handoff, ...(found.hand_send === true ? { person_id: found.person_id } : {}) };
       };
       const earlier = sends.slice(1).find((s) => s.seen.state !== "not_sent");
       records.push({ card_id: cardId, ...shown(sends[0]), ...(earlier ? { earlier: shown(earlier) } : {}) });
@@ -490,7 +501,7 @@ function endedAt(claimed, now) {
   if (state !== "sent" && state !== "not_sent") return null;
   const id = claimed.send_id;
   const [outcome, closed, handed] = [readResult(id), readClosed(id), readHanded(id)];
-  if (state === "not_sent" && isObject(closed)) return closed.at;
+  if (isObject(closed) && (state === "not_sent" || closed.code === "draft_sent")) return closed.at;
   if (isObject(outcome)) return outcome.ended_at;
   return outcome === null && isObject(handed) && handed.how === "void" ? handed.at : null;
 }

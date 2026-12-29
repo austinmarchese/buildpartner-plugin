@@ -86,7 +86,7 @@ try {
     }
   }
 
-  if (Test-Call '"tool_name"\s*:\s*"[^"]*(cos_read|cos_save_|bp_guard_canary)') { Stop-NoGit }
+  if (Test-Call '"tool_name"\s*:\s*"[^"]*(cos_read|cos_save_|cos_card|bp_guard_canary)') { Stop-NoGit }
   if (Test-Call 'cos-run\.json') { Stop-NoGit }
   if ($local) {
     if (Test-Call '"tool_name"\s*:\s*"[^"]*run_plan') { Stop-NoGit }

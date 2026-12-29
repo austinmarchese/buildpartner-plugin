@@ -9,6 +9,9 @@
 // With the flag cos_claude_changes on for this Mac (settings.json new_features, read at every list and call), it also lists cos_change (directive 2671),
 // which starts no run and no server: with the window closed, nothing is changed. Signed in, with local mode off, cos_change is the one tool there is,
 // while claude-changes-on.json in that folder says the flag is on (slice S); the open window then asks the member.
+// With cos_send_to_claude on, found the same way (send-to-claude-on.json signed in), it also lists cos_card (directives 2861 and 2865): the one card
+// the member sent to this session. It starts no run and no server either, and the window decides whether this process may read the card.
+// cos_card_done ends the work on that card: it closes it, or says where the session stopped.
 // The first call starts a run on the socket and the token it gets is reused for the life of the process (one session is one run). When stdin
 // closes, or it is told to stop, it ends that run, waiting at most 1 second.
 
@@ -19,7 +22,7 @@ import path, { join } from "node:path";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { COS_CHANGE_TOOL_DEF, COS_TOOL_DEFS } from "./cos-tool-defs.mjs";
+import { COS_CARD_DONE_TOOL_DEF, COS_CARD_TOOL_DEF, COS_CHANGE_TOOL_DEF, COS_TOOL_DEFS } from "./cos-tool-defs.mjs";
 
 const OFF_LINE = "Local mode is off.";
 const LONG_LINE = "Chief of Staff can't run on this Mac, because the path to your home folder is too long. Nothing was read or saved.";
@@ -38,7 +41,17 @@ const mendLine = (file) => {
 };
 const ROUTES = { cos_read: "/cos_read", cos_save_items: "/cos_save_items", cos_save_brief: "/cos_save_brief" };
 const CHANGE = "cos_change";
-const CHANGE_FLAG = "cos_claude_changes";
+const CARD = "cos_card";
+const CARD_DONE = "cos_card_done";
+/** Each flag, and the file a signed-in window leaves its answer in. */
+const FLAGS = { [CHANGE]: ["cos_claude_changes", "claude-changes-on.json"], [CARD]: ["cos_send_to_claude", "send-to-claude-on.json"], [CARD_DONE]: ["cos_send_to_claude", "send-to-claude-on.json"] };
+/** This process, for cos_card: the window binds the card to it. */
+const PROC = randomBytes(32).toString("hex");
+const PRESS_LINE = "Press Send to Claude on the card again.";
+const DONE_NOWHERE_LINE = "The card couldn't be closed from here, so nothing was changed. Tell the member what you did, and don't do any of it again.";
+const NO_WINDOW_LINE = `Your Chief of Staff window is closed. Type /buildpartner:cos to open it. ${PRESS_LINE}`;
+const DONE_CLOSED_LINE = "Your Chief of Staff window is closed, so the card is still In progress. Ask the member to type /buildpartner:cos to open it, then call this again.";
+const DONE_LOST_LINE = "Your Chief of Staff window stopped answering, so it isn't known whether the card was closed. Call this again with the same words.";
 const CLOSED_LINE = "Your Chief of Staff window is closed, so nothing was changed. Type /buildpartner:cos to open it, then ask again.";
 const OLDER_LINE = "Your Chief of Staff window is older than the plugin, so nothing was changed. Close it, type /buildpartner:cos to open it, then ask again.";
 const NEED_YOU_LINE = "Changes to your Chief of Staff need you there. Nothing was changed.";
@@ -115,14 +128,15 @@ function localModeOn() {
 /** Read once at start; it decides the tool list. The headless start reads it again just before it spawns. */
 const on = localModeOn() === "on";
 
-/** Whether cos_change is there: local mode on and its flag in new_features (true, or a list that names it). Anything unsure is off. */
-function changesOn() {
+/** Whether one of the tools in FLAGS is there: local mode on and its flag in new_features (true, or a list that names it). Anything unsure is off. */
+function toolOn(name) {
+  const [flag, note] = FLAGS[name];
   const mode = localModeOn();
-  if (!on && mode === "off") return signedInOn();
+  if (!on && mode === "off") return signedInOn(note);
   if (!on || mode !== "on") return false;
   try {
     const v = JSON.parse(fs.readFileSync(path.join(process.env.HOME || homedir(), ".buildpartner", "cos", "settings.json"), "utf8")).new_features;
-    return v === true || (Array.isArray(v) && v.includes(CHANGE_FLAG));
+    return v === true || (Array.isArray(v) && v.includes(flag));
   } catch {
     return false;
   }
@@ -130,10 +144,10 @@ function changesOn() {
 
 /** Signed in, only the website knows whether the flag is on. The window's server leaves its answer in the store folder (claude-asks.mjs); one that is
  *  missing, damaged, more than a week old or from the future is off. */
-function signedInOn() {
+function signedInOn(note) {
   let fd = null;
   try {
-    fd = fs.openSync(path.join(folder, "claude-changes-on.json"), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
+    fd = fs.openSync(path.join(folder, note), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
     const st = fs.fstatSync(fd);
     if (!st.isFile() || st.size > 1024) return false;
     const v = JSON.parse(fs.readFileSync(fd, "utf8"));
@@ -312,20 +326,52 @@ async function callChange(args) {
   return text(r.json.text, r.json.ok === false);
 }
 
+/** What the window's server goes by for the card this session has: this process, never anything Claude says. */
+const caller = () => {
+  const session = process.env.CLAUDE_CODE_SESSION_ID;
+  return { proc: PROC, pid: process.pid, ...(session ? { session } : {}), taint: !!process.env.BP_COS_TAINT, run: process.env.BP_COS_RUN !== undefined, local: on };
+};
+/** Send to Claude: one request, and no run. The window's server decides whether this process may read the card. */
+async function callCard(args) {
+  if (typeof args.id !== "string" || Object.keys(args).length !== 1) return text(PRESS_LINE, true);
+  const r = await sock("POST", "/cos_card", { id: args.id, ...caller() }, CALL_CAP_MS);
+  if (r.gone) return text(NO_WINDOW_LINE, true);
+  if (r.status === 404) return text(PRESS_LINE, true);
+  if (r.status !== 200 || !r.json || typeof r.json.text !== "string") return text(lineFor(r), true);
+  return text(r.json.text, r.json.ok === false);
+}
+
+/** The end of the work on that card. The answer can be lost after the card was closed, so that is said apart from "nothing happened". */
+async function callCardDone(args) {
+  // Who calls is this process's to say, so no such field is taken from Claude.
+  if (Object.keys(args).some((k) => !["id", "result", "says", "link", "follow_ups"].includes(k))) return text("Unknown field. Nothing was changed.", true);
+  const r = await sock("POST", "/cos_card_done", { ...args, ...caller() }, CALL_CAP_MS);
+  if (r.gone) return text(DONE_CLOSED_LINE, true);
+  if (r.slow || r.status >= 500) return text(DONE_LOST_LINE, true);
+  if (r.status === 404) return text(DONE_NOWHERE_LINE, true);
+  if (r.status !== 200 || !r.json || typeof r.json.text !== "string") return text(lineFor(r), true);
+  return text(r.json.text, r.json.ok === false);
+}
+
 // ------------------------------------------------------------------------------------------------------------------ MCP over stdio
 const send = (msg) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...msg }) + "\n");
 const fail = (id, code, message) => send({ id, error: { code, message } });
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const DEFS = on ? COS_TOOL_DEFS : [];
 
-/** Whether the last list Claude Code was given had cos_change in it. Null until it asks for one. */
+/** The tools with a flag, as the last list Claude Code was given had them. Null until it asks for one. */
+const EXTRA = [COS_CHANGE_TOOL_DEF, COS_CARD_TOOL_DEF, COS_CARD_DONE_TOOL_DEF];
+const extraNow = () => EXTRA.filter((d) => toolOn(d.name));
+const namesOf = (defs) => defs.map((d) => d.name).join();
 let listed = null;
 /** The window is often opened after the session that wants to change a card, and Claude Code asks for the list only once. So it is told when
- *  cos_change comes or goes: two small files are read, nothing leaves this computer, and it ends with the process. */
+ *  one of them comes or goes: a few small files are read, nothing leaves this computer, and it ends with the process. */
 const LOOK_MS = 2000;
 setInterval(() => {
-  if (listed === null || changesOn() === listed) return;
-  listed = !listed;
+  if (listed === null) return;
+  const now = namesOf(extraNow());
+  if (now === listed) return;
+  listed = now;
   send({ method: "notifications/tools/list_changed" });
 }, LOOK_MS).unref();
 
@@ -340,19 +386,20 @@ async function handle(msg) {
   if (method === "ping") return send({ id, result: {} });
   // A long list goes over the 50,000 characters Claude Code shows whole, unless the tool declares more (directive 2809).
   if (method === "tools/list") {
-    listed = changesOn();
-    return send({ id, result: { tools: [...DEFS, ...(listed ? [COS_CHANGE_TOOL_DEF] : [])].map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema, ...(d.name === "cos_read" ? { _meta: { "anthropic/maxResultSizeChars": 300_000 } } : {}) })) } });
+    const extra = extraNow();
+    listed = namesOf(extra);
+    return send({ id, result: { tools: [...DEFS, ...extra].map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema, ...(d.name === "cos_read" ? { _meta: { "anthropic/maxResultSizeChars": 300_000 } } : {}) })) } });
   }
   if (method === "tools/call") {
     if (!isObj(params) || typeof params.name !== "string") return fail(id, -32602, "A tool call needs a name.");
     const name = params.name;
-    const change = name === CHANGE && changesOn();
-    if (!change && !Object.hasOwn(ROUTES, name)) return fail(id, -32602, `Unknown tool: ${name}`);
-    if (!on && !change) return send({ id, result: text(OFF_LINE, true) });
+    const extra = Object.hasOwn(FLAGS, name) && toolOn(name);
+    if (!extra && !Object.hasOwn(ROUTES, name)) return fail(id, -32602, `Unknown tool: ${name}`);
+    if (!on && !extra) return send({ id, result: text(OFF_LINE, true) });
     const args = params.arguments === undefined ? {} : params.arguments;
     if (!isObj(args)) return send({ id, result: text("The arguments must be an object.", true) });
     if (tooLong) return send({ id, result: text(LONG_LINE, true) });
-    const call = change ? callChange(args) : callTool(name, args);
+    const call = !extra ? callTool(name, args) : name === CHANGE ? callChange(args) : name === CARD ? callCard(args) : callCardDone(args);
     out.add(call);
     try { return send({ id, result: await call }); } finally { out.delete(call); }
   }

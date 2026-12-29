@@ -5,6 +5,8 @@
 // The expected file is JSON { channel_id, message } (with optional mode "send") for a send run,
 // { mode: "lookup", to_handle } for a lookup run, { mode: "channels", query } for a channels run,
 // { mode: "chats" } for a list of the member's one-to-one chats, or { mode: "draft", chat_id, message } for one saved draft (issue 1877).
+// For a hand-off message: { mode: "reads", calls: [{ tool, inputs }] } while the place is looked for (each call once, and only tools that read),
+// and { mode: "deliver", kind, input } for the one post or draft the member confirmed.
 // Exit 0 allows the tool call; exit 2 blocks it.
 // Amendment 14 (S43): the matcher matches every tool. ToolSearch is always allowed and uses no slot.
 // Every other tool name is denied except the one approved call for the run's mode.
@@ -18,6 +20,10 @@ const LOOKUP_TOOL = "mcp__claude_ai_Slack__slack_search_users";
 const CHANNELS_TOOL = "mcp__claude_ai_Slack__slack_search_channels";
 const CHATS_TOOL = "mcp__claude_ai_Slack__slack_list_user_channels";
 const DRAFT_TOOL = "mcp__claude_ai_Slack__slack_send_message_draft";
+const MEMBERS_TOOL = "mcp__claude_ai_Slack__slack_list_channel_members";
+const SEARCH_TOOL = "mcp__claude_ai_Slack__slack_search_public_and_private";
+/** The only tools a run that looks for the place may use. None of them can write anything in Slack. */
+export const PLACE_READ_TOOLS = Object.freeze([CHATS_TOOL, SEARCH_TOOL, LOOKUP_TOOL, MEMBERS_TOOL]);
 const CHANNEL_ID_RE = /^C[A-Z0-9]{8,12}$/;
 /** A one-to-one chat. A group chat or a channel has another first letter. */
 export const CHAT_ID_RE = /^D[A-Z0-9]{8,12}$/;
@@ -69,6 +75,33 @@ export const chatsInputMatches = (input) => exactly(input, CHATS_INPUT);
 /** Issue 1877: the one input a draft run may save: this chat and this text to the byte, and no other key (a thread or a file would change where or what it is). */
 export const draftInputMatches = (input, chatId, message) => typeof chatId === "string" && typeof message === "string" && exactly(input, { channel_id: chatId, message });
 
+const sameValue = (a, b) => (Array.isArray(b) ? Array.isArray(a) && a.length === b.length && a.every((v, i) => v === b[i]) : a === b);
+const wholeInput = (input, wanted) => isInput(input) && Object.keys(input).length === Object.keys(wanted).length && Object.keys(wanted).every((key) => has(input, key) && sameValue(input[key], wanted[key]));
+/** Which approved read this call is, or -1. inputs: the same call in each form that Slack's connector may take. */
+export const readCallIndex = (calls, tool, input) => calls.findIndex((c) => c.tool === tool && PLACE_READ_TOOLS.includes(c.tool) && c.inputs.some((wanted) => wholeInput(input, wanted)));
+
+const PLACE_ID_RE = /^[CDGUW][A-Z0-9]{2,30}$/;
+const THREAD_TS_RE = /^\d{6,12}\.\d{6}$/;
+const deliverTool = (kind) => (kind === "post" ? SEND_TOOL : kind === "draft" ? DRAFT_TOOL : null);
+/** What a deliver run may be started with: one kind, one place, one text, and nothing beside them. */
+export function deliverExpectedOk(expected) {
+  if (!isInput(expected) || !onlyKeys(expected, ["mode", "kind", "input"]) || deliverTool(expected.kind) === null || !isInput(expected.input)) return false;
+  const { input } = expected;
+  if (!onlyKeys(input, ["channel_id", "message", "thread_ts"]) || typeof input.channel_id !== "string" || !PLACE_ID_RE.test(input.channel_id)) return false;
+  if (has(input, "thread_ts") && (typeof input.thread_ts !== "string" || !THREAD_TS_RE.test(input.thread_ts))) return false;
+  if (typeof input.message !== "string") return false;
+  // One mention at the start at most, and no other angle bracket: those are how Slack writes @channel and hidden links.
+  const body = input.message.replace(SEND_MENTION_RE, "");
+  return body.trim() !== "" && !/[<>]/.test(body);
+}
+/** The very call the member confirmed. A post may also say unfurl_app_links: false, which is what Slack does anyway. */
+export function deliverInputMatches(input, kind, wanted) {
+  if (!isInput(input)) return false;
+  if (kind !== "post" || input.unfurl_app_links !== false) return wholeInput(input, wanted);
+  const { unfurl_app_links: _same, ...rest } = input;
+  return wholeInput(rest, wanted);
+}
+
 function deny() {
   try {
     process.stderr.on("error", () => {});
@@ -80,10 +113,10 @@ function deny() {
 }
 
 /** S20: at most one allowed call per run. The marker sits next to the expected file and is created exclusively. */
-function claimSlot(expectedPath) {
+function claimSlot(expectedPath, slot = "") {
   let markerFd = -1;
   try {
-    markerFd = openSync(expectedPath + ".used", "wx", 0o600);
+    markerFd = openSync(expectedPath + ".used" + slot, "wx", 0o600);
   } catch {
     deny();
   }
@@ -112,6 +145,11 @@ function main() {
     if (!exactly(expected, { mode: "draft", chat_id: expected.chat_id, message: expected.message })) deny();
     if (typeof expected.chat_id !== "string" || !CHAT_ID_RE.test(expected.chat_id)) deny();
     if (typeof expected.message !== "string" || expected.message.trim() === "") deny();
+  } else if (mode === "reads") {
+    if (!onlyKeys(expected, ["mode", "calls"]) || !Array.isArray(expected.calls) || expected.calls.length === 0) deny();
+    if (!expected.calls.every((c) => isInput(c) && PLACE_READ_TOOLS.includes(c.tool) && Array.isArray(c.inputs) && c.inputs.length > 0 && c.inputs.every(isInput))) deny();
+  } else if (mode === "deliver") {
+    if (!deliverExpectedOk(expected)) deny();
   } else if (mode === "send") {
     // S55: the send-mode expected file carries exactly channel_id and message, plus mode when present.
     for (const key of Object.keys(expected)) {
@@ -158,6 +196,17 @@ function main() {
 
   if (mode === "draft") {
     if (hook.tool_name !== DRAFT_TOOL || !draftInputMatches(hook.tool_input, expected.chat_id, expected.message)) deny();
+    claimSlot(expectedPath);
+  }
+
+  if (mode === "reads") {
+    const at = readCallIndex(expected.calls, hook.tool_name, hook.tool_input);
+    if (at < 0) deny();
+    claimSlot(expectedPath, `.${at}`);
+  }
+
+  if (mode === "deliver") {
+    if (hook.tool_name !== deliverTool(expected.kind) || !deliverInputMatches(hook.tool_input, expected.kind, expected.input)) deny();
     claimSlot(expectedPath);
   }
 

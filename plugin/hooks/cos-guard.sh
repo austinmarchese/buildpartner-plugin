@@ -215,12 +215,41 @@ case $INPUT in
   *cos-run*|*run_plan*|*cos_read*) guard ;;
 esac
 
+# Directive 2865: a session that reads one card asks before it does anything, so the guard writes its record.
+case $INPUT in
+  *cos_card*) guard ;;
+esac
+
 # Issue 2437 (S2b): with a local settings file in place, the hosted Chief of Staff tools (any
 # letter case) reach the Node half too (it decides whether local mode is on). Without the file nothing changes.
 if [ -e "$B/cos/settings.json" ] || [ -L "$B/cos/settings.json" ] || [ -L "$B/cos" ]; then
   case $INPUT in
     *cos_save_items*|*cos_save_brief*) guard ;;
     *[cC][oO][sS]_[rR][eE][aA][dD]*|*[cC][oO][sS]_[sS][aA][vV][eE]_[iI][tT][eE][mM][sS]*|*[cC][oO][sS]_[sS][aA][vV][eE]_[bB][rR][iI][eE][fF]*|*[rR][uU][nN]_[pP][lL][aA][nN]*) guard ;;
+  esac
+fi
+
+# With a local store, a search that starts above it is asked first, and only the Node half can tell where one
+# starts. So a call with a search pattern, and a shell command that could search or that holds a wildcard, go
+# there. Others don't.
+if [ -e "$B/cos" ] || [ -L "$B/cos" ]; then
+  case $INPUT in
+    *'"pattern"'*) guard ;;
+    *'"command"'*)
+      # Only the command's own text: a session id, a folder or the description can hold these letters too.
+      C=$(printf '%s' "$INPUT" | tr '\r\n' '  ' | awk '{
+        c = substr($0, index($0, "\"command\"") + 9)
+        if (i = index(c, "\"tool_use_id\"")) c = substr(c, 1, i - 1)
+        if (i = index(c, "\",\"description\"")) c = substr(c, 1, i - 1)
+        print c
+      }')
+      case $C in
+        ''|*grep*|*find*|*bfs*|*tree*|*[!a-zA-Z]rg*|*[!a-zA-Z]fd*|*[!a-zA-Z]ag\ *|*[!a-zA-Z]ack*|*\\[nt]rg*|*\\[nt]fd*|*\\[nt]ag\ *|*\\[nt]ack*) guard ;;
+        *[.][bB][uU][iI][lL][dD][pP][aA][rR][tT][nN][eE][rR]*|*[*?[]*|*'{'*) guard ;;
+        # In two steps: with more stars in one pattern, some shells take minutes over a long command.
+        *'ls '*) case $C in *R*|*--rec*) guard ;; esac ;;
+      esac
+      ;;
   esac
 fi
 

@@ -13016,6 +13016,7 @@ body {
       float: right;
     }
     .spin {
+      flex: none;
       width: 14px;
       height: 14px;
       border-radius: 50%;
@@ -13543,6 +13544,41 @@ body {
     }
     h3 .pic {
       margin-right: 10px;
+    }
+    .places {
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+    .places label {
+      display: flex;
+      gap: 10px;
+      align-items: flex-start;
+      min-height: 44px;
+      padding: 10px 12px;
+      cursor: pointer;
+    }
+    .places label+label {
+      border-top: 1px solid var(--rule);
+    }
+    .places label:has(input:checked) {
+      background: rgba(166,68,34,.08);
+    }
+    .places input {
+      flex: none;
+      width: 18px;
+      height: 18px;
+      margin: 2px 0 0;
+      accent-color: var(--accent);
+    }
+    .places span {
+      min-width: 0;
+      overflow-wrap: anywhere;
+    }
+    .places small {
+      display: block;
+      font-size: 13px;
+      color: var(--muted);
     }
     .opts {
       display: flex;

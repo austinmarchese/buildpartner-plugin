@@ -99,9 +99,12 @@ const COS_ROUTES = new Set(["/api/cos/items", "/api/cos/rules", "/api/cos/team"]
 const LOCAL_ROUTES = new Set([...COS_ROUTES, "/api/cos/runs", "/api/cos/goals", "/api/cos/notify"]);
 // Spec 2539 B1: the record of this Mac's Slack posts (send-record.mjs), the same in both modes. None of them asks buildpartner.ai anything.
 /**
- * Issue 2028: this server's own switch for posts from the window in a Slack channel, next to the page's (SLACK_POSTING_ON in local-ai.tsx).
+ * Issue 2028: this server's own switch for the older posts from the window in a Slack channel, next to the page's (SLACK_POSTING_ON in local-ai.tsx).
  * A post needs both. While this one is off nothing can be claimed, and a post that was claimed before is not passed on. No setting, file or
  * request turns it on. Drafts and what the website queued don't go this way.
+ *
+ * A hand-off message is another path (handSendOn below): Sam asked for it behind cos_hand_to_send, admins only. It claims with handSend, goes
+ * through /runner/v1/deliver, and works only while the member has that flag.
  */
 const WINDOW_POSTS_ON = false;
 const POSTS_OFF = '{"code":"posting_off"}';
@@ -112,6 +115,10 @@ const PEOPLE_PATH = "/api/cos/people";
 const CLAUDE_PATH = "/api/cos/claude-changes";
 /** Signed in only: what Claude asked for and the member hasn't answered yet. */
 const ASKS_PATH = "/api/cos/claude-asks";
+/** Send to Claude (work.mjs), with cos_send_to_claude on only. Without it these are paths this server doesn't know. */
+const WORK_PATH = "/__work";
+const WORK_START_PATH = "/__work/start";
+const WORK_FLAG = "cos_send_to_claude";
 // Spec 2539-3: Let AI do it, in local mode only, and only when let-ai.mjs says it is on. Until then these are unknown paths.
 const LET_AI_ROUTES = new Map([["/api/cos/let-ai", ["GET", "POST"]], ["/api/cos/let-ai/stop", ["POST"]], ["/api/cos/let-ai/remove", ["POST"]]]);
 const letAiOn = () => import("./let-ai.mjs").then((m) => (m.LET_AI_ON === true ? m : null), () => null);
@@ -129,6 +136,8 @@ const RUNNER_ROUTES = new Map([
   ["/runner/v1/recheck", ["POST"]],
 ]);
 // 2834: the runner routes that ask Claude or Slack, refused in a signed-in window until its last list said local_ai true.
+/** cos_hand_to_send: finding the place for a hand-off message, and the one send. Unknown paths while the flag is off, in both modes. */
+const HAND_RUNNER_ROUTES = new Set(["/runner/v1/places", "/runner/v1/deliver"]);
 const LOCAL_AI_RUNNER_ROUTES = new Set(["/runner/v1/ask", "/runner/v1/recheck", "/runner/v1/chats", "/runner/v1/draft", "/runner/v1/lookup", "/runner/v1/channels", "/runner/v1/send"]);
 // Spec 2462 Amendment 1, plus Ask, issue 1877's chats and draft, and spec 2539 B4's post with its two lookups: in local mode only these runner routes are forwarded to the local runner, with no session and no hosted call.
 const LOCAL_RUNNER_ROUTES = new Map([
@@ -251,6 +260,7 @@ export function makeHandler(state = {}) {
     looking: null, // the look for a newer window that is going, see newerWindow()
   };
   // Local slice 1b K1: a local window always holds a per-launch secret. One made by tryListen is shared, so it can print the first code.
+  ctx.asks?.use?.((owner) => memberOf(ctx, owner));
   if (ctx.local) ctx.launch = isLaunch(state.launch) ? state.launch : makeLaunch(ttlOf(ctx.local));
   return function handleRequest(req, res) {
     handleRequestWith(req, res, ctx).catch(() => {
@@ -300,6 +310,8 @@ async function handleRequestWith(req, res, ctx) {
     return;
   }
 
+  if ((pathname === WORK_PATH || pathname === WORK_START_PATH) && workOn(req, ctx)) return workApi(req, res, ctx, pathname, method, origin);
+
   if (ctx.local) {
     // Local slice 1b K2 and K4: the launch routes, behind the gate above, so a gated-out request never takes or makes a code.
     if (pathname === OPEN_PATH) return openLaunch(req, res, ctx, method, origin);
@@ -316,7 +328,7 @@ async function handleRequestWith(req, res, ctx) {
       }
     }
     // Local mode (spec local slice 1a, D5 and D7): no sign-in, no token, no hosted call and no runner. Nothing below this block runs for these paths.
-    if (SEND_ROUTES.has(pathname)) return sendRecordApi(req, res, ctx, pathname, method);
+    if (SEND_ROUTES.has(pathname)) return sendRecordApi(req, res, ctx, pathname, rawQuery, method);
     if (pathname === PEOPLE_PATH) return peopleApi(req, res, ctx, rawQuery, method);
     if (pathname === CLAUDE_PATH) return claudeChangesApi(req, res, ctx, method);
     if (pathname === ASKS_PATH) {
@@ -339,7 +351,7 @@ async function handleRequestWith(req, res, ctx) {
       req.resume();
       return send(res, isHead, 403, "text/plain; charset=utf-8", "forbidden");
     }
-    return pathname === PEOPLE_PATH ? peopleApi(req, res, ctx, rawQuery, method) : sendRecordApi(req, res, ctx, pathname, method);
+    return pathname === PEOPLE_PATH ? peopleApi(req, res, ctx, rawQuery, method) : sendRecordApi(req, res, ctx, pathname, rawQuery, method);
   }
   if (pathname === CLAUDE_PATH || pathname === ASKS_PATH) {
     if (method !== "GET" && origin !== `http://127.0.0.1:${activePort}`) {
@@ -404,7 +416,7 @@ const LOCAL_NOT_YET = '{"code":"local_not_yet"}';
 
 /** Spec 2462 Amendment 1: in local mode, forward only hello, run, run/stop, chats, draft and ask to the local runner through the shared forwarding. Any other runner path stays 501 local_not_yet. */
 async function localRunnerApi(req, res, ctx, pathname, rawQuery, method) {
-  const methods = LOCAL_RUNNER_ROUTES.get(pathname);
+  const methods = HAND_RUNNER_ROUTES.has(pathname) && handSendOn(ctx) ? ["POST"] : LOCAL_RUNNER_ROUTES.get(pathname);
   if (!methods || !methods.includes(method)) {
     req.resume();
     return sendJson(res, 501, LOCAL_NOT_YET);
@@ -596,6 +608,20 @@ function newFeaturesOn(L) {
   }
 }
 
+/**
+ * cos_hand_to_send: a hand-off message can go to Slack from this window. Signed in, by the last list the website answered for this member. In local
+ * mode, by its own name in new_features on this Mac: it isn't one of the features that `true` there turns on together, since this one sends.
+ */
+function handSendOn(ctx, sess = null) {
+  if (!ctx.local) return !!sess && localAiOn.get(sess) === true && handToSendOn.get(sess) === true;
+  try {
+    const named = JSON.parse(fs.readFileSync(path.join(storeFolder(), "settings.json"), "utf8")).new_features;
+    return Array.isArray(named) && named.includes("cos_hand_to_send");
+  } catch {
+    return false;
+  }
+}
+
 /** Issue 2010: the newest brief a run on this Mac saved, in the shape the website sends its own. null when there is none or the file can't be read. */
 function newestBrief(L) {
   const got = typeof L.readBriefs === "function" ? L.readBriefs() : null;
@@ -670,7 +696,12 @@ async function localCosApi(req, res, ctx, pathname, rawQuery, method) {
   const cosNew = newFeaturesOn(L);
   if (cosNew.includes("cos_handoff_after")) extra.handedOffAt = true;
   if (cosNew.includes("cos_today_page")) extra.goalsBehind = true;
-  const added = { ...(cosNew.length ? { cos_new: cosNew } : {}), ...(tab === "needs_you" && cosNew.includes("cos_today_page") ? { brief: newestBrief(L) } : {}) };
+  if (cosNew.includes(WORK_FLAG)) {
+    // Read again: a session may have closed its card while this waited.
+    const { seen } = await import("./work.mjs");
+    try { seen(L.readItems().items ?? []); } catch { /* the next list says it again */ }
+  }
+  const added = { ...(cosNew.length ? { cos_new: cosNew } : {}), ...(handSendOn(ctx) ? { slack_handoff: true } : {}), ...(tab === "needs_you" && cosNew.includes("cos_today_page") ? { brief: newestBrief(L) } : {}) };
   return sendJson(res, 200, JSON.stringify({ ...L.localItemsResponse(stored.items, now, rules, tab, extra), ...added, ...(stored.recovered === true ? { list_damaged: true } : {}), local_only: true, local_ai: true, ...((await letAiOn()) ? { let_ai: true } : {}), last_run: lastRun(L) }));
 }
 
@@ -779,6 +810,7 @@ async function localWrite(req, res, ctx, pathname) {
     return sendJson(res, 500, '{"code":"error"}');
   }
   if (out.code) return storeDown(res, out.code);
+  if (pathname === "/api/cos/items" && out.result.status === 200 && out.result.body?.card && newFeaturesOn(L).includes(WORK_FLAG)) await noteSeen([out.result.body.card], null, true);
   return sendJson(res, out.result.status, JSON.stringify(out.result.body));
 }
 
@@ -982,7 +1014,7 @@ async function cosApi(req, res, ctx, pathname, rawQuery, method) {
   let token = await accessFor(ctx, id, sess);
   if (!token) return noAccess(res, ctx, id);
   // What the claim of a Slack post goes by (sendRecordApi): a list that was asked for after the card's last change was answered.
-  const asOf = moment;
+  const asOf = moment, askedAt = Date.now();
   const answered = method === "POST" && pathname !== "/api/cos/team" ? changing(changedBy(pathname, body)) : null;
   let r;
   try {
@@ -1006,9 +1038,12 @@ async function cosApi(req, res, ctx, pathname, rawQuery, method) {
       noteOpen(sess, new URLSearchParams(rawQuery).get("tab") ?? "", r, asOf);
       // The Goals tab's answer never says local_ai; the page skips it there too.
       if (new URLSearchParams(rawQuery).get("tab") !== "goals") noteLocalAi(sess, r);
-      if (ctx.asks && ctx.sessions.has(id)) await noteClaude(ctx, sess, r);
+      if (ctx.asks && ctx.sessions.has(id)) await noteClaude(ctx, sess, r, asOf, askedAt);
     }
-    else openCards(sess).clear(); // this window looks again after any change of its own
+    else {
+      openCards(sess).clear(); // this window looks again after any change of its own
+      if (r?.status === 200 && ctx.asks?.workerOf(sess)) await noteAnswer(r, askedAt);
+    }
   }
   return relay(res, r);
 }
@@ -1177,7 +1212,7 @@ async function pairRunner(rec) {
  * Every other /runner path is 404, and a listed path with a method the page never uses is 405.
  */
 async function runnerApi(req, res, ctx, pathname, rawQuery, method) {
-  const methods = RUNNER_ROUTES.get(pathname);
+  const methods = HAND_RUNNER_ROUTES.has(pathname) && handSendOn(ctx, sessionOf(req, ctx)?.sess) ? ["POST"] : RUNNER_ROUTES.get(pathname);
   if (!methods) {
     req.resume();
     return send(res, false, 404, "text/plain; charset=utf-8", "not found");
@@ -1253,6 +1288,22 @@ function changing(card) {
   step(1);
   return () => step(-1);
 }
+/** Send to Claude: what a session reported doesn't stand on a card that a list shows open again, wherever it was opened. A list from before the card's last change says nothing. */
+async function noteSeen(cards, asOf = null, byMember = false, askedAt = Infinity) {
+  try {
+    (await import("./work.mjs")).seen(cards.filter((c) => typeof c?.id === "string" && (asOf === null || !changedSince(c.id.toLowerCase(), asOf))), byMember, askedAt);
+  } catch {
+    // the next list says it again
+  }
+}
+async function noteAnswer(r, askedAt) {
+  try {
+    const { card } = JSON.parse(r.buf.toString("utf8"));
+    if (card) await noteSeen([card], null, true, askedAt);
+  } catch {
+    // the next list says it
+  }
+}
 const changedSince = (key, asOf) => changed.has(key) && (changed.get(key).going > 0 || changed.get(key).last > asOf);
 const OPEN_STATES = ["proposed", "open", "in_progress"];
 
@@ -1263,17 +1314,20 @@ const mayPost = (c) => OPEN_STATES.includes(c.state) && (!c.send || !!c.send.can
 const notesOwner = new WeakMap();
 /** 2834: whether the last list answer for a signed-in window's session said local_ai true. A new sign-in gets a new session object. */
 const localAiOn = new WeakMap();
+/** The same for hand_to_send, by the same list. */
+const handToSendOn = new WeakMap();
 function noteLocalAi(sess, r) {
   if (!r || r.over || r.status >= 500 || r.status === 429) return; // the site didn't answer, or asked to wait: the last list still counts
-  let on = false;
+  let list = null;
   if (r.status === 200) {
     try {
-      on = JSON.parse(r.buf.toString("utf8"))?.local_ai === true;
+      list = JSON.parse(r.buf.toString("utf8"));
     } catch {
-      on = false;
+      list = null;
     }
   }
-  localAiOn.set(sess, on);
+  localAiOn.set(sess, list?.local_ai === true);
+  handToSendOn.set(sess, list?.hand_to_send === true);
 }
 
 /**
@@ -1297,7 +1351,7 @@ function noteOpen(sess, tab, r, asOf) {
   }
 }
 /** Directive 2671: whether this window's account has Claude's changes on, by the list it just got. An answer that isn't a list says nothing. */
-async function noteClaude(ctx, sess, r) {
+async function noteClaude(ctx, sess, r, asOf, askedAt) {
   if (!r || r.status !== 200 || r.over) return;
   let v;
   try {
@@ -1305,14 +1359,15 @@ async function noteClaude(ctx, sess, r) {
   } catch {
     return;
   }
-  const on = typeof v?.cos_owner === "string" && /^[0-9a-f]{32}$/.test(v.cos_owner) && Array.isArray(v.cos_new) && v.cos_new.includes("cos_claude_changes");
-  await ctx.asks.list(sess, on ? v.cos_owner : null);
+  const has = (flag) => (typeof v?.cos_owner === "string" && /^[0-9a-f]{32}$/.test(v.cos_owner) && Array.isArray(v.cos_new) && v.cos_new.includes(flag) ? v.cos_owner : null);
+  await ctx.asks.list(sess, has("cos_claude_changes"), has(WORK_FLAG));
+  if (has(WORK_FLAG)) await noteSeen([v.cards, v.below_bar, v.snoozed].filter(Array.isArray).flat(), asOf, false, askedAt);
 }
 const seenOpen = (sess, cardId) => [...openCards(sess).values()].some((seen) => Date.now() - seen.at <= LIST_FRESH_MS && seen.ids.has(cardId)
   && seen.asOf >= forgotten && !changedSince(cardId.toLowerCase(), seen.asOf) && !changedSince(ANY_CARD, seen.asOf));
 
 /** Spec 2539 B1 to B3: claim, result and list from the send record on this Mac. Whether the window is signed in is this server's to say, never the page's. */
-async function sendRecordApi(req, res, ctx, pathname, method) {
+async function sendRecordApi(req, res, ctx, pathname, rawQuery, method) {
   if (method !== SEND_ROUTES.get(pathname)) {
     req.resume();
     return send(res, false, 405, "text/plain; charset=utf-8", "method not allowed");
@@ -1330,11 +1385,13 @@ async function sendRecordApi(req, res, ctx, pathname, method) {
   }
   const body = await readJsonBody(req, 64 * 1024);
   if (pathname === "/api/cos/send-result") return answer(record.result(body));
-  if (!WINDOW_POSTS_ON) return sendJson(res, 403, POSTS_OFF);
-  if (ctx.local) return answer(record.claim(body));
-  // The card lives on buildpartner.ai. The page has just read it through here, so that answer decides, with no request of our own.
+  // A hand-off message says so in the address, and gets here only while the member has the flag. The page says which path it is on, never what is allowed.
+  const handSend = rawQuery === "for=handoff" && handSendOn(ctx, found?.sess);
+  if (!WINDOW_POSTS_ON && !handSend) return sendJson(res, 403, POSTS_OFF);
+  if (ctx.local) return answer(record.claim(body, { handSend }));
+  // The card lives on the website. The page has just read it through here, so that answer decides, with no request of our own.
   if (body && typeof body.card_id === "string" && !seenOpen(found.sess, body.card_id)) return sendJson(res, 409, '{"code":"card_moved"}');
-  return answer(record.claim(body, { signedIn: true }));
+  return answer(record.claim(body, { signedIn: true, handSend }));
 }
 
 /**
@@ -1410,6 +1467,103 @@ async function claudeSignedInApi(req, res, ctx, pathname, rawQuery, method) {
   res.on("close", () => gone.abort());
   const asks = await ctx.asks.asked(found.sess, have, gone.signal);
   if (!gone.signal.aborted) answer({ status: 200, body: asks });
+}
+
+// ------------------------------------------------------------------------------------------------------------------ Send to Claude
+/** Whether this window has cos_send_to_claude on: by this Mac's setting in local mode, else by the account's last list. */
+function workOn(req, ctx) {
+  if (ctx.local) return newFeaturesOn(ctx.local).includes(WORK_FLAG);
+  const found = sessionOf(req, ctx);
+  return !!found && !!ctx.asks?.workerOf(found.sess);
+}
+
+/** A press, and what became of the presses before it. The gates are the ones of this window's other writes; the page sends an id and 0 or 1. */
+async function workApi(req, res, ctx, pathname, method, origin) {
+  const answer = (r) => sendJson(res, r.status, JSON.stringify(r.body));
+  const stop = (go) => { req.resume(); return go(); };
+  if (ctx.local && !hasWindowKey(req, ctx)) return stop(() => sendJson(res, 401, NO_LAUNCH));
+  if (method !== (pathname === WORK_PATH ? "GET" : "POST")) return stop(() => send(res, false, 405, "text/plain; charset=utf-8", "method not allowed"));
+  if (method === "POST" && origin !== `http://127.0.0.1:${ctx.port}`) return stop(() => send(res, false, 403, "text/plain; charset=utf-8", "forbidden"));
+  const owner = ctx.local ? LOCAL_OWNER : ctx.asks.workerOf(sessionOf(req, ctx).sess);
+  const work = await import("./work.mjs");
+  if (method === "GET") {
+    req.resume();
+    return answer({ status: 200, body: await work.listWork(owner) });
+  }
+  const body = await readJsonBody(req, 1024);
+  const fail = (status, code) => answer({ status, body: { error: "Claude didn't open.", code } });
+  const id = work.cardId(body?.id), choice = body?.choice ?? null;
+  if (!id || Array.isArray(body) || !Object.keys(body).every((k) => ["id", "choice"].includes(k)) || ![null, 0, 1].includes(choice)) return fail(400, "bad_request");
+  // The session's tools talk to the socket, so a press on a server without it would open a Claude that finds no ticket.
+  if (!(ctx.local ? ctx.local.sock?.listening?.() : ctx.asks.listening())) return fail(503, "no_socket");
+  const core = await import("./core.mjs");
+  let card;
+  if (ctx.local) {
+    const stored = ctx.local.readItems();
+    if (!Array.isArray(stored?.items)) return fail(503, "list");
+    const row = core.awakeRows(stored.items, Date.now()).find((r) => String(r.id).toLowerCase() === id);
+    card = row ? core.cardOf(row, new Date()) : null;
+  } else card = await memberOf(ctx, owner)?.find(id);
+  if (card === undefined) return fail(503, "list");
+  if (card === null) return fail(404, "not_found");
+  return answer(await work.startWork({ id, choice, owner, refused: core.startRefusal(card, choice) }));
+}
+
+/** One account's list on the website, read and changed with that account's own signed-in window, for the session a press opened. */
+function memberOf(ctx, owner) {
+  const sess = ctx.asks?.windowOf(owner);
+  const key = sess && [...ctx.sessions].find(([, s]) => s === sess)?.[0];
+  if (!key) return null;
+  async function call(method, target, body) {
+    const data = body ? Buffer.from(JSON.stringify(body)) : null;
+    let token = await accessFor(ctx, key, sess);
+    for (let again = 0; token && again < 2; again++) {
+      const headers = { Accept: "application/json", Authorization: `Bearer ${token}`, ...(data ? { "Content-Type": "application/json", "Content-Length": String(data.length) } : {}) };
+      const r = await outbound(ctx.upstream, method, `/api/buildpartner/cos/items${target}`, headers, data, MAX_UPSTREAM_BODY, UPSTREAM_TIMEOUT_MS);
+      if (!tokenRefused(r)) return r;
+      token = again ? null : await refreshSession(ctx, key, sess);
+    }
+    return null;
+  }
+  const tab = async (name) => {
+    const r = await call("GET", `?tab=${name}`);
+    if (!r || r.status !== 200 || r.over) return null;
+    try {
+      const v = JSON.parse(r.buf.toString("utf8"));
+      return [v.cards, v.below_bar, v.snoozed].filter(Array.isArray).flat();
+    } catch {
+      return null;
+    }
+  };
+  const everyTab = () => Promise.all(["needs_you", "in_progress", "pending", "handed_off", "done"].map(tab));
+  return {
+    closed: (card) => ["done_claimed", "verified", "closed_unverified", "dropped"].includes(card.state),
+    /** Every card, or null when one of the lists couldn't be read. */
+    async list() {
+      const lists = await everyTab();
+      return lists.includes(null) ? null : lists.flat();
+    },
+    /** The card, null when it is on none of the lists, undefined when one of them couldn't be read. */
+    async find(id) {
+      const lists = await everyTab();
+      const card = lists.filter(Boolean).flat().find((c) => typeof c?.id === "string" && c.id.toLowerCase() === id);
+      return card ?? (lists.includes(null) ? undefined : null);
+    },
+    /** One change, as a click makes it: { status, body }, or null when the website couldn't be reached. */
+    async post(body) {
+      const answered = changing(changedBy("/api/cos/items", Buffer.from(JSON.stringify(body))));
+      try {
+        const r = await call("POST", "", body);
+        if (!r) return null;
+        let said = null;
+        try { said = JSON.parse(r.buf.toString("utf8")); } catch { /* the status says enough */ }
+        return { status: r.status, body: said };
+      } finally {
+        answered?.();
+        openCards(sess).clear();
+      }
+    },
+  };
 }
 
 /**
@@ -1930,7 +2084,10 @@ function tryListen(i, local, only, seam = null, whenFull = null, whenTaken = asy
           const line = `cos-local: no routine socket: ${got.skipped}\n`;
           if (ROUTINE) return void writeThenExit(process.stderr, line, NO_SOCKET_EXIT);
           process.stderr.write(line);
-        } else sock.handle = got;
+        } else {
+          sock.handle = got;
+          local.sock.listening = got?.listening;
+        }
         tell();
       });
     } else tell();
@@ -1981,7 +2138,7 @@ async function main() {
         startSocket: MANIFEST_ORIGIN ? socketFiles.startSocket : undefined,
         readItems: store.readItems, localItemsResponse: core.localItemsResponse, launchIo: launchFiles,
         readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, historyLost: store.historyLost, readGoals: store.readGoals, readBriefs: store.readBriefs, cosNewFromSetting: core.cosNewFromSetting, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
-        sock: { storeDir: store.storeDir, update: store.update, changesOn: () => newFeaturesOn(local).includes("cos_claude_changes"), handedOffAt: () => newFeaturesOn(local).includes("cos_handoff_after"), core: { planClaudeCards: core.planClaudeCards, planClaudePeople: core.planClaudePeople, localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON } },
+        sock: { storeDir: store.storeDir, update: store.update, changesOn: () => newFeaturesOn(local).includes("cos_claude_changes"), workOn: () => newFeaturesOn(local).includes(WORK_FLAG), handedOffAt: () => newFeaturesOn(local).includes("cos_handoff_after"), core: { planClaudeCards: core.planClaudeCards, planClaudePeople: core.planClaudePeople, localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON, planWorkStart: core.planWorkStart, planWorkDone: core.planWorkDone, readReport: core.readReport, cardForClaude: core.cardForClaude, cardOf: core.cardOf } },
         planItems: core.planItems, planRules: core.planRules, planTeam: core.planTeam, rulesResponse: core.rulesResponse, teamResponse: core.teamResponse,
       };
     } catch {

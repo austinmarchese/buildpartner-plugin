@@ -4,6 +4,10 @@
 //
 // server.sock is there while a signed-in account of this server has cos_claude_changes on, with GET /health and POST /cos_change and nothing else.
 // claude-changes-on.json (0600) in the store folder tells tools-server.mjs, which can't ask the website, that the flag is on: { schema, on, at }.
+//
+// Send to Claude (directives 2861 and 2865) uses the same socket while an account has cos_send_to_claude on, with POST /cos_card and /cos_card_done, and its own
+// send-to-claude-on.json. There the member's press is the click: the ticket it made (work.mjs) is what lets one session read that one card, over
+// this server's own signed-in requests (use).
 
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
@@ -13,6 +17,7 @@ import { CHANGE_KEYS, listenAt, MAX_CHANGES, NEED_YOU, otherMode, out, readBody 
 import { storeDir, update } from "./store.mjs";
 
 const NOTE = "claude-changes-on.json";
+const WORK_NOTE = "send-to-claude-on.json";
 const SCHEMA = 1;
 const HELD = 3;
 const HELD_MS = 10 * 60_000;
@@ -31,8 +36,8 @@ const GONE = { code: "gone", error: "This request from Claude ran out. Nothing w
 const BAD = { code: "bad_request", error: "That request could not be read, so refresh the page and try again." };
 
 /** Whole or not at all. */
-function writeNote(on) {
-  const file = path.join(storeDir(), NOTE);
+function writeNote(name, on) {
+  const file = path.join(storeDir(), name);
   const temp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
   try {
     fs.writeFileSync(temp, JSON.stringify({ schema: SCHEMA, on, at: new Date().toISOString() }), { flag: "wx", mode: 0o600 });
@@ -47,6 +52,9 @@ function writeNote(on) {
 export function claudeAsks({ now = Date.now } = {}) {
   /** The account of each signed-in window that has the flag. */
   const owners = new Map();
+  /** The same for cos_send_to_claude, and how the server reads and changes the list of one of them (memberOf in server.mjs). */
+  const workers = new Map();
+  let member = () => null;
   /** When a page of this account last asked, and how many of its questions wait for an answer. */
   const pages = new Map();
   let held = [];
@@ -55,18 +63,18 @@ export function claudeAsks({ now = Date.now } = {}) {
   let waiting = [];
   let socket = null;
   let changing = Promise.resolve();
-  let noted = { on: null, at: 0 };
+  const noted = { [NOTE]: { on: null, at: 0 }, [WORK_NOTE]: { on: null, at: 0 } };
 
   const tell = () => { for (const go of [...waiting]) go(); };
   const inTime = () => { held = held.filter((a) => a.until > now()); };
   const has = (owner) => [...owners.values()].includes(owner);
   const here = (owner) => { const p = pages.get(owner); return !!p && (p.open > 0 || now() - p.last <= PAGE_MS); };
 
-  function note(on) {
-    if (noted.on === on && (!on || now() - noted.at < NOTE_EVERY_MS)) return;
+  function note(name, on) {
+    if (noted[name].on === on && (!on || now() - noted[name].at < NOTE_EVERY_MS)) return;
     // Where it never was on there is nothing to take back.
-    if (!on && !fs.existsSync(path.join(storeDir(), NOTE))) return void (noted = { on, at: now() });
-    if (writeNote(on)) noted = { on, at: now() };
+    if (!on && !fs.existsSync(path.join(storeDir(), name))) return void (noted[name] = { on, at: now() });
+    if (writeNote(name, on)) noted[name] = { on, at: now() };
   }
 
   async function changeAsked(res, b, tryId) {
@@ -95,14 +103,61 @@ export function claudeAsks({ now = Date.now } = {}) {
     return said(true, asks);
   }
 
+  /** Send to Claude: the member's list on the website, for work.mjs. */
+  const cards = {
+    local: false,
+    core: null,
+    has: (owner) => [...workers.values()].includes(owner),
+    text: (card) => cards.core.cardForClaude(card),
+    async begin(owner, id, choice) {
+      const list = member(owner);
+      const card = await list?.find(id);
+      if (card === undefined) return { later: true };
+      if (card === null) return { moved: true };
+      const calls = cards.core.startCalls(card, choice);
+      if (!Array.isArray(calls)) return calls.code === "card_moved" && list.closed(card) ? { closed: card } : { moved: true };
+      for (const body of calls) {
+        const status = (await list.post(body))?.status ?? 0;
+        if (status !== 200) return status === 404 || status === 409 ? { moved: true } : { later: true };
+      }
+      return { card: { ...card, state: "in_progress", chosen: choice ?? card.chosen ?? null } };
+    },
+    async read(owner, id) {
+      const card = await member(owner)?.find(id);
+      return card === undefined ? { later: true } : { card };
+    },
+  };
+  async function cardAsked(res, b) {
+    cards.core ??= await import("./core.mjs");
+    return out(res, 200, await (await import("./work.mjs")).giveCard(b, cards));
+  }
+
+  /** One closer for each account: it remembers a close whose answer never came. */
+  const closers = new Map();
+  async function cardEnded(res, b) {
+    const core = (cards.core ??= await import("./core.mjs"));
+    const { closeOnSite, reportCard } = await import("./work-done.mjs");
+    const close = (work, report) => {
+      if (!closers.has(work.owner)) {
+        const site = { list: async () => (await member(work.owner)?.list()) ?? null, post: async (body) => (await member(work.owner)?.post(body)) ?? null };
+        closers.set(work.owner, closeOnSite({ site, doneCalls: core.doneCalls, bringBack: core.bringBack, tz: Intl.DateTimeFormat().resolvedOptions().timeZone }));
+      }
+      return closers.get(work.owner)(work, report);
+    };
+    return out(res, 200, await reportCard(b, { local: false, has: cards.has, readReport: core.readReport, close }));
+  }
+
   async function open() {
     const dir = storeDir();
     const server = http.createServer(async (req, res) => {
       try {
         if (req.method === "GET" && req.url === "/health") { req.resume(); return out(res, 200, '{"ok":true}'); }
-        if (req.method !== "POST" || req.url !== "/cos_change") { req.resume(); return out(res, 404, '{"code":"not_found"}'); }
+        const route = req.method !== "POST" ? null : req.url === "/cos_change" && owners.size ? "change" : req.url === "/cos_card" && workers.size ? "card" : req.url === "/cos_card_done" && workers.size ? "done" : null;
+        if (!route) { req.resume(); return out(res, 404, '{"code":"not_found"}'); }
         const got = await readBody(req);
         if (got.status) return out(res, got.status, got.status === 413 ? '{"code":"too_large"}' : '{"code":"bad_request"}');
+        if (route === "card") return otherMode(got.body, false) ? out(res, 404, '{"code":"not_found"}') : await cardAsked(res, got.body);
+        if (route === "done") return otherMode(got.body, false) ? out(res, 404, '{"code":"not_found"}') : await cardEnded(res, got.body);
         const tryId = req.headers["x-bp-try"];
         return await changeAsked(res, got.body, /^[0-9a-f]{32}$/.test(tryId ?? "") ? tryId : null);
       } catch {
@@ -125,27 +180,38 @@ export function claudeAsks({ now = Date.now } = {}) {
   /** One at a time, by what is true when its turn comes. */
   const settle = () => {
     changing = changing.then(async () => {
-      if (owners.size && !socket) await open();
-      else if (!owners.size && socket) { socket.close(); socket = null; }
+      const wanted = owners.size + workers.size > 0;
+      if (wanted && !socket) await open();
+      else if (!wanted && socket) { socket.close(); socket = null; }
     }).catch(() => {});
     return changing;
   };
 
   return {
-    /** What a list answer said: this window's account when it has the flag, else null. */
-    list(sess, owner) {
+    /** What a list answer said: this window's account when it has the flag, else null. worker: the same for cos_send_to_claude. */
+    list(sess, owner, worker = null) {
       if (owner) owners.set(sess, owner);
       else owners.delete(sess);
+      if (worker) workers.set(sess, worker);
+      else workers.delete(sess);
       held = held.filter((a) => has(a.owner));
-      note(owners.size > 0);
+      note(NOTE, owners.size > 0);
+      note(WORK_NOTE, workers.size > 0);
       tell();
       return settle();
     },
     /** A window's sign-in ended. */
     ended(sess) {
-      return owners.has(sess) ? this.list(sess, null) : changing;
+      return owners.has(sess) || workers.has(sess) ? this.list(sess, null) : changing;
     },
     ownerOf: (sess) => owners.get(sess) ?? null,
+    workerOf: (sess) => workers.get(sess) ?? null,
+    /** A signed-in window of this account, or null. */
+    windowOf: (owner) => [...workers].find(([, o]) => o === owner)?.[0] ?? null,
+    /** member(owner): { list(), find(id), post(body), closed(card) }, or null when no window of this account is signed in. find is undefined when the website can't be asked. */
+    use(fn) { member = fn; },
+    /** Whether this server has the socket a session's tools talk to. */
+    listening: () => socket !== null,
     /** GET: what waits for this window's account, at once when it isn't what the page has. stop: the page went away. */
     async asked(sess, have, stop) {
       const owner = owners.get(sess);

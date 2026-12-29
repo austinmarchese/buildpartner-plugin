@@ -3,7 +3,7 @@
 // 127.0.0.1 port: this file never serves the window's routes and the window never serves these. Plain ESM, Node built-ins only, no network.
 //
 // Routes (JSON in and out, a body of at most 1 MB, anything else 404): GET /health, POST /run_start, /cos_read, /cos_save_items, /cos_save_brief,
-// /run_finish, and POST /cos_change (directive 2671, the last section of this comment). A token is 32 random bytes in hex, held in this process's memory and tied to one run. It is bookkeeping, not security (the socket is
+// /run_finish, and POST /cos_change (directive 2671, the last section of this comment) and /cos_card and /cos_card_done (Send to Claude, work.mjs and work-done.mjs). A token is 32 random bytes in hex, held in this process's memory and tied to one run. It is bookkeeping, not security (the socket is
 // 0600): it ties saves to a run and orders them. An unknown, finished or missing token answers 409 {"code":"no_run"} and writes nothing.
 // Every write is one store.update under the store lock, planned by the pure core (core.mjs: localSaveItems, localReadCos, planBrief). It asks the
 // store to recover the run and brief history (issue 1753), which the window's own routes never do.
@@ -79,6 +79,7 @@ const withRejected = (r, code) => {
   const data = { ...r.data, run_sources: { outcome: "rejected", code } };
   return { ...r, data, text: JSON.stringify(data) };
 };
+const CLOSED_STATES = ["done_claimed", "verified", "closed_unverified", "dropped"];
 export const MAX_CHANGES = 50;
 export const CHANGE_KEYS = ["changes", "session", "taint", "run", "local"];
 /** local: whether the asking Claude found local mode on. A window that is the other way round, left open from before, isn't the one that was meant. */
@@ -646,8 +647,46 @@ export async function startSocket(L) {
     try { return await run; } finally { if (running.get(tryId) === run) running.delete(tryId); }
   }
 
+  /** Send to Claude: the list the cards of a press are on, for work.mjs. A card that can't be started any more is only shown when it is closed. */
+  const cards = {
+    local: true,
+    has: (owner) => owner === "local",
+    text: (card) => L.core.cardForClaude(card),
+    async begin(_owner, id, choice) {
+      let got;
+      try {
+        got = await update(["items"], ({ items }) => {
+          const now = new Date();
+          const row = items.find((r) => String(r.id).toLowerCase() === id);
+          const plan = L.core.planWorkStart({ items, rules: [], people: [], now, uuid: randomUUID }, { id, choice });
+          return { result: { plan, was: row ? L.core.cardOf(row, now) : null }, items: plan.items, itemsEvent: plan.itemsEvent };
+        });
+      } catch { return { later: true }; }
+      if (got.code) return { later: true };
+      const { plan, was } = got.result;
+      if (plan.status === 200) return { card: plan.body.card };
+      return was && CLOSED_STATES.includes(was.state) ? { closed: was } : { moved: true };
+    },
+    async read(_owner, id) {
+      let got;
+      try {
+        got = await update(["items"], ({ items }) => ({ result: { row: items.find((r) => String(r.id).toLowerCase() === id) ?? null } }));
+      } catch { return { later: true }; }
+      return got.code ? { later: true } : { card: got.result.row ? L.core.cardOf(got.result.row, new Date()) : null };
+    },
+  };
+
   const routes = {
     "/cos_change": changeOnce,
+    async "/cos_card"(res, b) {
+      if (L.workOn?.() !== true || otherMode(b, true)) return out(res, 404, '{"code":"not_found"}');
+      return out(res, 200, await (await import("./work.mjs")).giveCard(b, cards));
+    },
+    async "/cos_card_done"(res, b) {
+      if (L.workOn?.() !== true || otherMode(b, true)) return out(res, 404, '{"code":"not_found"}');
+      const { closeLocal, reportCard } = await import("./work-done.mjs");
+      return out(res, 200, await reportCard(b, { local: true, has: cards.has, readReport: L.core.readReport, close: closeLocal({ update, planWorkDone: L.core.planWorkDone, uuid: randomUUID }) }));
+    },
     async "/run_start"(res, b) {
       const key = typeof b.start === "string" && START_RE.test(b.start) ? b.start : null;
       const going = (key && starts.get(key)) || newRun(b);
@@ -664,7 +703,7 @@ export async function startSocket(L) {
       const kinds = ["items", "rules", "team", ...(b.what === "briefs" ? ["brief"] : b.what === "decisions" && goesByRuns ? ["runs"] : [])];
       return onRun(res, b.token, kinds, ({ items, rules, team, briefs, runs }, run, now) => {
         if ((shorterReads || QUICK_CHECK_ON) && b.what === "decisions" && !asked.has(run.id)) asked.set(run.id, now.toISOString());
-        return { result: { answer: reply(L.core.localReadCos({ items, rules, people: team, briefs, runs, shorterReads, quick, now, uuid: randomUUID }, b.what, since, now)) } };
+        return { result: { answer: reply(L.core.localReadCos({ items, rules, people: team, briefs, runs, shorterReads, quick, choicesStartWork: L.workOn?.() === true, now, uuid: randomUUID }, b.what, since, now)) } };
       });
     },
     async "/cos_save_items"(res, b) {
@@ -759,6 +798,8 @@ export async function startSocket(L) {
   if (notify) stopTick = clock.every(60_000, minute);
 
   return {
+    /** Whether the socket is still this server's: a newer window takes it over. */
+    listening: oursStill,
     close() {
       stopTick?.();
       try { server.close(); if (typeof server.closeAllConnections === "function") server.closeAllConnections(); } catch { /* closed */ }
