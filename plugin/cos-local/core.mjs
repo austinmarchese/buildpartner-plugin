@@ -2368,10 +2368,21 @@ function possible(card, what) {
 }
 var wordsOf = (v) => typeof v === "string" ? v.normalize("NFD").replace(new RegExp("\\p{M}", "gu"), "").toLowerCase().replace(/['\u2018\u2019\u02bc]/g, "").match(/[\p{L}\p{N}]+/gu) ?? [] : [];
 var FILLER = /* @__PURE__ */ new Set(["a", "an", "the", "that", "this", "one", "it", "card"]);
-function findCard(cards, words, what) {
+var LINKING = /* @__PURE__ */ new Set(["about", "and", "at", "for", "in", "my", "of", "on", "with"]);
+function sameVerb(word, inTitle) {
+  const stem = new RegExp("^(\\p{L}{3,})ing$", "u").exec(word)?.[1];
+  if (!stem) return false;
+  return inTitle === stem || inTitle === `${stem}e` || stem.length > 3 && stem.at(-1) === stem.at(-2) && inTitle === stem.slice(0, -1);
+}
+function findCard(cards, words, what, shown = false) {
   const mine = wordsOf(words);
   if (!mine.some((w) => !FILLER.has(w))) return { none: true };
-  const fits = cards.filter((card) => card && possible(card, what)).map((card) => ({ card, title: wordsOf(card.title) })).filter((c) => mine.every((w) => c.title.includes(w)));
+  const can = cards.filter((card) => card && possible(card, what)).map((card) => ({ card, title: wordsOf(card.title) }));
+  let fits = can.filter((c) => mine.every((w) => c.title.includes(w)));
+  if (!fits.length && shown) {
+    const main = mine.filter((w) => !FILLER.has(w) && !LINKING.has(w));
+    if (main.length) fits = can.filter((c) => main.every((w) => c.title.includes(w) || sameVerb(w, c.title[0] ?? "")));
+  }
   const exact = fits.filter((c) => c.title.join(" ") === mine.join(" "));
   const left = (exact.length ? exact : fits).map((c) => c.card);
   if (!left.length) return { none: true };
@@ -2451,7 +2462,7 @@ function step2(ctx, change) {
   if (badWords(c.card)) return refuse(NOT_NOW);
   const words = c.card;
   const list = withoutHidden(what === "bring_back" ? ctx.items : awakeRows(ctx.items, ctx.now.getTime()), ctx.rules);
-  const found = findCard(list, words, what);
+  const found = findCard(list, words, what, ctx.shown === true);
   if (!("one" in found)) return refuse(say(words, { found }));
   const card = found.one;
   if (what === "hand_to" && c.person !== void 0 && c.person !== "") {

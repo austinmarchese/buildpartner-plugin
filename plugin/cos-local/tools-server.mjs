@@ -318,17 +318,31 @@ const fail = (id, code, message) => send({ id, error: { code, message } });
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const DEFS = on ? COS_TOOL_DEFS : [];
 
+/** Whether the last list Claude Code was given had cos_change in it. Null until it asks for one. */
+let listed = null;
+/** The window is often opened after the session that wants to change a card, and Claude Code asks for the list only once. So it is told when
+ *  cos_change comes or goes: two small files are read, nothing leaves this computer, and it ends with the process. */
+const LOOK_MS = 2000;
+setInterval(() => {
+  if (listed === null || changesOn() === listed) return;
+  listed = !listed;
+  send({ method: "notifications/tools/list_changed" });
+}, LOOK_MS).unref();
+
 async function handle(msg) {
   const { id, method, params } = msg;
   if (typeof method !== "string") return;
   if (id === undefined || id === null) return; // a notification takes no answer
   if (method === "initialize") {
     const want = isObj(params) && typeof params.protocolVersion === "string" ? params.protocolVersion : "2025-06-18";
-    return send({ id, result: { protocolVersion: want, capabilities: { tools: {} }, serverInfo: { name: "cos", version: "1" } } });
+    return send({ id, result: { protocolVersion: want, capabilities: { tools: { listChanged: true } }, serverInfo: { name: "cos", version: "1" } } });
   }
   if (method === "ping") return send({ id, result: {} });
   // A long list goes over the 50,000 characters Claude Code shows whole, unless the tool declares more (directive 2809).
-  if (method === "tools/list") return send({ id, result: { tools: [...DEFS, ...(changesOn() ? [COS_CHANGE_TOOL_DEF] : [])].map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema, ...(d.name === "cos_read" ? { _meta: { "anthropic/maxResultSizeChars": 300_000 } } : {}) })) } });
+  if (method === "tools/list") {
+    listed = changesOn();
+    return send({ id, result: { tools: [...DEFS, ...(listed ? [COS_CHANGE_TOOL_DEF] : [])].map((d) => ({ name: d.name, description: d.description, inputSchema: d.inputSchema, ...(d.name === "cos_read" ? { _meta: { "anthropic/maxResultSizeChars": 300_000 } } : {}) })) } });
+  }
   if (method === "tools/call") {
     if (!isObj(params) || typeof params.name !== "string") return fail(id, -32602, "A tool call needs a name.");
     const name = params.name;

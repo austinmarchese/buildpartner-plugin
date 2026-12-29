@@ -40,3 +40,7 @@ Otherwise:
    - If it starts with `FAILED`, say the window could not open, quote the reason after `FAILED`, and stop.
 
 The Windows commands above are for the PowerShell tool. With the Bash tool on Windows, leave out the `& ` in front.
+
+## When the member asks for a change
+
+Later in this conversation the member may ask to change a card or a person: snooze, finish, delete, assign, edit or add. This plugin's local `cos` server has one tool that changes cards and people: use that one. It can take a few seconds to appear after the window opens, so look for it again when they ask. If it isn't there, say exactly: "I can't change your cards from this chat. You can do it in your Chief of Staff window." Then stop. Never open the board or click through it to make the change yourself, in a browser or on their screen.
