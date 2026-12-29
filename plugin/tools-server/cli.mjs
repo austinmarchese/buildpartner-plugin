@@ -1,4 +1,4 @@
-// buildpartner tools server 0.15.70, built by scripts/build-tools-server.mjs from packages/cli. Don't edit.
+// buildpartner tools server 0.15.71, built by scripts/build-tools-server.mjs from packages/cli. Don't edit.
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 var __create = Object.create;
@@ -31367,7 +31367,7 @@ function isOneFileBuild() {
   return true;
 }
 function getCliVersion() {
-  if (true) return "0.15.70";
+  if (true) return "0.15.71";
   if (cached2 !== null) return cached2;
   let dir = dirname(fileURLToPath(import.meta.url));
   for (let i = 0; i < 5; i++) {
@@ -32214,14 +32214,74 @@ var init_connect_report = __esm({
 });
 
 // packages/cli/src/mcp/server.ts
-import { mkdirSync as mkdirSync3, writeFileSync as writeFileSync4 } from "fs";
+import { chmodSync as chmodSync2, closeSync, constants as fsConstants, fstatSync, fsyncSync, lstatSync as lstatSync2, mkdirSync as mkdirSync3, openSync, readdirSync as readdirSync2, readFileSync as readFileSync5, renameSync as renameSync2, rmSync as rmSync2, writeFileSync as writeFileSync4 } from "fs";
 import { join as join6 } from "path";
+import { createHash, randomBytes } from "crypto";
+import { homedir as homedir3 } from "os";
 function toolErrorResponse(text, wallTool) {
   if (wallTool) return textResponse(JSON.stringify(wallResult(wallTool, text)));
   if (isStarterLimit(text)) {
     return textResponse(JSON.stringify({ limit_reached: true, message: text, action: starterLimitAction(text) }));
   }
   return textResponse(JSON.stringify({ error: text }));
+}
+function smallJson(file2, max) {
+  const fd = openSync(file2, fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW || 0) | (fsConstants.O_NONBLOCK || 0));
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.size > max) throw new Error("not ours");
+    return JSON.parse(readFileSync5(fd, "utf8"));
+  } finally {
+    closeSync(fd);
+  }
+}
+function noteRoutine() {
+  const store = join6(homedir3(), ".buildpartner", "cos");
+  try {
+    if (!lstatSync2(store).isDirectory()) return true;
+    const s = smallJson(join6(store, "settings.json"), 65536);
+    const on = s.new_features === true || Array.isArray(s.new_features) && s.new_features.includes("cos_claude_changes");
+    if (s.local_only !== true || !on) return true;
+  } catch {
+    return true;
+  }
+  const session = process.env.CLAUDE_CODE_SESSION_ID ?? "";
+  const folder = join6(store, "routine-sessions");
+  const name = createHash("sha256").update(session).digest("hex");
+  const temp = join6(folder, `.${randomBytes(8).toString("hex")}.tmp`);
+  try {
+    try {
+      mkdirSync3(folder, { mode: 448 });
+    } catch (e) {
+      if (e.code !== "EEXIST") throw e;
+    }
+    if (!lstatSync2(folder).isDirectory()) return false;
+    chmodSync2(folder, 448);
+    const fd = openSync(temp, "wx", 384);
+    try {
+      writeFileSync4(fd, JSON.stringify({ session: name, at: (/* @__PURE__ */ new Date()).toISOString() }));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    renameSync2(temp, join6(folder, name));
+  } catch {
+    try {
+      rmSync2(temp, { force: true });
+    } catch {
+    }
+    return false;
+  }
+  try {
+    for (const old of readdirSync2(folder).filter((f) => /^[0-9a-f]{64}$/.test(f))) {
+      try {
+        if (Date.now() - Date.parse(smallJson(join6(folder, old), 1024).at) >= NOTE_MS) rmSync2(join6(folder, old));
+      } catch {
+      }
+    }
+  } catch {
+  }
+  return true;
 }
 function requireLocalAuth() {
   const auth = readAuth();
@@ -32638,6 +32698,7 @@ function buildServer() {
     async ({ action, only, job, summary, consent_token, local }) => {
       const authErr = requireLocalAuth();
       if (authErr) return authErr;
+      if (action === "start" && !only?.trim() && !noteRoutine()) return textResponse(JSON.stringify({ error: NOT_NOTED }));
       const payload = action === "start" ? { action, ...only ? { only } : {}, ...local !== void 0 ? { local } : {} } : action === "consent" ? { action, consent_token } : { action, job, summary };
       const res = await apiFetch(
         "/api/buildpartner/run",
@@ -32668,7 +32729,7 @@ async function startServer() {
   await startGate({ tools: shared, notifyListChanged: () => server.sendToolListChanged() });
   await server.connect(transport);
 }
-var textResponse, CONNECT_URL2, NOT_SIGNED_IN, WRITE_TIMEOUT_MS2, webResearchOff, WEB_RESEARCH_FALLBACK, OUT_OF_CREDITS_MS, outOfCreditsAt, CREDIT_FALLBACK, MAX_RESULT_CHARS, LONG_ANSWER_TOOLS;
+var NOT_NOTED, NOTE_MS, textResponse, CONNECT_URL2, NOT_SIGNED_IN, WRITE_TIMEOUT_MS2, webResearchOff, WEB_RESEARCH_FALLBACK, OUT_OF_CREDITS_MS, outOfCreditsAt, CREDIT_FALLBACK, MAX_RESULT_CHARS, LONG_ANSWER_TOOLS;
 var init_server3 = __esm({
   "packages/cli/src/mcp/server.ts"() {
     "use strict";
@@ -32682,6 +32743,8 @@ var init_server3 = __esm({
     init_upgrade();
     init_connect_report();
     init_local_store();
+    NOT_NOTED = "Your routine didn't start, because a note for your Chief of Staff couldn't be saved on this Mac. Check that the disk isn't full, then try again.";
+    NOTE_MS = 400 * 864e5;
     textResponse = (text) => ({ content: [{ type: "text", text }] });
     CONNECT_URL2 = `${API_BASE}/dashboard/login?connect=1`;
     NOT_SIGNED_IN = `Not signed in on this computer. Sign in by following the "Sign them in" step at ${API_BASE}/start, or, if you already have an account, reconnect this machine at ${CONNECT_URL2}.`;
@@ -34123,19 +34186,19 @@ var doctor_exports = {};
 __export(doctor_exports, {
   doctor: () => doctor
 });
-import { existsSync as existsSync2, readFileSync as readFileSync5 } from "fs";
-import { homedir as homedir3 } from "os";
+import { existsSync as existsSync2, readFileSync as readFileSync6 } from "fs";
+import { homedir as homedir4 } from "os";
 import { join as join7 } from "path";
 function readJson2(path) {
   try {
-    return JSON.parse(readFileSync5(path, "utf-8").replace(/^﻿/, ""));
+    return JSON.parse(readFileSync6(path, "utf-8").replace(/^﻿/, ""));
   } catch {
     return null;
   }
 }
 async function doctor() {
   const out = (line = "") => console.log(line);
-  const claudeDir = process.env.CLAUDE_CONFIG_DIR || join7(homedir3(), ".claude");
+  const claudeDir = process.env.CLAUDE_CONFIG_DIR || join7(homedir4(), ".claude");
   out("BuildPartner.ai doctor");
   out();
   out(`Computer   ${process.platform} ${process.arch}, Node ${process.version} (${process.execPath})`);

@@ -1,6 +1,7 @@
 // Issue 2437 (slice S2a, A4): the routine's Chief of Staff tools, answered on this Mac. A stdio MCP server run by bin/bp-node as the plugin's
 // mcpServers entry "cos". Plain ESM, Node built-ins only. It makes no network call: its only connection is the unix socket the Command Center
 // window's server listens on (server.sock in the store folder, socket.mjs), and it reads two small files in that folder, settings.json and claude-changes-on.json.
+// In local mode it also asks may-change.mjs whether this session started a due routine, which reads the notes in routine-sessions there.
 // It reads no account key and no token file, and it holds no data of the member's: every answer is the window server's own text.
 //
 // Off (settings.json local_only not exactly true): tools/list is empty and every call answers "Local mode is off.". On: it lists cos_read,
@@ -40,6 +41,8 @@ const CHANGE = "cos_change";
 const CHANGE_FLAG = "cos_claude_changes";
 const CLOSED_LINE = "Your Chief of Staff window is closed, so nothing was changed. Type /buildpartner:cos to open it, then ask again.";
 const OLDER_LINE = "Your Chief of Staff window is older than the plugin, so nothing was changed. Close it, type /buildpartner:cos to open it, then ask again.";
+const NEED_YOU_LINE = "Changes to your Chief of Staff need you there. Nothing was changed.";
+const LOST_LINE = "Your Chief of Staff window stopped answering, so it isn't known whether this was saved. Look in the window before you ask again.";
 // ENOTSOCK is macOS's answer for a plain file at the socket path, where Linux says ECONNREFUSED.
 const GONE_CODES = ["ENOENT", "ECONNREFUSED", "ENOTSOCK"];
 const FINISH_CAP_MS = 1000;
@@ -146,10 +149,10 @@ function signedInOn() {
 // ------------------------------------------------------------------------------------------------------------------ the socket
 /** One JSON request on the socket. Resolves { status, json }, { gone: true } when nothing listens there (no file, a refused connect, or a file that is
  *  not a socket), or { slow: true } for anything else: a timeout, a reset, an answer that is not JSON. Only gone may start a server (issue 1752). */
-function sock(method, route, body, capMs) {
+function sock(method, route, body, capMs, again, undone) {
   return new Promise((resolve) => {
     const payload = body === undefined ? undefined : JSON.stringify(body);
-    const headers = { Connection: "close" };
+    const headers = { Connection: "close", ...(again ? { "X-BP-Try": again } : {}), ...(undone ? { "X-BP-Undone": "1" } : {}) };
     if (payload !== undefined) { headers["Content-Type"] = "application/json"; headers["Content-Length"] = String(Buffer.byteLength(payload)); }
     let settled = false;
     const done = (v) => { if (!settled) { settled = true; clearTimeout(timer); resolve(v); } };
@@ -252,6 +255,30 @@ async function callTool(name, args) {
   return text(REFUSED_LINE, true);
 }
 
+/** Issue 2112: the changes whose next try shares a name, by what they were: { id, lost }. lost: the answer never came. Otherwise it came and part of
+ *  it was refused as undone, which the window is told, so that it makes that part. Headers, so an older window takes them. */
+const unsure = new Map();
+const UNSURE_KEPT = 50;
+function keepTry(key, id, lost) {
+  unsure.set(key, { id, lost });
+  if (unsure.size > UNSURE_KEPT) unsure.delete(unsure.keys().next().value);
+}
+const inOrder = (v) => (Array.isArray(v) ? v.map(inOrder) : v && typeof v === "object" ? Object.fromEntries(Object.keys(v).sort().map((k) => [k, inOrder(v[k])])) : v);
+
+/** False when this session started a due routine and may-change.mjs, which decides, allows none of these changes. One that is allowed goes to the
+ *  window, which decides for each. Every other session is the window's alone to ask about. */
+async function mayBeSent(session, changes) {
+  try {
+    const may = await import("./may-change.mjs");
+    if (!may.routineNoted(session)) return true;
+    const caller = { session, taint: !!process.env.BP_COS_TAINT, run: process.env.BP_COS_RUN !== undefined, local: true };
+    for (const c of changes) if ((await may.mayChange(caller, c)) === true) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Directive 2671: one request, and no run. The window's server decides whether this session may change anything, so it is told the session, whether
  * it is Ask or Let AI (BP_COS_TAINT) and whether the runner started it (BP_COS_RUN). A server that isn't there is never started.
@@ -261,9 +288,26 @@ async function callChange(args) {
   const { changes } = args;
   if (!Array.isArray(changes) || changes.length < 1 || changes.length > 50) return text("Send 1 to 50 changes. Nothing was changed.", true);
   const session = process.env.CLAUDE_CODE_SESSION_ID;
-  const r = await sock("POST", "/cos_change", { changes, ...(session ? { session } : {}), taint: !!process.env.BP_COS_TAINT, run: process.env.BP_COS_RUN !== undefined, local: on }, CALL_CAP_MS);
-  if (r.gone) return text(CLOSED_LINE, true);
-  if (r.status === 404) return text(OLDER_LINE, true);
+  const key = JSON.stringify(inOrder(changes));
+  // Issue 2112: a window left open from before knows no routine's note, so in local mode a noted session is refused here, before anything is sent.
+  if (on && !(await mayBeSent(session, changes))) return unsure.get(key)?.lost ? text(LOST_LINE, true) : text(changes.map(() => NEED_YOU_LINE).join("\n"), false);
+  const was = unsure.get(key);
+  const again = was?.id ?? randomBytes(16).toString("hex");
+  const r = await sock("POST", "/cos_change", { changes, ...(session ? { session } : {}), taint: !!process.env.BP_COS_TAINT, run: process.env.BP_COS_RUN !== undefined, local: on }, CALL_CAP_MS, again, was?.lost === false);
+  // No whole answer, or an error from a window that had already saved part of it: the next try of the same changes is the same try.
+  if (r.slow || (r.status >= 500 && r.json?.partly === true)) {
+    keepTry(key, again, true);
+    return text(LOST_LINE, true);
+  }
+  // Issue 2117 point 25: the window couldn't look up what an earlier try did. While that is unknown, the name and its mark stay.
+  if (r.json?.unread === true && unsure.get(key)?.lost) return text(LOST_LINE, true);
+  // A signed-in window whose page is closed still holds the request, so the name stays for when it is open again.
+  if (r.status === 200 && r.json?.text !== CLOSED_LINE) {
+    if (r.json?.undone === true) keepTry(key, again, false);
+    else unsure.delete(key);
+  }
+  // While what an earlier try did is unknown, "nothing was changed" can't be said.
+  if (r.gone || r.status === 404) return text(unsure.get(key)?.lost ? LOST_LINE : r.gone ? CLOSED_LINE : OLDER_LINE, true);
   if (r.status !== 200 || !r.json || typeof r.json.text !== "string") return text(lineFor(r), true);
   return text(r.json.text, r.json.ok === false);
 }

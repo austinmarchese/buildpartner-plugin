@@ -20,10 +20,13 @@ const HELD_MS = 10 * 60_000;
 const PAGE_MS = 30_000;
 /** How long a page's question waits for a request. Below PAGE_MS, so a window in the background, whose timers run once a minute, still counts. */
 const WAIT_MS = 20_000;
+const DONE_KEPT = 50;
 const NOTE_EVERY_MS = 60 * 60_000;
 
 const CLOSED = "Your Chief of Staff window is closed, so nothing was changed. Type /buildpartner:cos to open it, then ask again.";
 const FULL = `${HELD} requests from Claude are already waiting in your Chief of Staff window. Nothing was changed.`;
+/** The tools server's sentence for a lost answer, true here too: only the page knows what came of the click. */
+const LOST = "Your Chief of Staff window stopped answering, so it isn't known whether this was saved. Look in the window before you ask again.";
 const GONE = { code: "gone", error: "This request from Claude ran out. Nothing was changed. Ask Claude again." };
 const BAD = { code: "bad_request", error: "That request could not be read, so refresh the page and try again." };
 
@@ -47,6 +50,8 @@ export function claudeAsks({ now = Date.now } = {}) {
   /** When a page of this account last asked, and how many of its questions wait for an answer. */
   const pages = new Map();
   let held = [];
+  /** Issue 2112: the tries the member has answered, by name, until when. */
+  const done = new Map();
   let waiting = [];
   let socket = null;
   let changing = Promise.resolve();
@@ -64,7 +69,7 @@ export function claudeAsks({ now = Date.now } = {}) {
     if (writeNote(on)) noted = { on, at: now() };
   }
 
-  async function changeAsked(res, b) {
+  async function changeAsked(res, b, tryId) {
     const said = (ok, text) => out(res, 200, { ok, text });
     const sent = b.changes;
     if (otherMode(b, false)) return out(res, 404, '{"code":"not_found"}');
@@ -76,13 +81,18 @@ export function claudeAsks({ now = Date.now } = {}) {
     for (const c of sent) may.push((await mayChange(caller, c)) === true);
     // The member is asked about a request as a whole.
     if (may.includes(false)) return said(true, sent.map(() => NEED_YOU).join("\n"));
+    inTime();
+    const asks = `Your Chief of Staff window is asking you to confirm ${sent.length === 1 ? "1 change" : `${sent.length} changes`}.`;
+    // Sent again after a lost answer: it is never shown a second time.
+    const before = tryId ? held.find((a) => a.tryId === tryId) : null;
+    if (before) return here(before.owner) ? said(true, asks) : said(false, CLOSED);
+    if (tryId && done.get(tryId) > now()) return said(false, LOST);
     const asking = [...new Set(owners.values())].filter(here);
     if (asking.length !== 1) return said(false, CLOSED);
-    inTime();
     if (held.filter((a) => a.owner === asking[0]).length >= HELD) return said(false, FULL);
-    held.push({ id: randomBytes(16).toString("hex"), owner: asking[0], changes: sent, until: now() + HELD_MS });
+    held.push({ id: randomBytes(16).toString("hex"), owner: asking[0], changes: sent, until: now() + HELD_MS, tryId });
     tell();
-    return said(true, `Your Chief of Staff window is asking you to confirm ${sent.length === 1 ? "1 change" : `${sent.length} changes`}.`);
+    return said(true, asks);
   }
 
   async function open() {
@@ -93,7 +103,8 @@ export function claudeAsks({ now = Date.now } = {}) {
         if (req.method !== "POST" || req.url !== "/cos_change") { req.resume(); return out(res, 404, '{"code":"not_found"}'); }
         const got = await readBody(req);
         if (got.status) return out(res, got.status, got.status === 413 ? '{"code":"too_large"}' : '{"code":"bad_request"}');
-        return await changeAsked(res, got.body);
+        const tryId = req.headers["x-bp-try"];
+        return await changeAsked(res, got.body, /^[0-9a-f]{32}$/.test(tryId ?? "") ? tryId : null);
       } catch {
         if (!res.headersSent) out(res, 500, '{"code":"error"}');
       }
@@ -178,6 +189,8 @@ export function claudeAsks({ now = Date.now } = {}) {
       const one = held.find((a) => a.id === body.id && a.owner === owners.get(sess));
       if (!one) return { status: 404, body: GONE };
       held = held.filter((a) => a !== one);
+      if (one.tryId) done.set(one.tryId, now() + HELD_MS);
+      if (done.size > DONE_KEPT) done.delete(done.keys().next().value);
       tell();
       return { status: 200, body: { ok: true } };
     },

@@ -5,6 +5,8 @@
 //   { "schema": 1, "owners": { "<owner>": [ { id, kind: "card"|"person"|"note", what, before, after, at } ] } }
 // The owner is "local" in local mode, and signed in the account the server knows, as in people-notes.mjs. before is the exact earlier row, null for an
 // addition; after is the row the change left. Entries are kept 30 days, at most 500 for an owner. A file that can't be read is left as it is.
+// Issue 2112: "tries", beside owners, is what a cos_change that may be sent again set out to do (socket.mjs): kept a day, at most 20.
+// The window also remembers the tries it wrote or read, within the same limits: for when the file is removed or can't be written.
 // It has its own lock file and never takes the store's: it is called while the list's lock is held.
 
 import { randomBytes } from "node:crypto";
@@ -17,6 +19,8 @@ const SCHEMA = 1;
 const MAX_BYTES = 8 * 1024 * 1024;
 const KEPT = 500;
 const KEPT_MS = 30 * 86_400_000;
+const TRIES_KEPT = 20;
+const TRY_MS = 86_400_000;
 const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 5_000;
 const KINDS = ["card", "person", "note"];
@@ -32,8 +36,22 @@ const no = (code) => ({ code, error: SAID[code] });
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const isEntry = (e) => isObj(e) && typeof e.id === "string" && KINDS.includes(e.kind) && typeof e.at === "string" && "before" in e && "after" in e;
 
-/** The entries by owner, or null when the file is there but isn't one this module wrote. */
-function readAll() {
+/** How a row or a note was before: absent in an older record. */
+const isRow = (v) => v === null || isObj(v);
+/** A record that is out of date or isn't one this module wrote counts as none. */
+const isTry = (t) => isObj(t) && Date.now() - Date.parse(t.at) < TRY_MS && [t.answers, t.rows, t.notes, t.undone ?? []].every(Array.isArray) && t.rows.every((r) => isObj(r) && Array.isArray(r.is) && (r.was === undefined || isRow(r.was)))
+  && t.notes.every((n) => isObj(n) && Array.isArray(n.bodies) && n.bodies.every((b) => isObj(b) && isObj(b.person))
+    && (n.was === undefined || (Array.isArray(n.was) && n.was.every((w) => isObj(w) && typeof w.id === "string" && isRow(w.before)))));
+const triesIn = (v) => Object.fromEntries(Object.entries(isObj(v) ? v : {}).filter(([, t]) => isTry(t)).slice(-TRIES_KEPT));
+
+/** The tries as this window knows them. Newer than the file where a mark could not be written, so it is asked first. */
+let remembered = {};
+/** As the file would give it back, and nobody else's object. */
+const copy = (t) => JSON.parse(JSON.stringify(t));
+const remember = (id, t) => { remembered = triesIn({ ...remembered, [id]: copy(t) }); };
+
+/** { owners, tries }, or null when the file is there but isn't one this module wrote. */
+function readFile() {
   let fd = null;
   try {
     fd = fs.openSync(path.join(storeDir(), NAME), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0) | (fs.constants.O_NONBLOCK || 0));
@@ -41,22 +59,24 @@ function readAll() {
     if (!st.isFile() || st.size > MAX_BYTES) return null;
     const v = JSON.parse(fs.readFileSync(fd, "utf8"));
     const fine = isObj(v) && v.schema === SCHEMA && isObj(v.owners) && Object.values(v.owners).every((list) => Array.isArray(list) && list.every(isEntry));
-    return fine ? v.owners : null;
+    return fine ? { owners: v.owners, tries: triesIn(v.tries) } : null;
   } catch (e) {
-    return e && e.code === "ENOENT" ? {} : null;
+    return e && e.code === "ENOENT" ? { owners: {}, tries: {} } : null;
   } finally {
     if (fd !== null) fs.closeSync(fd);
   }
 }
 
+const textFor = (owners, tries) => JSON.stringify({ schema: SCHEMA, owners, ...(Object.keys(tries).length ? { tries } : {}) });
+
 /** Whole or not at all: a new file next to the old one, on the disk, then renamed over it. */
-function writeAll(owners) {
+function writeAll(owners, tries) {
   const file = path.join(storeDir(), NAME);
   const temp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
   let fd = null;
   try {
     fd = fs.openSync(temp, "wx", 0o600);
-    fs.writeFileSync(fd, JSON.stringify({ schema: SCHEMA, owners }));
+    fs.writeFileSync(fd, textFor(owners, tries));
     fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = null;
@@ -93,18 +113,20 @@ async function locked(fn) {
 /** The entries still in date, the oldest first, at most 500. */
 const inDate = (list) => (list ?? []).filter((e) => Date.now() - Date.parse(e.at) < KEPT_MS).slice(-KEPT);
 
-/** One locked change of the file. fn(owners) answers { owners?, result }. */
+/** One locked change of the file. fn(owners, tries) answers { owners?, tries?, result }. */
 async function write(fn) {
   try {
     return await locked(() => {
-      const owners = readAll();
-      if (!owners) return no("copies_unreadable");
-      const got = fn(owners);
-      if (got.owners) {
+      const file = readFile();
+      if (!file) return no("copies_unreadable");
+      const got = fn(file.owners, file.tries);
+      if (got.owners || got.tries) {
         // Whatever ran out goes from every owner's list, not only the one written.
-        const left = Object.fromEntries(Object.entries(got.owners).map(([o, list]) => [o, inDate(list)]));
-        while (Buffer.byteLength(JSON.stringify({ schema: SCHEMA, owners: left })) > MAX_BYTES) Object.values(left).sort((a, b) => b.length - a.length)[0].shift();
-        writeAll(left);
+        const left = Object.fromEntries(Object.entries(got.owners ?? file.owners).map(([o, list]) => [o, inDate(list)]));
+        let tries = triesIn(got.tries ?? file.tries);
+        if (Buffer.byteLength(textFor(left, tries)) > MAX_BYTES) tries = {};
+        while (Buffer.byteLength(textFor(left, tries)) > MAX_BYTES) Object.values(left).sort((a, b) => b.length - a.length)[0].shift();
+        writeAll(left, tries);
       }
       return got.result;
     });
@@ -113,10 +135,34 @@ async function write(fn) {
   }
 }
 
-/** Keeps the entries. { ok: true }, or { code, error } and nothing kept. */
-export async function keep(owner, entries) {
+/** Keeps the entries, and with them in the same write the record of a try, as [id, record]. { ok: true }, or { code, error } and nothing kept. */
+export async function keep(owner, entries, trial = null) {
   if (!OWNER.test(owner) || !Array.isArray(entries) || !entries.every(isEntry)) return no("bad_request");
-  return write((owners) => ({ owners: { ...owners, [owner]: [...(owners[owner] ?? []), ...entries] }, result: { ok: true } }));
+  const got = await write((owners, tries) => ({ owners: { ...owners, [owner]: [...(owners[owner] ?? []), ...entries] }, ...(trial ? { tries: { ...tries, [trial[0]]: trial[1] } } : {}), result: { ok: true } }));
+  // Only what was saved is remembered.
+  if (got.ok && trial) remember(...trial);
+  return got;
+}
+
+/** { rec }, the record of this try or null. { unread } when the file can't be read: then the try is not to be gone on with, remembered or not,
+ *  since what it did can't be judged without the copies. */
+export function tried(id) {
+  const file = readFile();
+  if (!file) return { unread: no("copies_unreadable") };
+  const rec = triesIn(remembered)[id] ?? file.tries[id];
+  if (!rec) return { rec: null };
+  remember(id, rec);
+  return { rec: copy(rec) };
+}
+
+/** Notes how far a try has come. A mark that can't be written is remembered all the same. */
+export async function mark(id, change) {
+  const known = remembered[id] ?? readFile()?.tries[id];
+  if (!known) return;
+  const t = copy(known);
+  change(t);
+  remember(id, t);
+  await write((_owners, tries) => (tries[id] ? { tries: { ...tries, [id]: t }, result: null } : { result: null }));
 }
 
 /** Signed in: keeps one entry, in the place of the one for the same change. { ok: true }, or { code, error }. */
@@ -135,7 +181,7 @@ const isSame = (a, b) => a.id === b.id && a.kind === b.kind && a.at === b.at;
 /** { entries }, the newest first, or { code, error }. */
 export function list(owner) {
   if (!OWNER.test(owner)) return no("bad_request");
-  const owners = readAll();
+  const owners = readFile()?.owners;
   return owners ? { entries: inDate(owners[owner]).reverse() } : no("copies_unreadable");
 }
 

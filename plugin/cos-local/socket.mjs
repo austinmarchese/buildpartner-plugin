@@ -13,6 +13,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { randomBytes, randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
 const MAX_BODY = 1024 * 1024;
 /** What the run says about itself: no item text ever reaches the run list or run_plan (spec B3). */
@@ -91,6 +92,112 @@ const isPersonChange = (c) => !!c && typeof c === "object" && "person" in c && !
 export function sendChange(_change) {
   return null;
 }
+
+const byId = (all, id) => all.find((x) => x?.id === id) ?? null;
+const noteKey = (line) => line.trim().toLowerCase();
+/** The entry of the notes that a change still to be written is about. */
+const noted = (all, person) => all.find((p) => (person.id ? p.id === person.id : p.ref === person.ref)) ?? null;
+const hasLine = (entry, line) => (entry?.note ?? "").split("\n").some((l) => noteKey(l) === noteKey(line));
+/** Whether the notes already say everything this change was to make them say. */
+const says = (all, bodies) => !!all && bodies.every((b) => {
+  const entry = noted(all, b.person);
+  if ("add" in b) return hasLine(entry, b.add);
+  if ("drop" in b) return !hasLine(entry, b.drop);
+  return ["role", "owns"].every((k) => !(k in b) || entry?.[k] === b[k]);
+});
+
+/** What the window writes of its own accord, which no change is judged by. */
+const BOOKKEEPING = ["updated_at", "state_reason", "closed_at", "excerpt_drop_after"];
+/** Whether every field the change altered is as it was. With no copy left to say which those are, every field has to be. */
+function asBefore(was, after, now) {
+  const keys = Object.keys({ ...was, ...now }).filter((k) => !BOOKKEEPING.includes(k));
+  // A field that wasn't there and one that is null say the same.
+  const differs = (a, b, k) => !isDeepStrictEqual(a?.[k] ?? null, b?.[k] ?? null);
+  const altered = after === undefined ? keys : keys.filter((k) => differs(was, after, k));
+  return !!now && altered.length > 0 && !altered.some((k) => differs(now, was, k));
+}
+
+/**
+ * The notes of a try that are as before again, judged by the fields each altered. Two on one entry build on each other, so one is also back where the
+ * entry is as before an earlier one. An entry that is as the try left it has nothing back. One not marked done counts only when Undo took a copy.
+ */
+function notesBack(rec, notes, mine) {
+  const out = [], seen = new Map();
+  const all = rec.notes.flatMap((n) => (n.was ?? []).map((w) => ({ n, w, key: `${w.id} ${n.at ?? rec.at}` })));
+  for (const { n, w, key } of all) {
+    const earlier = [...(seen.get(key) ?? []), w.before];
+    seen.set(key, earlier);
+    const copies = mine.filter((e) => e.kind === "note" && `${e.id} ${e.at}` === key);
+    const fields = [...new Set(n.bodies.flatMap((b) => ("add" in b || "drop" in b ? ["note"] : ["role", "owns"].filter((k) => k in b))))];
+    const now = byId(notes, w.id), as = (other) => fields.every((k) => (now?.[k] ?? null) === (other?.[k] ?? null));
+    const taken = copies.length < all.filter((x) => x.key === key).length;
+    if ((n.done || taken) && !(!taken && as(copies[0]?.after)) && earlier.some(as)) out.push(n.i);
+  }
+  return out;
+}
+
+/**
+ * Issue 2112: what is left of a try that stopped part way, decided from what is stored. Null when none of it was saved, so the changes are made as new.
+ * A row that is as the change left it was saved; one still as it was before is saved now; any other was changed since, and its change is not made.
+ * rec.done: the list was saved, so nothing in it is made a second time, whatever the member did with it afterwards.
+ * What the member has put back since (Undo, or an added row removed) is not made again and not said to be there: was, in the record, is how it was.
+ * may: what is allowed now. Something still to be written is written only when every change it belongs to is; held says that something was not.
+ * A row or note marked done, or with its own time, is from a record that had a part made again. undone: the changes that are back.
+ */
+function resume(rec, { items, team }, notes, mine, may) {
+  const lists = { card: items, person: team };
+  const rows = rec.rows.map((r) => {
+    const copy = mine.find((e) => e.kind === r.kind && e.id === r.id && e.at === (r.at ?? rec.at)) ?? null, now = byId(lists[r.kind], r.id);
+    // An added row that is there under its id was saved, whatever was done with it since.
+    const saved = (r.was === null && now !== null) || (!!copy && isDeepStrictEqual(now, copy.after));
+    // As the try left it is never put back, also where the try itself dropped or reopened the row.
+    const left = !!copy && isDeepStrictEqual(now, copy.after);
+    const back = !left && ((r.was === null && now?.state === "dropped" && !r.dropped) || (!!(rec.done || r.done) && (r.was === null ? now === null : !!r.was && asBefore(r.was, copy?.after, now))));
+    return { ...r, copy, saved, back, open: !!copy && isDeepStrictEqual(now, copy.before) };
+  });
+  if (!rec.done && !rows.some((r) => r.done || r.saved) && !rec.notes.some((n) => n.done || says(notes, n.bodies))) return null;
+  const answers = [...rec.answers], failed = new Set(), events = { card: [], person: [] };
+  const undone = new Set([...rows.filter((x) => x.back).flatMap((r) => r.is), ...(notes ? notesBack(rec, notes, mine) : [])]);
+  for (const i of undone) { answers[i] = NOT_NOW; failed.add(i); }
+  let held = false;
+  for (const r of rec.done ? [] : rows.filter((x) => !x.done && !x.saved && !x.back)) {
+    if (!r.is.every((i) => may[i])) {
+      for (const i of r.is) { answers[i] = NEED_YOU; failed.add(i); }
+      held = true;
+      continue;
+    }
+    if (!r.open) {
+      for (const i of r.is) { answers[i] = NOT_NOW; failed.add(i); }
+      continue;
+    }
+    const all = lists[r.kind], after = r.copy.after;
+    lists[r.kind] = after === null ? all.filter((x) => x.id !== r.id) : byId(all, r.id) ? all.map((x) => (x.id === r.id ? after : x)) : [...all, after];
+    events[r.kind].push(r.event);
+  }
+  const unsaid = rec.notes.filter((n) => !n.done && !failed.has(n.i) && !says(notes, n.bodies));
+  for (const n of unsaid.filter((x) => !may[x.i])) {
+    // With the person already on the list, "Nothing was changed" would not be true.
+    answers[n.i] = rows.some((r) => r.is.includes(n.i) && (rec.done || r.done || r.saved)) ? unnoted(n.name) : NEED_YOU;
+    held = true;
+  }
+  const toWrite = unsaid.filter((n) => may[n.i])
+    .map((n) => [n.i, { at: n.at ?? rec.at, name: n.name, bodies: n.bodies.filter((b) => !("add" in b && hasLine(noted(notes ?? [], b.person), b.add))) }]);
+  return {
+    answers,
+    toWrite,
+    held,
+    undone: [...undone],
+    plan: {
+      result: null,
+      ...(events.card.length ? { items: lists.card, itemsEvents: events.card } : {}),
+      ...(events.person.length ? { people: lists.person, teamEvents: events.person } : {}),
+    },
+  };
+}
+
+const unnoted = (name) => `${name} is on your team, but the notes couldn't be saved. Add them in the Chief of Staff window.`;
+/** A value as a store file gives it back. */
+const asStored = (v) => JSON.parse(JSON.stringify(v));
 
 const reply = (r) => ({ ok: r.ok, text: r.text, ...(r.data !== undefined ? { data: r.data } : {}), ...(r.kind ? { kind: r.kind } : {}) });
 
@@ -379,22 +486,32 @@ export async function startSocket(L) {
    * on the lists as the one before left them, inside one locked write of the list and the Team list. The copies for Undo are written first: without
    * them nothing changes. What is written about a person is a second write, after it, with copies of its own.
    */
-  async function change(res, b) {
+  async function change(res, b, tryId, seen) {
     // The tools server checks the flag too. Off, this route is not there.
     if (L.changesOn?.() !== true || otherMode(b, true)) return out(res, 404, '{"code":"not_found"}');
     const sent = b.changes;
     if (!Object.keys(b).every((k) => CHANGE_KEYS.includes(k))) return out(res, 200, reply({ ok: false, text: "Unknown field. Nothing was changed." }));
     if (!Array.isArray(sent) || sent.length < 1 || sent.length > MAX_CHANGES) return out(res, 200, reply({ ok: false, text: `Send 1 to ${MAX_CHANGES} changes. Nothing was changed.` }));
     const [{ mayChange }, copies] = await Promise.all([import("./may-change.mjs"), import("./claude-changes.mjs")]);
-    const caller = { session: b.session, taint: b.taint, run: b.run };
+    // This route is there in local mode only, so it is this server that says so, never the body.
+    const caller = { session: b.session, taint: b.taint, run: b.run, local: true };
     const may = [];
     for (const c of sent) may.push((await mayChange(caller, c)) === true);
-    if (!may.includes(true)) return out(res, 200, reply({ ok: true, text: may.map(() => NEED_YOU).join("\n") }));
-    const people = sent.some((c, i) => may[i] && isPersonChange(c)) ? await import("./people-notes.mjs") : null;
+    const { rec, unread } = tryId ? copies.tried(tryId) : {};
+    // Issue 2117 point 25: an earlier try may have saved all of this, and the file may be readable again a moment later, so nothing is planned.
+    // unread: the tools server then keeps the name, and doesn't say that nothing was changed.
+    if (unread) return out(res, 200, { ...reply({ ok: false, text: unread.error }), unread: true, ...(seen ? { undone: true } : {}) });
+    // With a record of an earlier try, what that one saved is still to be said.
+    if (!may.includes(true) && !rec) return out(res, 200, reply({ ok: true, text: may.map(() => NEED_YOU).join("\n") }));
+    const people = rec?.notes.length || sent.some((c, i) => may[i] && isPersonChange(c)) ? await import("./people-notes.mjs") : null;
     // What is still to be written about people once the Team list is stored: [the answer's place, the plan].
     const toWrite = [];
-    const answers = [];
+    let answers = [];
     let at = "";
+    let resumed = null, recorded = false;
+    // What an earlier try refused as undone, to be made now as a new change. Only once the tools server has had that answer.
+    const redo = seen ? rec?.undone ?? [] : [];
+    let undone = [];
     const kept = [];
     const takeBack = async () => { for (const e of kept.splice(0)) await copies.take("local", e.id); };
     let got;
@@ -404,29 +521,54 @@ export async function startSocket(L) {
         at = now.toISOString();
         const theirs = people?.listNotes("local");
         const noNotes = theirs && theirs.status !== 200 ? theirs.body.error : null;
-        const ctx = { items, rules, people: team, notes: theirs?.body.people ?? [], now, uuid: randomUUID, handedOffAt: L.handedOffAt?.() === true, tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
-        const itemsEvents = [], teamEvents = [], first = new Map();
+        // The record without what is made again.
+        const old = rec && { ...rec, rows: rec.rows.map((r) => ({ ...r, is: r.is.filter((i) => !redo.includes(i)) })).filter((r) => r.is.length), notes: rec.notes.filter((n) => !redo.includes(n.i)) };
+        if (rec) resumed = resume(old, { items, team }, noNotes ? null : theirs?.body.people ?? [], copies.list("local").entries ?? [], may);
+        if (resumed) {
+          answers = resumed.answers;
+          toWrite.push(...resumed.toWrite);
+          undone = [...new Set([...(rec.undone ?? []).filter((i) => !redo.includes(i)), ...resumed.undone])];
+          if (!redo.length) { at = rec.at; return resumed.plan; }
+        }
+        // Which answers each changed row has a part in, and the line the list's log gets for it.
+        const parts = new Map(), events = new Map();
+        const ctx = { added: new Set(), items: resumed?.plan.items ?? items, rules, people: resumed?.plan.people ?? team, notes: theirs?.body.people ?? [], now, uuid: randomUUID, handedOffAt: L.handedOffAt?.() === true, tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
+        const itemsEvents = [...(resumed?.plan.itemsEvents ?? [])], teamEvents = [...(resumed?.plan.teamEvents ?? [])], first = new Map(), mark = toWrite.length;
         for (const [i, c] of sent.entries()) {
-          if (!may[i]) { answers.push(NEED_YOU); continue; }
+          if (resumed && !redo.includes(i)) continue;
+          if (!may[i]) { answers[i] = NEED_YOU; if (resumed) undone.push(i); continue; }
           const person = isPersonChange(c);
           const plan = person ? L.core.planClaudePeople : L.core.planClaudeCards;
-          if (!plan) { answers.push(NOT_YET); continue; }
-          if (person && noNotes && ["role", "takes_care_of", "facts"].some((k) => k in c)) { answers.push(noNotes); continue; }
+          if (!plan) { answers[i] = NOT_YET; continue; }
+          if (person && noNotes && ["role", "takes_care_of", "facts"].some((k) => k in c)) { answers[i] = noNotes; continue; }
           let r;
-          try { r = plan(ctx, [c]); } catch { answers.push(NOT_NOW); continue; }
-          answers.push(...r.answers);
+          try { r = plan(ctx, [c]); } catch { answers[i] = NOT_NOW; continue; }
+          answers[i] = r.answers[0];
           for (const n of r.notes ?? []) toWrite.push([i, n]);
           if (r.notesAfter) ctx.notes = r.notesAfter;
           if (!r.before?.length) continue;
+          for (const e of r.before) parts.set(e.id, [...(parts.get(e.id) ?? []), i]);
+          for (const e of person ? r.teamEvents : r.itemsEvents) events.set(e.id, e);
           if (person) { ctx.people = r.people; teamEvents.push(...r.teamEvents); }
           else { ctx.items = r.items; itemsEvents.push(...r.itemsEvents); }
           const kind = person ? "person" : "card";
           for (const e of r.before) if (!first.has(`${kind} ${e.id}`)) first.set(`${kind} ${e.id}`, { id: e.id, kind, what: e.what, before: e.row });
         }
         const entries = [...first.values()].map((e) => ({ ...e, after: (e.kind === "card" ? ctx.items : ctx.people).find((x) => x.id === e.id) ?? null, at: now.toISOString() }));
-        if (!entries.length) return { result: null };
-        const saved = await copies.keep("local", entries);
-        if (!saved.ok) { toWrite.length = 0; return { result: reply({ ok: false, text: saved.error }) }; }
+        if (!resumed && !entries.length && !(tryId && toWrite.length)) return { result: null };
+        const rows = entries.map((e) => ({ kind: e.kind, id: e.id, is: parts.get(e.id), event: events.get(e.id), was: e.before, dropped: e.after?.state === "dropped" }));
+        const planned = toWrite.slice(mark).map(([i, n]) => ({ i, name: n.name, bodies: n.bodies }));
+        // With a part made again it stays one record, kept as long as the first try's: what stands is marked done, and what is new has its own time.
+        const record = !resumed ? { at, answers, rows, notes: planned } : {
+          ...old, answers, undone, done: false,
+          rows: [...old.rows.map((r) => (rec.done ? { ...r, done: true } : r)), ...rows.map((r) => ({ ...r, at }))],
+          notes: [...old.notes, ...planned.map((n) => ({ ...n, at }))],
+        };
+        const saved = await copies.keep("local", entries, tryId ? [tryId, record] : null);
+        recorded = !!tryId && saved.ok;
+        // Where a part was to be made again, the try keeps its name, so that the next ask doesn't make the rest a second time. By the header and not
+        // the record: with the copies unreadable there is no record to go by.
+        if (!saved.ok) { toWrite.length = 0; return { result: { ...reply({ ok: false, text: saved.error }), ...(seen ? { undone: true } : {}) } }; }
         kept.push(...entries);
         return {
           result: null,
@@ -435,30 +577,77 @@ export async function startSocket(L) {
         };
       });
     } catch (e) {
+      const [status, body] = storeError(e);
+      // A part that was being made again and isn't stored: the record goes back to what it was.
+      if (resumed && redo.length && rec.done && !(await left(kept))) {
+        await takeBack();
+        await copies.mark(tryId, (r) => { Object.assign(r, rec); });
+        return out(res, status, body);
+      }
+      // A save that failed can still have left some of it behind: then the copies stay, and the answer says so.
+      if (resumed || (await left(kept))) return out(res, status, { ...JSON.parse(body), partly: true });
       // The list was not saved, so there is nothing to undo.
       await takeBack();
-      return storeFail(res, e);
+      return out(res, status, body);
     }
     if (got.code) return out(res, 503, JSON.stringify({ code: got.code, file: got.file }));
     if (got.result) return out(res, 200, got.result);
-    for (const [i, n] of toWrite) {
-      const what = sent[i].do;
-      const noted = [];
-      const wrote = await people.changeMany("local", n.bodies, async (changes) => {
-        const saved = await copies.keep("local", changes.map((c) => ({ ...c, kind: "note", what, at })));
-        if (saved.ok) noted.push(...changes);
-        return saved;
-      });
-      if (wrote.status === 200) continue;
-      // Not written, so there is nothing to undo.
-      for (const c of noted) await copies.take("local", c.id, "note");
-      answers[i] = `${n.name} is on your team, but the notes couldn't be saved. Add them in the Chief of Staff window.`;
+    try {
+      // Held back now is not done: the record stays open, so a later try doesn't answer as if it had been.
+      if (resumed && !redo.length) recorded = !resumed.held;
+      const done = recorded && !resumed?.held;
+      if (done || undone.length) await copies.mark(tryId, (r) => { if (done) r.done = true; if (resumed) r.undone = undone; });
+      for (const [i, n] of toWrite) {
+        const what = sent[i].do;
+        const noted = [];
+        const wrote = await people.changeMany("local", n.bodies, async (changes) => {
+          const saved = await copies.keep("local", changes.map((c) => ({ ...c, kind: "note", what, at: n.at ?? at })));
+          if (saved.ok) noted.push(...changes);
+          // How the notes were, on record before they are written, so that a later try can tell an Undo from a write that never came.
+          if (saved.ok && recorded) await copies.mark(tryId, (r) => { const note = r.notes.find((x) => x.i === i); if (note) note.was = changes.map((c) => ({ id: c.id, before: c.before })); });
+          return saved;
+        });
+        if (wrote.status === 200) {
+          if (recorded) await copies.mark(tryId, (r) => { const note = r.notes.find((x) => x.i === i); if (note) note.done = true; });
+          continue;
+        }
+        // Not written, so there is nothing to undo.
+        for (const c of noted) await copies.take("local", c.id, "note");
+        if (recorded) await copies.mark(tryId, (r) => { const note = r.notes.find((x) => x.i === i); if (note) delete note.was; });
+        answers[i] = unnoted(n.name);
+      }
+      // Part of it was refused as undone: the tools server asks under this try's name once more, and that part is made then.
+      const part = undone.length > 0 && undone.length < sent.length;
+      return out(res, 200, { ...reply({ ok: true, text: answers.join("\n") }), ...(part ? { undone: true } : {}) });
+    } catch {
+      return out(res, 500, '{"code":"error","partly":true}');
     }
-    return out(res, 200, reply({ ok: true, text: answers.join("\n") }));
+  }
+
+  /** Whether any of these changes is in the lists as stored. A list that can't be read counts as yes: then nobody knows. */
+  async function left(entries) {
+    if (!entries.length) return false;
+    try {
+      const { readItems, readTeam } = await import("./store.mjs");
+      const now = { card: readItems().items, person: readTeam().people };
+      return entries.some((e) => !now[e.kind] || isDeepStrictEqual(byId(now[e.kind], e.id), asStored(e.after)));
+    } catch {
+      return true;
+    }
+  }
+
+  /** Tries of the same changes never run at once: the second waits, then reads what the first did. */
+  const running = new Map();
+  async function changeOnce(res, b, header, seen) {
+    const tryId = typeof header === "string" && START_RE.test(header) ? header : null;
+    if (!tryId) return change(res, b, null, false);
+    const run = Promise.resolve(running.get(tryId)).catch(() => {}).then(() => change(res, b, tryId, seen === "1"));
+    running.set(tryId, run);
+    try { return await run; } finally { if (running.get(tryId) === run) running.delete(tryId); }
   }
 
   const routes = {
-    "/cos_change": change,
+    "/cos_change": changeOnce,
     async "/run_start"(res, b) {
       const key = typeof b.start === "string" && START_RE.test(b.start) ? b.start : null;
       const going = (key && starts.get(key)) || newRun(b);
@@ -557,7 +746,7 @@ export async function startSocket(L) {
       if (!route) { req.resume(); return out(res, 404, '{"code":"not_found"}'); }
       const got = await readBody(req);
       if (got.status) return out(res, got.status, got.status === 413 ? '{"code":"too_large"}' : '{"code":"bad_request"}');
-      return await route(res, got.body);
+      return await route(res, got.body, req.headers["x-bp-try"], req.headers["x-bp-undone"]);
     } catch {
       if (!res.headersSent) out(res, 500, '{"code":"error"}');
     }

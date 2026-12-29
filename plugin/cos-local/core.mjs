@@ -1705,8 +1705,8 @@ function localReports(runs) {
   return runs.flatMap((r) => {
     if (!plainObject(r) || r.status === "running" || typeof r.started_at !== "string" || r.sources === void 0) return [];
     const asked = typeof r.asked_at === "string" ? r.asked_at : null;
-    const whole = asked !== null && r.status === "done" && plainObject(r.saved) && r.saved.rejected === 0;
-    return [{ at: asked ?? r.started_at, sources: whole ? r.sources : notInFull(r.sources) }];
+    const whole2 = asked !== null && r.status === "done" && plainObject(r.saved) && r.saved.rejected === 0;
+    return [{ at: asked ?? r.started_at, sources: whole2 ? r.sources : notInFull(r.sources) }];
   });
 }
 
@@ -2022,9 +2022,9 @@ function newest(runs, keep = () => true) {
   return best;
 }
 function runFields(runs, nowMs) {
-  const whole = runs.filter((r) => r?.quick !== true);
-  const latest = newest(whole);
-  const withSources = newest(whole, (r) => !!r.sources && typeof r.sources === "object" && !Array.isArray(r.sources) && Object.keys(r.sources).length > 0);
+  const whole2 = runs.filter((r) => r?.quick !== true);
+  const latest = newest(whole2);
+  const withSources = newest(whole2, (r) => !!r.sources && typeof r.sources === "object" && !Array.isArray(r.sources) && Object.keys(r.sources).length > 0);
   return {
     last_run_at: latest ? runAt(latest) : null,
     running_now: !!latest && latest.status === "running" && nowMs - startedAt(latest) < RUNNING_MS,
@@ -2134,6 +2134,8 @@ function dueOnDay(day2) {
 var HANDED_OFF_NAME_MAX = 80;
 
 // lib/cos/who.ts
+var ADDRESS = /[^\s<>()[\],;]+@[^\s<>()[\],;]+/g;
+var oneLine = (s) => s.replace(/\s+/g, " ").trim();
 var KNOWN = /* @__PURE__ */ new Map();
 function nameWords(name) {
   const was = KNOWN.get(name);
@@ -2144,6 +2146,7 @@ function nameWords(name) {
   KNOWN.set(name, words);
   return words;
 }
+var spelled = (name) => nameWords(name).join(" ");
 var SELF = /* @__PURE__ */ new Set(["me", "i", "you", "myself", "yourself"]);
 var DEPARTMENT = "leadership|exec|executive|management|marketing|sales|support|design|product|engineering|dev|finance|ops|operations|hr|people|legal|growth|data|content|success|customer success|customer support";
 var EVERYONE = new RegExp(`^(?:(?:the |my |our |your )?(?:(?:whole|entire|full) )?(?:(?:${DEPARTMENT}) )?(?:team|staff)|everyone|everybody|all|all hands|all of us|(?:the )?(?:whole |entire )?company)$`);
@@ -2177,7 +2180,13 @@ function whoIs(who, team) {
   }
   return { kind: "outside", name };
 }
+var whole = (name) => {
+  const bare = name.replace(/^\s*@/, "");
+  return hasAddress(bare) ? oneLine(bare).normalize("NFD").replace(new RegExp("\\p{M}", "gu"), "").toLowerCase() : bare.split("@").map(spelled).join("@");
+};
+var hasAddress = (name) => name.search(ADDRESS) >= 0;
 var sameName = (a, b) => {
+  if (hasAddress(a) || hasAddress(b)) return whole(a) === whole(b);
   const words = nameWords(a).join(" ");
   return words !== "" && words === nameWords(b).join(" ");
 };
@@ -2215,7 +2224,7 @@ function factsOf(sent) {
   return { value: out };
 }
 var changed2 = (name, field, was, now) => `Changed ${name}: ${field} ${was ? `was ${was}, now` : "is now"} ${now}.`;
-function step(ctx, notes, change) {
+function step(ctx, notes, added, change) {
   const refuse = (answer) => ({ answer });
   if (!isObj2(change)) return refuse(NOT_NOW);
   const c = change;
@@ -2235,8 +2244,12 @@ function step(ctx, notes, change) {
   if ("error" in drops) return refuse(drops.error);
   const theirs = said(String(c.person));
   const who = whoIs(String(c.person), ctx.people.map((p) => ({ id: String(p.id), name: String(p.name), viewer: p.viewer === true })));
-  if (who.kind === "mates") return refuse(`More than one person could be \u201C${theirs}\u201D. Nothing was changed. Use the full name.`);
+  const unsure = `More than one person could be \u201C${theirs}\u201D. Nothing was changed. Use the full name.`;
+  if (who.kind === "mates") return refuse(unsure);
   const row = who.kind === "mate" ? ctx.people.find((p) => String(p.id) === who.person.id) : void 0;
+  if (c.do === "add" && row && !added.has(String(row.id)) && whole(String(row.name)) !== whole(String(c.person))) return refuse(`${row.name} is already on your team. Nothing was changed.`);
+  const plain = (v) => String(v ?? "").trim().toLowerCase();
+  if (c.do !== "add" && row && hasAddress(String(c.person)) && whole(String(row.name)) !== whole(String(c.person)) && plain(row.reach) !== plain(c.person)) return refuse(unsure);
   if (c.do === "remove") {
     if (!row) return refuse("Add them to your team first.");
     const plan = planTeam(ctx, { action: "remove", id: row.id });
@@ -2259,7 +2272,8 @@ function step(ctx, notes, change) {
     Object.assign(out, { people: ctx.people.map((p) => p === row ? { ...row, reach } : p), event: { action: "team_changed", id }, id });
     answers.push(changed2(name, "how to reach them", row.reach ?? null, reach));
   }
-  const entry = entryOf({ id, name }, notes, (out.people ?? ctx.people).map((p) => ({ id: String(p.id), name: String(p.name) })));
+  const found = entryOf({ id, name }, notes, (out.people ?? ctx.people).map((p) => ({ id: String(p.id), name: String(p.name) })));
+  const entry = found && found.ref !== id && whole(found.name) !== whole(name) ? null : found;
   const kept = linesOf(entry?.note);
   const gone = drops.value.map((line) => kept.find((l) => key(l) === key(line)));
   if (gone.includes(void 0)) return refuse(`That line isn't in ${name}'s notes. Nothing was changed.`);
@@ -2295,8 +2309,10 @@ function planClaudePeople(ctx, changes) {
   const before = [];
   const notes = [];
   if (!Array.isArray(changes) || changes.length < 1 || changes.length > MAX_CHANGES) return { people, teamEvents, answers: [COUNT], before, notes, notesAfter: written };
+  const added = ctx.added ?? /* @__PURE__ */ new Set();
   const answers = changes.map((change, index) => {
-    const s = step({ ...ctx, people }, written, change);
+    const s = step({ ...ctx, people }, written, added, change);
+    if (s.event?.action === "team_added" && s.id) added.add(s.id);
     if (s.people && s.event && s.id) {
       const id = s.id;
       people = s.people;
