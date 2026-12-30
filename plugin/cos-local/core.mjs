@@ -181,7 +181,13 @@ var RECEIPT_SERVICES = {
 };
 var mailDomain = (from) => /^(?:[^<>@]*<)?[^\s<>@"]+@([a-z0-9.-]+)>?$/i.exec(from.trim())?.[1].toLowerCase() ?? null;
 var TASK_WORDS = /* @__PURE__ */ new Set(["please", "run", "approve", "publish", "release", "npm", "plugin", "package", "version", "the", "of", "for", "to"]);
+var scopesIn = (title) => [...title.toLowerCase().matchAll(/(?<!\w)@(?!v?\d+\.)[^\s@"'()]*|(?<![\w@/.-])[\w.-]+\/[\w.-]+/g)].map((m) => m[0].replace(/[.,:;!?]+$/, ""));
+function sameScope(title, name) {
+  const named = scopesIn(title), scoped = name.toLowerCase();
+  return scoped.startsWith("@") ? named.length > 0 && named.every((x) => x === scoped) : named.length === 0;
+}
 function titleIsOnly(title, name, version) {
+  if (!sameScope(title, name)) return false;
   const parts = name.toLowerCase().split(/[@/._-]+/).filter(Boolean);
   const own = (name.split("/").pop() ?? "").toLowerCase().split(/[._-]+/).filter(Boolean);
   const words = [];
@@ -239,6 +245,19 @@ function isOwnLink(sourceUrl, url) {
   const stored = str(sourceUrl), link = str(url);
   return stored !== null && link !== null && normalUrl(stored) === normalUrl(link);
 }
+var WAITING_KEY = "waiting_for";
+var waitingSignal = (signal, title) => ({ ...asRecord(signal), [WAITING_KEY]: title });
+function withoutWaiting(stored) {
+  const sig = asRecord(stored);
+  if (!sig || !Object.prototype.hasOwnProperty.call(sig, WAITING_KEY)) return null;
+  const { [WAITING_KEY]: _title, ...plain } = sig;
+  return plain;
+}
+function waiting(row, sig) {
+  const kept = asRecord(row.signal);
+  if (!kept || withoutWaiting(kept) === null || kept.type !== sig.type || kept.url !== sig.url || Date.parse(String(kept.at)) !== Date.parse(String(sig.at))) return null;
+  return str(row.title) !== null && kept[WAITING_KEY] === row.title ? "waits" : "renamed";
+}
 function autoCloseCheck(existing, signal, now, closedToday, receipt) {
   try {
     const row = asRecord(existing), sig = asRecord(signal);
@@ -255,7 +274,9 @@ function autoCloseCheck(existing, signal, now, closedToday, receipt) {
     const at2 = typeof sig.at === "string" ? Date.parse(sig.at) : NaN;
     const opened = typeof row.opened_at === "string" ? Date.parse(row.opened_at) : NaN;
     if (Number.isNaN(at2) || Number.isNaN(opened) || at2 < opened) return no("evidence_stale");
-    if (byService && row.state === "proposed" && !(at2 > (typeof row.updated_at === "string" ? Date.parse(row.updated_at) : NaN))) return no("evidence_stale");
+    const wait = waiting(row, sig);
+    if (wait === "renamed") return no("evidence_stale");
+    if (byService && row.state === "proposed" && wait === null && !(at2 > (typeof row.updated_at === "string" ? Date.parse(row.updated_at) : NaN))) return no("evidence_stale");
     if (at2 > now.getTime() + AUTO_CLOSE_FUTURE_MS) return no("evidence_future");
     if (typeof closedToday !== "number" || !Number.isFinite(closedToday) || closedToday >= AUTO_CLOSE_CAP) return no("cap");
     return { ok: true };
@@ -550,6 +571,10 @@ function applyTransition(item, args) {
   } else if (isTerminal(r.from)) {
     next.closed_at = null;
     next.excerpt_drop_after = null;
+  }
+  if (r.to === "open" && (isTerminal(r.from) || r.from === "done_claimed")) {
+    const plain = withoutWaiting(item.signal);
+    if (plain) next.signal = plain;
   }
   if (r.to === "snoozed") next.snooze_until = new Date(timeOf(args.snoozeUntil)).toISOString();
   else if (r.from === "snoozed") next.snooze_until = null;
@@ -907,6 +932,10 @@ function planUpsert(existing, input, now, opts) {
   const row = {};
   for (const k of CONTENT_FIELDS) if (input[k] !== void 0 && !sameValue(k, input[k], existing[k])) row[k] = input[k];
   if (!absent(input.signal) && !sameSignal(input.signal, existing.signal)) row.signal = { ...input.signal };
+  if (existing.state === "proposed" && row.title !== void 0 && row.signal === void 0) {
+    const plain = withoutWaiting(existing.signal);
+    if (plain) row.signal = plain;
+  }
   if (excerpt !== void 0) return { kind: "update", row, excerpt };
   if (Object.keys(row).length === 0) return { kind: "noop" };
   return { kind: "update", row };
@@ -1885,14 +1914,15 @@ function writeAccepted(existing, input, ctx, receipt, closing) {
   const score = scoreDelta(existing, input);
   if (isTerminal(String(existing.state)) || Object.keys(allowed).length === 0 && Object.keys(score).length === 0) return { outcome: "unchanged", ...lockCode };
   let row = { ...existing, ...allowed, ...score, updated_at: ctx.now.toISOString() };
-  if (allowed.signal !== void 0 && ctx.autoClose === true) row = autoClosed(row, existing, allowed.signal, ctx, receipt, closing);
+  if (allowed.signal !== void 0 && r.signal && ctx.autoClose === true) row = autoClosed(row, existing, allowed.signal, ctx, receipt, closing);
   return { outcome: "updated", ...lockCode, row };
 }
 function autoClosed(row, existing, signal, ctx, receipt, closing = 0) {
   const since = ctx.now.getTime() - DAY_MS3;
   const closedToday = ctx.items.filter((x) => x.state_reason === AUTO_CLOSED_REASON && Date.parse(String(x.closed_at)) >= since).length + closing;
-  const after = { ...row, updated_at: existing.updated_at };
-  if (!autoCloseCheck(existing, signal, ctx.now, closedToday, receipt).ok || !autoCloseCheck(after, signal, ctx.now, closedToday, receipt).ok) return row;
+  const after = { ...row, updated_at: existing.updated_at, signal: existing.signal };
+  for (const x of [existing, after]) if (!autoCloseCheck(x, signal, ctx.now, 0, receipt).ok) return row;
+  if (!autoCloseCheck(after, signal, ctx.now, closedToday, receipt).ok) return { ...row, signal: waitingSignal(signal, row.title) };
   const from = String(existing.state);
   const item = { ...row, state: from, signal };
   const one = from === "done_claimed" ? { ok: true, item } : applyTransition(item, { to: "done_claimed", actor: "server", reason: AUTO_CLOSED_REASON, now: ctx.now });
@@ -1923,7 +1953,7 @@ function writeOne(existing, input, ctx, receipt, closing = 0) {
   if (excerpt !== void 0 && existing?.excerpt !== excerpt) fields.excerpt = excerpt;
   if (existing) Object.assign(fields, scoreDelta(existing, input));
   if (Object.keys(fields).length === 0) return { outcome: "unchanged" };
-  return { outcome: "updated", row: { ...existing, ...fields, updated_at: iso }, ...fields.signal !== void 0 ? { proof: fields.signal } : {} };
+  return { outcome: "updated", row: { ...existing, ...fields, updated_at: iso }, ...fields.signal !== void 0 && r.signal ? { proof: fields.signal } : {} };
 }
 function writeV2(row, hidAtInsert, plan, state) {
   if (plan.kind === "none" || plan.kind === "unknown_card_type") return { row };

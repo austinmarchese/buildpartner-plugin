@@ -182,7 +182,7 @@ const LOCAL_OWNER = "local";
 // our own fixed words: a status, a reason from this list, source names from this list, counts and times. Never the runner's text.
 const RUN_ID_RE = /^[A-Za-z0-9-]{1,80}$/;
 const RUN_ERRORS = new Set(["guard_unavailable", "run_timeout", "run_failed", "spawn_failed", "runner_stale", "claude_limit", "list_not_read", "save_failed", "save_partial"]);
-const RUN_REASONS = new Set(["company_hooks_off", "company_hooks_only", "company_plugin_off", "settings_unreadable", "no_claude"]);
+const RUN_REASONS = new Set(["company_hooks_off", "company_hooks_only", "company_plugin_off", "settings_unreadable", "no_claude", "signed_out"]);
 const RUN_SOURCES = new Set(["Gmail", "Google Calendar", "Slack", "Google Drive", "Notion", "Granola", "Outlook", "Outlook Calendar", "Teams", "Microsoft 365", "Claude history", "Goals"]);
 const MAX_FAILED = 5;
 const WATCH_MS = 60 * 1000; // how often a run this window started is asked about while it goes

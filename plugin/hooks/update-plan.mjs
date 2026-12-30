@@ -24,15 +24,20 @@ export function newestFirst(names) {
   return names.filter((n) => VERSION.test(n)).sort(compareVersionsDesc);
 }
 
+const buildsOf = (builds, version) => ((builds || {})[version] || []).filter((b) => !b.startsWith(".")).sort();
+
 // Where to look for `claude` after PATH, in order. On a Mac the Claude Desktop app
 // keeps its own copy under Application Support, at
 // <version>/<build>/claude.app/Contents/MacOS/claude, and older ones at <version>/claude.
+// On Windows it's <version>/<build>/claude.exe since October 2026, and <version>/claude.exe before.
 export function claudeCandidates({ home, platform, desktopVersions, desktopBuilds, desktop }) {
   const list = [];
   const h = home ? String(home) : "";
   if (platform === "win32") {
     if (h) list.push(`${h}/.local/bin/claude.exe`, `${h}/.local/bin/claude`);
-    for (const { root, versions } of desktop || []) for (const v of newestFirst(versions)) list.push(`${root}/${v}/claude.exe`);
+    for (const { root, versions, builds } of desktop || []) {
+      for (const v of newestFirst(versions)) list.push(...buildsOf(builds, v).map((b) => `${root}/${v}/${b}/claude.exe`), `${root}/${v}/claude.exe`);
+    }
   } else {
     if (h) list.push(`${h}/.local/bin/claude`);
     list.push("/opt/homebrew/bin/claude", "/usr/local/bin/claude");
@@ -40,8 +45,7 @@ export function claudeCandidates({ home, platform, desktopVersions, desktopBuild
   if (platform === "darwin" && h) {
     const root = `${h}/Library/Application Support/Claude/claude-code`;
     for (const v of newestFirst(desktopVersions || [])) {
-      const builds = ((desktopBuilds || {})[v] || []).filter((b) => !b.startsWith(".")).sort();
-      for (const b of builds) list.push(`${root}/${v}/${b}/claude.app/Contents/MacOS/claude`);
+      for (const b of buildsOf(desktopBuilds, v)) list.push(`${root}/${v}/${b}/claude.app/Contents/MacOS/claude`);
       list.push(`${root}/${v}/claude`);
     }
   }

@@ -9,7 +9,6 @@ const USER_ID_RE = /^[UW][A-Z0-9]{2,30}$/;
 const TS_RE = /^\d{6,12}\.\d{6}$/;
 const LIST_LIMIT = 200;
 const SEARCH_LIMIT = 20;
-const MEMBERS_LIMIT = 30;
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /** Names that look the same are the same name: width and accent forms, invisible characters, spaces and case don't count. */
@@ -32,27 +31,43 @@ const linesOf = (source, key) => {
 // ------------------------------------------------------------------------------------------------------------------ what Slack answered
 /**
  * Every place in the list tool's answer: { places: [{ id, type, name, shared, user_id }], more }. type is public, private, group or dm.
- * A topic may hold anything, a line that looks like a field too, so a place with two IDs or types is left out, and one that says
- * "Slack Connect" anywhere but for a plain No counts as shared.
+ * A topic may hold anything, a heading or a line that looks like a field too, so a place with two IDs or types is left out, and one that says
+ * "Slack Connect" anywhere but for a plain No counts as shared. more: there are places that aren't in here.
  */
 export function placesOf(source) {
   const lines = linesOf(source, "result");
   if (!lines) return null;
   const at = lines.findIndex((l) => l.trim() !== "");
-  const head = /^## My Channels \(showing (\d{1,6}) of (\d{1,6}) total\)$/.exec(at < 0 ? "" : lines[at].trim());
+  const head = /^## My Channels \(showing (\d{1,6})(?: of (\d{1,6}) total|, more results available)\)$/.exec(at < 0 ? "" : lines[at].trim());
   if (!head) return null;
-  const blocks = [];
-  for (const line of lines.slice(at + 1)) {
-    const title = /^### (.+)$/.exec(line);
-    if (title) blocks.push({ title: title[1].trim(), fields: [] });
-    else {
+  const shown = Number(head[1]);
+  // An entry is a heading with its ID right under it. Any other heading is text in a topic.
+  // An ID outside every entry belongs to a heading that can't be read. Then the count proves nothing, so there is no answer.
+  // closedOnly: an entry ends with its Archived line, after the topic, so one that starts before that line is text in a topic too.
+  const entriesOf = (closedOnly) => {
+    const blocks = [];
+    let open = false;
+    let lost = false;
+    lines.slice(at + 1).forEach((line, i, rest) => {
+      const title = /^### ([^\n]+)$/.exec(line);
+      if (title && /^- \*\*ID:\*\*/.test(rest[i + 1] ?? "") && !(closedOnly && open)) {
+        blocks.push({ title: title[1].trim(), fields: [] });
+        open = true;
+        return;
+      }
       const field = /^- \*\*([^*]+):\*\*\s*(.*)$/.exec(line);
-      if (field && blocks.length) blocks[blocks.length - 1].fields.push([field[1].trim(), field[2].trim()]);
-    }
-  }
-  const [shown, total] = [Number(head[1]), Number(head[2])];
-  // A name or a topic may hold line breaks, and a line in it can look like an entry of its own. Then nobody can say which entry is real.
-  if (lines.slice(at + 1).filter((l) => /^###(\s|$)/.test(l)).length > shown) return null;
+      if (!field) return;
+      if (field[1].trim() === "ID" && !open) lost = true;
+      if (!blocks.length) return;
+      blocks[blocks.length - 1].fields.push([field[1].trim(), field[2].trim()]);
+      if (field[1].trim() === "Archived") open = false;
+    });
+    return lost ? null : blocks;
+  };
+  let blocks = entriesOf(false);
+  if (blocks && blocks.length > shown) blocks = entriesOf(true);
+  // Still too many: a topic holds a whole entry, end line included, and nobody can say which one is real.
+  if (!blocks || blocks.length > shown) return null;
   const places = [];
   const seen = new Set();
   const twice = new Set();
@@ -71,6 +86,7 @@ export function placesOf(source) {
       if (!who || users.length !== 1 || !USER_ID_RE.test(users[0])) continue;
       places.push({ id, type, name: who[1], shared, user_id: users[0] });
     } else if (type === "group") {
+      if (all("Members").length > 1) continue;
       const members = all("Members")[0] ?? "";
       const names = [...members.matchAll(/@([^\s,]+)/g)].map((m) => m[1]);
       places.push({ id, type, name: names.length ? names.join(", ").slice(0, 100) : "a group chat", shared, user_id: null });
@@ -79,7 +95,8 @@ export function placesOf(source) {
       if (name && name[1].length <= 80) places.push({ id, type, name: name[1], shared, user_id: null });
     }
   }
-  return { places: places.filter((p) => !twice.has(p.id)), more: shown !== total || shown >= LIST_LIMIT || blocks.length !== shown };
+  const sure = places.filter((p) => !twice.has(p.id));
+  return { places: sure, more: shown !== Number(head[2]) || shown >= LIST_LIMIT || sure.length !== shown };
 }
 
 /** The messages in a search's answer, best first: { channel_id, ts, thread_ts, text }, or null. thread_ts is the message its thread hangs under. */
@@ -106,14 +123,15 @@ export function messagesOf(source) {
     .map((m) => ({ channel_id: m.channel_id, ts: m.ts, thread_ts: TS_RE.test(m.thread_ts ?? "") ? m.thread_ts : m.ts, text: m.text.join("\n") }));
 }
 
-/** A channel's members: { ids, whole }, or null. whole is false when there may be more than this one page. */
+/** A channel's members: { ids, whole }, or null. whole only when Slack says that this page is the last and every line was read. */
 export function membersOf(source) {
   const doc = asDoc(source);
   const lines = linesOf(source, "members");
-  if (!lines || !/^# Channel Members \(\d{1,6}\)$/.test((lines.find((l) => l.trim() !== "") ?? "").trim())) return null;
+  const head = /^# Channel Members \((\d{1,6})\)$/.exec((lines?.find((l) => l.trim() !== "") ?? "").trim());
+  if (!head) return null;
   const ids = lines.map((l) => l.trim()).filter((l) => USER_ID_RE.test(l));
   const end = doc && typeof doc.pagination_info === "string" ? /^No more members/i.test(doc.pagination_info.trim()) : false;
-  return { ids, whole: end || ids.length < MEMBERS_LIMIT };
+  return { ids, whole: end && ids.length === Number(head[1]) };
 }
 
 // ------------------------------------------------------------------------------------------------------------------ what to ask Slack
@@ -172,6 +190,19 @@ export function toCheck({ places, source, topic }) {
   return [...new Set(ids)].slice(0, 3);
 }
 
+const talkedIn = (history) => {
+  const talked = new Map();
+  for (const m of history ?? []) talked.set(m.channel_id, (talked.get(m.channel_id) ?? 0) + 1);
+  return talked;
+};
+/** The channels with the most messages with this person whose members weren't asked for yet. They may have left one since. */
+export function toCheckLater({ places, history, asked }) {
+  const open = new Map(places.map((p) => [p.id, p]));
+  return [...talkedIn(history)].filter(([id]) => open.has(id) && open.get(id).type !== "dm" && !asked.includes(id)).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id]) => id);
+}
+/** The card came from Slack and not from an open channel, or its place can't be told: nothing more public is put forward. */
+export const isClosed = ({ places, source, fromSlack }) => fromSlack && places.find((p) => p.id === source?.id)?.type !== "public";
+
 /**
  * The places for one message, the best first: { offers, suggested }. suggested is how many at the start are put forward, the rest are to pick from.
  *   person  { user_id, name }       source  { id, ts } | null, the Slack thread the card came from
@@ -181,17 +212,16 @@ export function toCheck({ places, source, topic }) {
  */
 export function rankPlaces({ places, person, source, fromSlack, topic, history, members }) {
   const byId = new Map(places.map((p) => [p.id, p]));
-  const talked = new Map();
-  for (const m of history ?? []) talked.set(m.channel_id, (talked.get(m.channel_id) ?? 0) + 1);
-  /** true or false when it is known whether they are in this place, else null. */
+  const talked = talkedIn(history);
+  /** true or false when it is known whether they are in this place, else null. Old messages don't tell: people leave. */
   const isIn = (p) => {
     if (p.type === "dm") return p.user_id === person.user_id;
     const seen = members.get(p.id);
-    if (talked.has(p.id) || seen?.ids.includes(person.user_id)) return true;
+    if (seen?.ids.includes(person.user_id)) return true;
     return seen?.whole ? false : null;
   };
   const from = source ? byId.get(source.id) ?? null : null;
-  const closed = fromSlack && from?.type !== "public";
+  const closed = isClosed({ places, source, fromSlack });
   const theirChat = (p) => p.type === "dm" && p.user_id === person.user_id;
   const offer = (p, why, ts = null) => ({
     place: ts ? "thread" : p.type === "dm" ? "dm" : "channel",
@@ -207,11 +237,11 @@ export function rankPlaces({ places, person, source, fromSlack, topic, history, 
 
   if (from && possible(from) && isIn(from) !== false) add(offer(from, "source", source.ts));
   if (!closed) {
-    const about = (topic ?? []).find((m) => { const p = byId.get(m.channel_id); return p && possible(p) && isIn(p) === true && !(source && m.channel_id === source.id && m.thread_ts === source.ts); });
+    const about = (topic ?? []).find((m) => { const p = byId.get(m.channel_id); return p && possible(p) && (isIn(p) ?? talked.has(p.id)) && !(source && m.channel_id === source.id && m.thread_ts === source.ts); });
     if (about) add(offer(byId.get(about.channel_id), "topic", about.thread_ts));
     // The most messages wins. As many in two places: the smaller audience, their own chat first.
     const size = { dm: 0, group: 1, private: 2, public: 3 };
-    const most = [...talked].map(([id, n]) => ({ p: byId.get(id), n })).filter(({ p }) => p && possible(p)).sort((a, b) => b.n - a.n || size[a.p.type] - size[b.p.type])[0];
+    const most = [...talked].map(([id, n]) => ({ p: byId.get(id), n })).filter(({ p }) => p && possible(p) && isIn(p) !== false).sort((a, b) => b.n - a.n || size[a.p.type] - size[b.p.type])[0];
     if (most) add(offer(most.p, "most"));
   }
   const chat = places.find(theirChat);

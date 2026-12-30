@@ -38,7 +38,7 @@ function closedText(added, leftOut, proven = false) {
 /**
  * One call at a time for a card, so that two answers to one end never both add cards.
  * W: { liveWork, setWork, readReport, close(work, report) } where close answers { ok: true, added, leftOut, proven }, { moved: true }, { half: true }, { unknown: true }
- * or {}. work.closing: this session's close went out and its end isn't known, also after a restart, so a card found closed was closed by it.
+ * or {}. close gets a third argument, whether the card is still this press's, asked right before the close goes out. work.closing: this session's close went out and its end isn't known, also after a restart, so a card found closed was closed by it.
  */
 /**
  * POST /cos_card_done on the socket. place: { local, has(owner), readReport, close }, from the server that holds the socket. The same callers are
@@ -47,12 +47,12 @@ function closedText(added, leftOut, proven = false) {
 export async function reportCard(body, place) {
   const { mayChange } = await import("./may-change.mjs");
   if (!mayChange({ session: body?.session, taint: body?.taint, run: body?.run, local: place.local })) return no(SAID.notYours);
-  const { liveWork, setWork } = await import("./work.mjs");
+  const { liveWork, setWork, holds } = await import("./work.mjs");
   const mine = async (caller) => {
     const work = await liveWork(caller);
     return work && place.has(work.owner) ? work : null;
   };
-  return cardDone({ liveWork: mine, setWork, readReport: place.readReport, close: place.close }, body);
+  return cardDone({ liveWork: mine, setWork, readReport: place.readReport, close: (work, report) => place.close(work, report, () => holds(work)) }, body);
 }
 
 const ending = new Map();
@@ -73,32 +73,33 @@ async function end(W, body, id) {
   const work = await W.liveWork({ proc: body.proc, pid: body.pid, session: body.session, taint: body.taint, run: body.run });
   if (!work || work.id.toLowerCase() !== id) return no(SAID.notYours);
   if (work.state === "done") return no(SAID.over);
-  if (work.over) return no(SAID.moved);
+  if (work.over || work.shut) return no(SAID.moved);
   const stopped = body.result === "stopped";
   if (stopped && Array.isArray(body.follow_ups) && body.follow_ups.length) return no("follow_ups go with done only. Nothing was changed.");
   const report = W.readReport(body);
   if (typeof report === "string") return no(report);
   if (stopped) {
-    await W.setWork(id, { state: "stopped", line: report.says, link: report.link });
+    await W.setWork(id, { state: "stopped", line: report.says, link: report.link }, work);
     // A close went out before this and its end isn't known, so nothing is said about where the card is.
     return { ok: true, text: work.closing ? SAID.noted : SAID.stopped };
   }
-  await W.setWork(id, { closing: true });
+  await W.setWork(id, { closing: true }, work);
   const got = await W.close(work, report);
-  if (!got.ok && !got.half && !got.unknown) await W.setWork(id, { closing: false });
+  if (!got.ok && !got.half && !got.unknown) await W.setWork(id, { closing: false }, work);
   if (got.moved) return no(SAID.moved);
   if (got.half) return no(SAID.half);
   if (got.unknown) return no(SAID.unknown);
   if (!got.ok) return no(SAID.notSaved);
-  await W.setWork(id, { state: "done", line: report.says, link: report.link, follow_ups: got.added, closing: false });
+  await W.setWork(id, { state: "done", line: report.says, link: report.link, follow_ups: got.added, closing: false }, work);
   return { ok: true, text: closedText(got.added, got.leftOut, got.proven) };
 }
 
 /** Local mode: the close and the new cards are one write. */
-export const closeLocal = ({ update, planWorkDone, uuid }) => async (work, report) => {
+export const closeLocal = ({ update, planWorkDone, uuid }) => async (work, report, holds = () => true) => {
   let plan = null;
   try {
     const got = await update(["items", "rules", "team"], ({ items, rules, team }) => {
+      if (!holds()) { plan = { status: 409 }; return { result: null }; }
       // The close and its cards were written, and only this session's record of it is behind.
       const card = work.closing ? items.find((r) => String(r.id).toLowerCase() === work.id.toLowerCase()) : null;
       if (card && ENDED.includes(card.state) && card.state_reason !== "auto_closed") {
@@ -122,11 +123,13 @@ export const closeLocal = ({ update, planWorkDone, uuid }) => async (work, repor
  * The close comes first. A follow-up that doesn't save is said and never keeps the card open.
  * A card with `proof` was closed by the website itself, before this close or in the middle of it: it stays as it is and only gets its follow-ups.
  */
-export const closeOnSite = ({ site, doneCalls, bringBack, tz }) => async (work, report) => {
+export const closeOnSite = ({ site, doneCalls, bringBack, tz }) => async (work, report, holds = () => true) => {
   const find = (cards) => cards?.find((c) => String(c.id).toLowerCase() === work.id.toLowerCase()) ?? null;
   const cards = await site.list();
   if (!cards) return work.closing ? { unknown: true } : {};
   const card = find(cards);
+  // The member can have moved the card, or pressed again, while the list was read.
+  if (!holds()) return { moved: true };
   if (!card) return { moved: true };
   const byProof = (c) => c?.state === "verified" && !!c.proof;
   let proven = byProof(card);

@@ -1,12 +1,14 @@
 // Send to Claude (directives 2861 and 2865), with the flag cos_send_to_claude on only: one press on a card opens one Claude session on that card.
 // Plain ESM, Node built-ins only, no network.
 //
-// The press makes a ticket: this card, this choice, one use, 10 minutes, in this process's memory only. The session that Claude opens calls cos_card,
-// tools-server.mjs passes that over server.sock, and here the ticket is redeemed: the card moves to In progress and that one card is the answer.
+// The press makes a ticket: this card, this choice, one use, 10 minutes, in this process's memory only, with a code of its own. The session that Claude
+// opens has that code in its prompt and nowhere else (issue 2278), so no other session can use the ticket. It calls cos_card, tools-server.mjs passes that
+// over server.sock, and here the ticket is redeemed: the card moves to In progress and that one card is the answer.
 // Which session has the card goes by its tools server's own random name (proc), never by anything Claude says.
 //
 // What is kept is work.json (0600) in the store folder: ids, times, the line and link a session reported, and hashes. No other text of a card.
-// Nothing of a card ever reaches a shell or a command line: the start file and the link hold fixed text, the checked id and A or B.
+// Nothing of a card ever reaches a shell or a command line: the start file and the link hold fixed text, the code, the checked id and A or B.
+// Programs of the same user can see the code there. It is worth one read of one card, until the session has read it or 10 minutes have passed.
 
 import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
@@ -27,11 +29,12 @@ const START_NAME = /^[0-9a-f]{32}\.command$/;
 const LEFT_OVER_MS = 60_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const PROC = /^[0-9a-f]{64}$/;
+const CODE = /^[0-9a-f]{32}$/;
 const STATES = ["opening", "working", "stopped", "done", "not_opened"];
 const LIVE = ["proposed", "open", "in_progress", "handed_off", "snoozed", "blocked"];
 /** Where a session may have its card, before it starts and after. */
 const STAYS = ["proposed", "open", "in_progress"];
-const ASK_KEYS = ["id", "proc", "pid", "session", "taint", "run", "local"];
+const ASK_KEYS = ["id", "code", "proc", "pid", "session", "taint", "run", "local"];
 
 export const PRESS_AGAIN = "Press Send to Claude on the card again.";
 const MOVED = "This card has moved since you pressed Send to Claude, so nothing was changed. Look at it in your Chief of Staff window.";
@@ -41,14 +44,14 @@ const NOT_OPENED = "Claude didn't open.";
 const hash = (v) => createHash("sha256").update(v).digest("hex");
 export const cardId = (v) => (typeof v === "string" && UUID.test(v.toLowerCase()) ? v.toLowerCase() : null);
 
-/** The two fixed prompts. Only the checked id and the letter differ from one press to the next. */
-export function workPrompt(id, choice) {
-  const read = `Use the BuildPartner.ai Chief of Staff cos_card tool to read item ${id}`;
+/** The two fixed prompts. Only the code, the checked id and the letter differ from one press to the next. */
+export function workPrompt(id, choice, code) {
+  const read = `Use the BuildPartner.ai Chief of Staff cos_card tool with code ${code} to read item ${id}`;
   return choice === null
     ? `${read} and do the work. First say in one line what you will do and where.`
     : `${read}. I decided: option ${choice === 0 ? "A" : "B"}. Carry it out. First say in one line what I decided, what you will do and where.`;
 }
-export const workLink = (id, choice, cwd) => `claude-cli://open?${cwd ? `cwd=${encodeURIComponent(cwd)}&` : ""}q=${encodeURIComponent(workPrompt(id, choice))}`;
+export const workLink = (id, choice, cwd, code) => `claude-cli://open?${cwd ? `cwd=${encodeURIComponent(cwd)}&` : ""}q=${encodeURIComponent(workPrompt(id, choice, code))}`;
 
 // ------------------------------------------------------------------------------------------------------------------ opening Claude
 /** What Claude Code would take instructions or settings from. Files a session made on the member's word are fine; these never are. */
@@ -87,9 +90,9 @@ async function findClaude(home = os.homedir()) {
 
 const quoted = (v) => `'${v.replace(/'/g, `'\\''`)}'`;
 /** The start file of one press: it goes to the folder, removes itself, and becomes claude with the prompt as one argument. */
-export function startFile({ claude, folder, id, choice }) {
+export function startFile({ claude, folder, id, choice, code }) {
   if ([claude, folder].some((v) => /[\u0000-\u001f\u007f]/.test(v))) return null;
-  return `#!/bin/sh\nrm -f -- "$0"\ncd -- ${quoted(folder)} || exit 1\nexec ${quoted(claude)} ${quoted(workPrompt(id, choice))}\n`;
+  return `#!/bin/sh\nrm -f -- "$0"\ncd -- ${quoted(folder)} || exit 1\nexec ${quoted(claude)} ${quoted(workPrompt(id, choice, code))}\n`;
 }
 
 /** The window's own launch folder (launch.mjs makes it the same way). */
@@ -129,16 +132,16 @@ const opened = (command, args) => new Promise((resolve) => {
 });
 
 /** Opens Claude on this computer for one press: null, or the code of why not. */
-async function openClaude(id, choice) {
+async function openClaude(id, choice, code) {
   const folder = workFolder();
   if (!folder) return "folder";
   if (process.platform !== "darwin") {
-    const link = workLink(id, choice, folder);
+    const link = workLink(id, choice, folder, code);
     return (await opened(process.platform === "win32" ? "explorer.exe" : "xdg-open", [link])) ? null : "open_failed";
   }
   const claude = await findClaude();
   if (!claude) return "no_claude";
-  const text = startFile({ claude, folder, id, choice });
+  const text = startFile({ claude, folder, id, choice, code });
   const dir = launchFolder();
   if (!text || !dir) return "open_failed";
   sweepStarts(dir);
@@ -249,7 +252,10 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
     starting.add(id);
     try {
       const was = find(id);
-      if (was?.owner === owner && !was.over && (await settled(was)).state === "working") return running;
+      // A session is reading the card right now, and its choice is being saved (issue 2287): a press with the other one would leave neither with the card.
+      const reading = ticketOf(id);
+      if (reading?.busy && reading.choice !== choice && (was?.left ?? 0) === reading.left) return running;
+      if (was?.owner === owner && !was.over && !was.shut && (await settled(was)).state === "working") return running;
       return await openFor({ id, choice, owner });
     } finally {
       starting.delete(id);
@@ -257,12 +263,15 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
   }
   async function openFor({ id, choice, owner }) {
     const rec = { id, owner, choice, state: "opening", at: new Date(now()).toISOString(), line: null, link: null, follow_ups: [], srv: process.pid, left: find(id)?.left ?? 0, press: randomBytes(8).toString("hex") };
+    const code = randomBytes(16).toString("hex");
     try {
       // The ticket is there before Claude is: a session can ask for its card at once.
-      tickets.set(id, { owner, choice, until: now() + TICKET_MS, busy: false, press: rec.press });
+      tickets.set(id, { owner, choice, code, until: now() + TICKET_MS, busy: false, press: rec.press, left: rec.left });
       put(rec);
-      const why = await open(id, choice);
-      if (!why) return { status: 200, body: { work: shown(find(id) ?? rec) } };
+      const why = await open(id, choice, code);
+      const is = find(id);
+      // An opener that failed late, when its session has asked for the card already, did open Claude: that session keeps it.
+      if (!why || is?.press !== rec.press || is.state !== "opening" || tickets.get(id)?.busy) return { status: 200, body: { work: shown(is ?? rec) } };
       tickets.delete(id);
       put({ ...rec, state: "not_opened", line: WHY[why]?.trim() ?? null });
       return failed(why);
@@ -294,15 +303,21 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
     return { proc: hash(proc), session: typeof session === "string" && session ? hash(session) : null, pid: at, born: at ? await born(at) : null };
   }
 
-  /** What a session reported about its card. Anything but these four fields is left as it was. */
-  function setWork(id, patch) {
+  /** Whether a record that liveWork gave is still the one of its card: not pressed again since, and not moved or closed by the member. */
+  const holds = (work) => { const w = find(work.id); return !!w && w.press === work.press && !w.over && !w.shut; };
+
+  /**
+   * What a session reported about its card. Anything but these four fields is left as it was. work: the record liveWork gave that session. With it, a
+   * report that comes after the member pressed again writes nothing: the record is the newer press's by then.
+   */
+  function setWork(id, patch, work = null) {
     const next = {};
     if (STATES.includes(patch?.state)) next.state = patch.state;
     for (const k of ["line", "link"]) if (patch && k in patch) next[k] = typeof patch[k] === "string" ? Array.from(patch[k]).slice(0, k === "line" ? LINE_MAX : 2000).join("") : null;
     if (Array.isArray(patch?.follow_ups)) next.follow_ups = patch.follow_ups.slice(0, 3).map(({ id: added, title }) => ({ id: String(added), title: String(title) }));
     // closing: the end of its card went out and isn't known yet (work-done.mjs). Only a new state makes a new time.
     const at = next.state ? { at: new Date(now()).toISOString() } : {};
-    change((all) => all.map((w) => (w.id === id ? { ...w, ...next, ...at, ...(patch && "closing" in patch ? { closing: patch.closing === true } : {}) } : w)));
+    change((all) => all.map((w) => (w.id === id && (!work || w.press === work.press) ? { ...w, ...next, ...at, ...(patch && "closing" in patch ? { closing: patch.closing === true } : {}) } : w)));
   }
 
   /**
@@ -311,17 +326,21 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
    * byMember: the answer to the member's own move. A card they closed was not closed by a session whose close isn't known.
    * askedAt: when the answer was asked for. One from before the session began says nothing about it, also when another window started it. But the
    * member's own move to somebody else, or to later, always counts. While a session is only opening, `left` counts those moves for giveCard, and
-   * the times they closed the card (`shut`) and opened it again.
+   * the times they closed the card (`shut`) and opened it again. A card closed while a session has it is `shut` too, unless the session's own close is
+   * on its way or proof closed it: it is out of that session's hands at once, and for good when it is open again, also as In progress.
    */
   function seen(cards, byMember = false, askedAt = Infinity) {
     const live = new Map(cards.filter((c) => c && LIVE.includes(c.state)).map((c) => [cardId(c.id), c.state]));
-    const old = (w) => live.has(w.id) && !w.over && (Date.parse(w.state === "stopped" ? w.began ?? w.at : w.at) < askedAt || w.shut === true || (byMember && !STAYS.includes(live.get(w.id)))) && (w.state === "done" || ((w.closing || w.state === "working" || w.state === "stopped") && live.get(w.id) !== "in_progress"));
+    const has = (w) => w.state === "working" || w.state === "stopped";
+    const old = (w) => live.has(w.id) && !w.over && ((has(w) && w.shut === true) || ((Date.parse(w.state === "stopped" ? w.began ?? w.at : w.at) < askedAt || w.shut === true || (byMember && !STAYS.includes(live.get(w.id)))) && (w.state === "done" || ((w.closing || has(w)) && live.get(w.id) !== "in_progress"))));
     const theirs = new Set(byMember ? cards.filter((c) => c && !LIVE.includes(c.state)).map((c) => cardId(c.id)) : []);
     const lost = (w) => w.closing === true && theirs.has(w.id);
     const early = (w) => w.state === "opening" || w.state === "not_opened";
     const away = (w) => early(w) && live.has(w.id) && (w.shut === true || (byMember && !STAYS.includes(live.get(w.id))));
-    const shut = (w) => early(w) && !w.shut && theirs.has(w.id);
-    if (read().some((w) => old(w) || lost(w) || away(w) || shut(w))) change((all) => all.map((w) => (away(w) ? { ...w, left: (w.left ?? 0) + 1, shut: false } : shut(w) ? { ...w, shut: true } : old(w) ? { ...w, over: true, closing: false, shut: false } : lost(w) ? { ...w, closing: false } : w)));
+    const gone = new Set(byMember ? [] : cards.filter((c) => c && !LIVE.includes(c.state) && c.state !== "verified").map((c) => cardId(c.id)));
+    const ended = (w) => has(w) && !w.over && (theirs.has(w.id) || (gone.has(w.id) && !w.closing && Date.parse(w.began ?? w.at) < askedAt));
+    const shut = (w) => !w.shut && ((early(w) && theirs.has(w.id)) || ended(w));
+    if (read().some((w) => old(w) || lost(w) || away(w) || shut(w))) change((all) => all.map((w) => (away(w) ? { ...w, left: (w.left ?? 0) + 1, shut: false } : shut(w) ? { ...w, shut: true, closing: false } : old(w) ? { ...w, over: true, closing: false, shut: false } : lost(w) ? { ...w, closing: false } : w)));
   }
 
   /**
@@ -340,20 +359,40 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
       return got.card ? said(true, place.text({ ...got.card, chosen: got.card.chosen ?? mine.choice })) : said(false, got.later ? LATER : MOVED);
     }
     const t = ticketOf(id);
-    if (!t || t.busy || !place.has(t.owner)) return said(false, PRESS_AGAIN);
+    if (!t || t.busy || typeof b.code !== "string" || !CODE.test(b.code) || b.code !== t.code || !place.has(t.owner)) return said(false, PRESS_AGAIN);
+    // Another window's server can have made a newer press for this card, or have ended this one.
+    const newer = (w) => !w || (w.press !== t.press && w.state !== "not_opened");
+    const is = find(id);
+    if (newer(is)) return said(false, PRESS_AGAIN);
+    if ((is.left ?? 0) > t.left) {
+      // The member moved it away and back since the press: that press no longer counts.
+      tickets.delete(id);
+      drop(id);
+      return said(false, MOVED);
+    }
     t.busy = true;
-    const left = find(id)?.left ?? 0;
     try {
+      if (is.shut) {
+        // The member closed it since the press, so it is only read. Open again, by an Undo this server hasn't heard of yet, the press no longer counts.
+        const there = await place.read(t.owner, id);
+        if (there.later) return said(false, LATER);
+        if (newer(find(id))) return said(false, PRESS_AGAIN);
+        tickets.delete(id);
+        drop(id);
+        return there.card && !LIVE.includes(there.card.state) ? said(true, place.text(there.card)) : said(false, MOVED);
+      }
       const got = await place.begin(t.owner, id, t.choice);
       if (got.later) return said(false, LATER);
       const began = new Date(now()).toISOString();
       const by = got.card ? await who(b) : null;
       // Pressed again meanwhile: the card is for the session of that press, unless that one never opened.
       const last = find(id);
-      if (last?.press && last.press !== t.press && last.state !== "not_opened") return said(false, PRESS_AGAIN);
+      if (newer(last)) return said(false, PRESS_AGAIN);
       // Moved away by the member while it started: the session has read it, and can't close it.
-      const moved = (find(id)?.left ?? 0) > left ? { over: true } : {};
-      if (got.card) put({ ...(find(id) ?? { id, owner: t.owner, choice: t.choice, line: null, link: null, follow_ups: [], srv: process.pid }), state: "working", at: began, began, ...by, ...moved });
+      const left = last.left ?? 0;
+      const moved = left > t.left || last.shut ? { over: true } : {};
+      // Made from the ticket, so that nothing of another press stays on it.
+      if (got.card) put({ id, owner: t.owner, choice: t.choice, state: "working", at: began, line: null, link: null, follow_ups: [], srv: process.pid, left, press: t.press, began, ...by, ...moved });
       else drop(id);
       tickets.delete(id);
       return got.card || got.closed ? said(true, place.text(got.card ?? got.closed)) : said(false, MOVED);
@@ -363,7 +402,7 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
   }
 
   return {
-    startWork, liveWork, setWork, giveCard, seen,
+    startWork, liveWork, setWork, holds, giveCard, seen,
     /** GET /__work. first: no session has read a card here yet, so Claude will ask about the folder. enter: this computer opens Claude with the text filled in. */
     async listWork(owner) {
       const all = await current(owner);
@@ -373,4 +412,4 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
 }
 
 /** The one desk of this server. */
-export const { startWork, liveWork, setWork, giveCard, seen, listWork } = workDesk();
+export const { startWork, liveWork, setWork, holds, giveCard, seen, listWork } = workDesk();

@@ -1,7 +1,8 @@
 // What the Chief of Staff runner does differently on Windows (issue 1430). Plain functions on Windows paths, so they can be tested anywhere.
 import { spawnSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { win32 } from "node:path";
+import { newestFirst } from "../hooks/update-plan.mjs";
 
 /**
  * The sh to start a check with. Git's installer puts git on the PATH but not sh, and only a command that Claude ran in Git Bash has sh there. So: "sh"
@@ -26,12 +27,27 @@ export function shThere(env = process.env, exists = existsSync) {
   return dirs.some((d) => exists(win32.join(d, "sh.exe"))) || findSh(env, exists) !== "sh";
 }
 
-/** Where the Claude desktop app keeps its own copies, as <version>/claude.exe: its data folder, which the Microsoft Store package has elsewhere (issue 616). */
+/** Where the Claude desktop app keeps its own copies, see windowsDesktopCopies: its data folder, which the Microsoft Store package has elsewhere (issue 616). */
 export function windowsDesktopRoots(env = process.env) {
   const roots = [];
   if (env.APPDATA) roots.push(`${env.APPDATA}/Claude/claude-code`);
   if (env.LOCALAPPDATA) roots.push(`${env.LOCALAPPDATA}/Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude/claude-code`);
   return roots.map((r) => r.replace(/\\/g, "/"));
+}
+
+/** What is in those folders, as claudeCandidates takes it. The app puts claude.exe in <version>/<build>, and before October 2026 straight in <version>. */
+export function windowsDesktopCopies(env = process.env) {
+  const namesIn = (dir) => {
+    try {
+      return readdirSync(dir);
+    } catch {
+      return null;
+    }
+  };
+  return windowsDesktopRoots(env).flatMap((root) => {
+    const versions = namesIn(root);
+    return versions ? [{ root, versions, builds: Object.fromEntries(newestFirst(versions).map((v) => [v, namesIn(`${root}/${v}`) ?? []])) }] : [];
+  });
 }
 
 /** What Node can start for this claude: a .cmd needs a shell, so the program npm put beside it. Null when there is none. */

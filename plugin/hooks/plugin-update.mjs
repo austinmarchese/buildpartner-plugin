@@ -113,14 +113,8 @@ try {
       .map((d) => `${d.replace(/[\\/]+$/, "")}\\sh.exe`)
       .find((f) => fs.existsSync(f));
     // Loaded here, so no other computer's update depends on it.
-    const { windowsDesktopRoots } = await import("../scripts/cos-win.mjs");
-    for (const root of windowsDesktopRoots()) {
-      try {
-        desktop.push({ root, versions: fs.readdirSync(root) });
-      } catch {
-        // The desktop app isn't installed that way.
-      }
-    }
+    const { windowsDesktopCopies } = await import("../scripts/cos-win.mjs");
+    desktop.push(...windowsDesktopCopies());
   }
   const lock = takeLock();
   if (lock === "theirs") process.exit(0);

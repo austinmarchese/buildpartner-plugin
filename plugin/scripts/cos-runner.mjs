@@ -21,12 +21,12 @@ import { fileURLToPath } from "node:url";
 import * as guard from "../hooks/cos-guard.mjs";
 import { claudeCandidates, newestFirst } from "../hooks/update-plan.mjs";
 import { channelsSearchInputMatches, CHAT_ID_RE, CHATS_INPUT, chatsInputMatches, deliverInputMatches, DENY_REASON, draftInputMatches, isSearchable, lookupSearchInputMatches, readCallIndex } from "./cos-send-check.mjs";
-import { calledSo, chatsWith, firstReads, historyRead, membersOf, membersRead, messagesOf, personRead, placesOf, rankPlaces, toCheck } from "./cos-places.mjs";
+import { calledSo, chatsWith, firstReads, historyRead, isClosed, membersOf, membersRead, messagesOf, personRead, placesOf, rankPlaces, toCheck, toCheckLater } from "./cos-places.mjs";
 // Spec 2539 SL7: imported here on purpose. Without the record this file doesn't load, so nothing can be posted.
 import { claimNeeded, handInputOf, recordAnswer, takeForSend, takeInputOf } from "../cos-local/send-record.mjs";
 import { PLACES_ON } from "../cos-local/send-rules.mjs";
 import { companyRules, locked, moved, refusal, startsBare } from "./cos-company.mjs";
-import { findSh, killTree, shThere, startable, windowsDesktopRoots } from "./cos-win.mjs";
+import { findSh, killTree, shThere, startable, windowsDesktopCopies } from "./cos-win.mjs";
 
 export { channelsSearchInputMatches };
 
@@ -62,6 +62,7 @@ const STOP_KILL_MS = 3_000;
 const STOP_WAIT_MS = 5_000;
 const CANARY_TIMEOUT_MS = 10_000;
 const VERSION_TIMEOUT_MS = 10_000;
+const AUTH_TIMEOUT_MS = 3_000;
 // Spec 2523 S2: BP_RUNNER_TIMEOUT_MS can lower a send step's limit (lookup, channels, send), never raise it.
 const SEND_STEP_TIMEOUT_MS = Math.min(RUN_TIMEOUT_MS, 120_000);
 // The version check, the canary and the send step, each stopped at its limit and killed KILL_GRACE_MS later. The page's
@@ -870,10 +871,10 @@ function claudeOffPath() {
   const root = join(homedir(), "Library", "Application Support", "Claude", "claude-code");
   const desktopVersions = process.platform === "darwin" ? namesIn(root) : [];
   const desktopBuilds = Object.fromEntries(newestFirst(desktopVersions).map((v) => [v, namesIn(join(root, v))]));
-  const desktop = isWin ? windowsDesktopRoots().flatMap((r) => newestFirst(namesIn(r)).map((v) => `${r}/${v}/claude.exe`)) : [];
+  const desktop = isWin ? windowsDesktopCopies() : [];
   const own = String(process.env.CLAUDE_CODE_EXECPATH || "");
   const named = CLAUDE_NAMES.includes(basename(own)) ? [own] : [];
-  for (const file of [...named, ...claudeCandidates({ home: homedir(), platform: process.platform, desktopVersions, desktopBuilds }), ...desktop].filter(isAbsolute)) {
+  for (const file of [...named, ...claudeCandidates({ home: homedir(), platform: process.platform, desktopVersions, desktopBuilds, desktop })].filter(isAbsolute)) {
     try {
       accessSync(file, constants.X_OK);
       if (statSync(file).isFile()) return resolve(file);
@@ -911,6 +912,19 @@ async function versionOk(claude) {
     if (have !== guard.MIN_COS_VERSION[i]) return have > guard.MIN_COS_VERSION[i];
   }
   return true;
+}
+
+/**
+ * Issue 2264: whether this claude says that it isn't signed in. The Claude desktop app keeps its sign-in to its own sessions, so a claude started here can be
+ * signed out while the member's chat works. Only a clear no counts: any other answer, or none in time, starts the run as before.
+ */
+async function signedOut(claude) {
+  try {
+    const r = await runProcess(claude, ["auth", "status"], { cwd: tmpdir(), env: runEnv(), input: "", limitMs: AUTH_TIMEOUT_MS, own: false });
+    return !r.timedOut && JSON.parse(r.out).loggedIn === false;
+  } catch {
+    return false;
+  }
 }
 
 /** The guard hook command exactly as hooks.json has it. */
@@ -1652,6 +1666,12 @@ async function beginRun(requestId, routine = false) {
     endRun(run, "failed", "guard_unavailable");
     notifyClose(run);
     return [503, { error: "guard_unavailable", ...(run.reason ? { reason: run.reason } : {}) }];
+  }
+  if (!run.stopped && (await signedOut(claude)) && !run.ended && !run.stopped) {
+    run.reason = "signed_out";
+    endRun(run, "failed", "guard_unavailable");
+    notifyClose(run);
+    return [503, { error: "guard_unavailable", reason: run.reason }];
   }
   if (run.ended || run.stopped) {
     // endRun freed the runner when Stop came. By now something else may hold it.
@@ -2818,6 +2838,8 @@ const placeOffers = new Map();
 /** The people a look couldn't tell apart, for the member to pick from: "<nameKey>\n<user id>" -> { name, until }. */
 const personOffers = new Map();
 const PLACES_STEP_MS = Math.min(SEND_STEP_TIMEOUT_MS, 70_000);
+/** All the reads of one look together: the window's server stops waiting after 180 s. */
+const PLACES_ALL_MS = 165_000;
 const HAND_ROUTES = new Set(["POST /v1/places", "POST /v1/deliver"]);
 const PLACE_ID_RE = /^[CDG][A-Z0-9]{8,12}$/;
 const THREAD_TS_RE = /^\d{6,12}\.\d{6}$/;
@@ -2842,7 +2864,7 @@ function readPlacesRequest(body) {
 }
 
 /** One run that makes these reads, each at most once: { found: Map(key -> the tool's own answer), code }. code says why nothing came back. */
-async function readSlack(claude, calls) {
+async function readSlack(claude, calls, limitMs = PLACES_STEP_MS) {
   removeRunDir();
   state.runDir = mkdtempSync(join(tmpdir(), "bp-cos-run-"));
   const { settingsPath } = writeRunCheck(state.runDir, { mode: "reads", calls: calls.map(({ tool, inputs }) => ({ tool, inputs })) });
@@ -2851,7 +2873,7 @@ async function readSlack(claude, calls) {
     calls: calls.map(({ tool, inputs }) => ({ tool, inputs })),
   };
   const tools = [...new Set(calls.map((c) => c.tool))];
-  const r = await runSendStep(claude, tools.join(","), payload, ["--settings", settingsPath], true, PLACES_STEP_MS);
+  const r = await runSendStep(claude, tools.join(","), payload, ["--settings", settingsPath], true, limitMs);
   const events = parseEvents(r.out);
   const found = new Map();
   const uses = allToolUsesOf(events);
@@ -2897,6 +2919,7 @@ async function runPlacesApi(req, res) {
     removeRunDir();
     return send(res, 200, obj);
   };
+  const began = Date.now();
   try {
     const claude = await guardCheck();
     if (!claude) return answer({ code: "error" });
@@ -2933,6 +2956,14 @@ async function runPlacesApi(req, res) {
     if (state.stopping) return;
     const history = two.found.has("history") ? messagesOf(two.found.get("history")) : null;
     const members = new Map(rooms.map((id) => [id, two.found.has(`members:${id}`) ? membersOf(two.found.get(`members:${id}`)) : null]));
+    // Where they talk most is known only now. One more look at who is in there, when there is time; without it the window says it couldn't check.
+    const later = isClosed({ places: list.places, source: asked.source, fromSlack: asked.fromSlack }) ? [] : toCheckLater({ places: list.places, history, asked: rooms });
+    const left = Math.min(PLACES_STEP_MS, PLACES_ALL_MS - (Date.now() - began));
+    if (later.length > 0 && left > 5_000) {
+      const three = await readSlack(claude, later.map(membersRead), left);
+      if (state.stopping) return;
+      for (const id of later) if (three.found.has(`members:${id}`)) members.set(id, membersOf(three.found.get(`members:${id}`)));
+    }
     const { offers, suggested } = rankPlaces({ places: list.places, person, source: asked.source, fromSlack: asked.fromSlack, topic, history, members });
     const missed = list.more || history === null || unsure || (reads.some((c) => c.key === "topic") && topic === null);
     return answer({

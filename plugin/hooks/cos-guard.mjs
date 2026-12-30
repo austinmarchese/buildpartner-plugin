@@ -2141,20 +2141,24 @@ const STEERS = [
   [new RegExp(`\\.(?:zshrc|zshenv|zprofile|zlogin|zlogout|bashrc|bash_profile|bash_login|bash_logout|profile|kshrc|cshrc|tcshrc|envrc)${EDGE}|fish[/\\\\]+(?:config\\.fish|conf\\.d)|(?:microsoft\\.)?(?:powershell_)?profile\\.ps1`, "i"), "a file every terminal starts with"],
 ];
 /** Where passwords and keys are kept. A read there is asked too. Our own folder holds the member's sign-in. */
-const SECRETS = new RegExp(`(?:^|[/\\\\])(?:\\.(?:ssh|aws|azure|gnupg|kube|docker|buildpartner|netrc|pgpass|npmrc|pypirc|git-credentials|claude\\.json|env[^/\\\\]*)|keychains|gcloud|gh)(?:[/\\\\]|$)|(?:^|[/\\\\])id_(?:rsa|dsa|ecdsa|ed25519)|\\.(?:pem|p12|pfx|key|env|jks|kdbx|keystore|ppk)(?:~|\\.(?:bak|old|orig))?$|(?:credentials?|secrets?)(?:\\.[a-z.]+)?$|(?:^|[/\\\\])\\.(?:npmrc|netrc|pgpass|pypirc|dev\\.vars)(?:\\.[^/\\\\]*)?$|\\.env\\.[^/\\\\]*$|\\.tfvars(?:\\.json)?$|service-?_?account[^/\\\\]*\\.json$|(?:^|[/\\\\])\\.git[/\\\\]config$|^/proc/`, "i");
+const SECRETS = new RegExp(`(?:^|[/\\\\])(?:\\.(?:ssh|aws|azure|gnupg|kube|docker|buildpartner|netrc|pgpass|npmrc|pypirc|git-credentials|claude\\.json|env[^/\\\\]*)|keychains|gcloud|gh)(?:[/\\\\]|$)|(?:^|[/\\\\])id_(?:rsa|dsa|ecdsa|ed25519)|\\.(?:pem|p12|pfx|key|env|jks|kdbx|keystore|ppk)(?:~|\\.(?:bak|old|orig))?$|(?:credentials?|secrets?)(?:\\.[a-z.]+)?$|(?:^|[/\\\\])\\.(?:npmrc|netrc|pgpass|pypirc|dev\\.vars)(?:\\.[^/\\\\]*)?$|\\.env\\.[^/\\\\]*$|\\.tfvars(?:\\.json)?$|service-?_?account[^/\\\\]*\\.json$|(?:^|[/\\\\])\\.git[/\\\\]config$|^/proc(?:/|$)`, "i");
 /** A path as a Mac compares it, whatever its case. The disk that holds a Mac's home folder has a second name, which is taken off. */
-const lowPath = (p, cwd) => guardPath(p, cwd).toLowerCase().replaceAll("\\", "/").replace(/^\/system\/volumes\/data(?=\/)/, "").replace(/\/+$/, "");
+const lowPath = (p, cwd) => guardPath(p, cwd).toLowerCase().replaceAll("\\", "/").replace(/^\/system\/volumes\/data(?=\/|$)/, "").replace(/\/+$/, "");
 /** Whether a path is in a part of the home folder that programs keep for themselves: anything there that starts with a dot, and Library. Sign-ins, histories and messages are there. */
 function homePrivate(named, cwd) {
   const root = lowPath(named, cwd);
   const h = lowPath(home(), cwd);
   return /^\/(?:\.|library(?:\/|$))/.test(root.startsWith(`${h}/`) ? root.slice(h.length) : "");
 }
+/** Whether a path begins at the top of the disk with a dot (/.vol, /.nofollow, /.resolve): on a Mac those are other names for every file on it. */
+const otherName = (named, cwd) => /^\/\./.test(lowPath(named, cwd));
 /** Whether a search from here goes through places where keys and other cards are kept: the home folder or one that holds it, or a private part of it. */
 function searchesWide(named, cwd) {
   const root = lowPath(named, cwd);
-  return !guardPath(named, cwd) || [home(), markerDir()].some((h) => `${lowPath(h, cwd)}/`.startsWith(`${root}/`)) || homePrivate(named, cwd);
+  return !guardPath(named, cwd) || [home(), markerDir()].some((h) => `${lowPath(h, cwd)}/`.startsWith(`${root}/`)) || /^\/system(?:\/volumes)?$/.test(root) || otherName(named, cwd) || homePrivate(named, cwd);
 }
+/** In a .git folder, whose config can hold a sign-in. Left out of a search only when it starts above it. */
+const inGit = (named, cwd) => /(?:^|\/)\.git(?:\/|$)/.test(lowPath(named, cwd));
 /** A Glob pattern that can climb out of the folder it starts in. */
 const CLIMBS = /(?:^|[^\w.-])\.\.(?:[^\w.-]|$)|\{[^}]*[/\\~]|[{,]\.*[,}]|[?*+@!]\(/;
 /** The one shape of a Grep's glob that asks nothing: folders by name, then files by their ending ("src/**\/*.{ts,tsx}"). */
@@ -2178,8 +2182,6 @@ function printsKeys(input, from, cwd) {
   if (SOURCE.has(input.type)) return false;
   const until = performance.now() + LOOK_MS;
   const todo = [guardPath(from, cwd)];
-  // Left out of a search only when it starts above it. Its config can hold a sign-in.
-  if (/(?:^|[/\\])\.git$/i.test(todo[0])) return true;
   let seen = 0;
   for (let i = 0; i < todo.length; i++) {
     let list;
@@ -2200,6 +2202,15 @@ function printsKeys(input, from, cwd) {
   }
   return false;
 }
+/** A name as a glob that finds it in any case: ripgrep's own globs go by the case. */
+const anyCase = (glob) => glob.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}]`);
+/** The names in SECRETS as ripgrep globs, with .git and *.properties. Commas only between braces, because Claude Code splits any other one. */
+const KEY_GLOBS = [
+  ".\x7bssh,aws,azure,gnupg,kube,docker,buildpartner,git-credentials*,claude.json*,env*,netrc*,pgpass*,npmrc*,pypirc*,dev.vars*,git\x7d", "\x7bkeychains,gcloud,gh\x7d",
+  "id_\x7brsa,dsa,ecdsa,ed25519\x7d*", "*.\x7bpem,p12,pfx,key,env,jks,kdbx,keystore,ppk\x7d", "*.\x7bpem,p12,pfx,key,env,jks,kdbx,keystore,ppk\x7d\x7b~,.bak,.old,.orig\x7d",
+  "*\x7bcredential,credentials,secret,secrets\x7d", "*\x7bcredential,credentials,secret,secrets\x7d.*", "*.env.*", "*.tfvars", "*.tfvars.json", "*service*account*.json", "*.properties",
+].map((glob) => `!${anyCase(glob)}`).join(" ");
+const LEFT_OUT = "Files that can hold passwords or keys were left out of this search.";
 /** Where a Glob or a Grep starts. A Glob's own pattern can name a folder too: the part before its first wildcard, or all of it when it climbs. */
 function searchRoots(toolName, input, cwd) {
   const from = typeof input.path === "string" && input.path !== "" ? input.path : cwd;
@@ -2224,9 +2235,14 @@ function cardCall(event, toolName, toolInput) {
     // As it was named and as it is once links are followed.
     const named = given.filter((p) => typeof p === "string");
     const roots = SEARCH_TOOLS.has(toolName) ? searchRoots(toolName, input, cwd) : [];
-    const wide = roots.some((p) => searchesWide(p, cwd) || SECRETS.test(guardPath(p, cwd))) || (toolName === "Glob" && CLIMBS.test(String(input.pattern ?? ""))) || (toolName === "Grep" && ((!!input.glob && !plainGlob(String(input.glob), printsLines(input))) || printsKeys(input, roots[0], cwd)));
-    const own = toolName === "Read" && homePrivate(String(input.file_path ?? ""), cwd);
-    if (!odd && !wide && !own && !named.some((p) => SECRETS.test(p) || SECRETS.test(guardPath(p, cwd)))) return;
+    const wide = roots.some((p) => searchesWide(p, cwd) || SECRETS.test(guardPath(p, cwd))) || (toolName === "Glob" && CLIMBS.test(String(input.pattern ?? ""))) || (toolName === "Grep" && ((!!input.glob && !plainGlob(String(input.glob), printsLines(input))) || inGit(roots[0], cwd) || printsKeys(input, roots[0], cwd)));
+    const own = toolName === "Read" && (homePrivate(String(input.file_path ?? ""), cwd) || otherName(String(input.file_path ?? ""), cwd));
+    if (!odd && !wide && !own && !named.some((p) => SECRETS.test(p) || SECRETS.test(guardPath(p, cwd)))) {
+      if (toolName !== "Grep") return;
+      // Issue 2279: names, counts and lines of one type all answer a guess at a key, so files of keys are left out of the search itself. No decision goes
+      // with it: Claude Code's own rules still apply.
+      say({ updatedInput: { ...toolInput, glob: `${input.glob ? `${input.glob} ` : ""}${KEY_GLOBS}` }, additionalContext: LEFT_OUT });
+    }
     reason = secretReason;
   } else {
     const named = PATH_TOOLS.has(toolName) ? [input.file_path, input.notebook_path].filter((p) => typeof p === "string").flatMap((p) => [p, guardPath(p, cwd)]) : SHELL_TOOLS.has(toolName) ? [String(input.command ?? "")] : [];

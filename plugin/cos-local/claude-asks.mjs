@@ -137,12 +137,12 @@ export function claudeAsks({ now = Date.now } = {}) {
   async function cardEnded(res, b) {
     const core = (cards.core ??= await import("./core.mjs"));
     const { closeOnSite, reportCard } = await import("./work-done.mjs");
-    const close = (work, report) => {
+    const close = (work, report, holds) => {
       if (!closers.has(work.owner)) {
         const site = { list: async () => (await member(work.owner)?.list()) ?? null, post: async (body) => (await member(work.owner)?.post(body)) ?? null };
         closers.set(work.owner, closeOnSite({ site, doneCalls: core.doneCalls, bringBack: core.bringBack, tz: Intl.DateTimeFormat().resolvedOptions().timeZone }));
       }
-      return closers.get(work.owner)(work, report);
+      return closers.get(work.owner)(work, report, holds);
     };
     return out(res, 200, await reportCard(b, { local: false, has: cards.has, readReport: core.readReport, close }));
   }

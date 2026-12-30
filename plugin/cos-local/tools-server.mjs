@@ -333,8 +333,8 @@ const caller = () => {
 };
 /** Send to Claude: one request, and no run. The window's server decides whether this process may read the card. */
 async function callCard(args) {
-  if (typeof args.id !== "string" || Object.keys(args).length !== 1) return text(PRESS_LINE, true);
-  const r = await sock("POST", "/cos_card", { id: args.id, ...caller() }, CALL_CAP_MS);
+  if (typeof args.id !== "string" || !/^[0-9a-f]{32}$/.test(typeof args.code === "string" ? args.code : "") || Object.keys(args).length !== 2) return text(PRESS_LINE, true);
+  const r = await sock("POST", "/cos_card", { id: args.id, code: args.code, ...caller() }, CALL_CAP_MS);
   if (r.gone) return text(NO_WINDOW_LINE, true);
   if (r.status === 404) return text(PRESS_LINE, true);
   if (r.status !== 200 || !r.json || typeof r.json.text !== "string") return text(lineFor(r), true);
