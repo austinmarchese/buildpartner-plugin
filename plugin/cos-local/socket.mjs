@@ -36,13 +36,78 @@ export const out = (res, status, body) => {
 };
 const NO_RUN = '{"code":"no_run"}';
 
+const MAX_HEALTH = 4096;
+const HEALTH_MS = 1000;
+
+/** The version as three whole numbers, or null for anything else. */
+export function versionParts(v) {
+  const m = typeof v === "string" ? /^(\d{1,6})\.(\d{1,6})\.(\d{1,6})$/.exec(v) : null;
+  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+/** Below 0, 0 or above 0, or null when either version can't be read. */
+function compareParsed(a, b) {
+  const x = versionParts(a), y = versionParts(b);
+  if (!x || !y) return null;
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
+}
+
+/**
+ * Reads /health at this path with a time limit and a size cap. state: "none" when there is no socket or nobody listens;
+ * "live" when a server is there, or may be, if it didn't answer in time or answered otherwise.
+ */
+function healthAt(sockPath) {
+  return new Promise((resolve) => {
+    let st;
+    try { st = fs.lstatSync(sockPath, { throwIfNoEntry: false }); } catch { st = null; }
+    if (!st?.isSocket()) return resolve({ state: "none" });
+    let done = false, timer = null, req = null;
+    const finish = (v) => { if (done) return; done = true; if (timer) clearTimeout(timer); resolve(v); };
+    timer = setTimeout(() => { finish({ state: "live", timedOut: true }); req?.destroy(); }, HEALTH_MS);
+    try {
+      req = http.get({ socketPath: sockPath, path: "/health", headers: { Connection: "close" }, timeout: HEALTH_MS }, (res) => {
+        const chunks = [];
+        let size = 0;
+        res.on("data", (d) => {
+          if (done) return;
+          size += d.length;
+          if (size > MAX_HEALTH) { finish({ state: "live", tooLarge: true }); res.destroy(); req?.destroy(); return; }
+          chunks.push(d);
+        });
+        res.on("end", () => finish({ state: "live", status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") }));
+        res.on("error", () => finish({ state: "live" }));
+      });
+      req.on("timeout", () => { finish({ state: "live", timedOut: true }); req.destroy(); });
+      req.on("error", (e) => finish(["ENOENT", "ECONNREFUSED"].includes(e.code) ? { state: "none" } : { state: "live" }));
+    } catch (e) {
+      finish(["ENOENT", "ECONNREFUSED"].includes(e?.code) ? { state: "none" } : { state: "live" });
+    }
+  });
+}
+
 /** Whether a server is behind the socket at this path. One that is slow to answer is there too. */
-const isLive = (sockPath) => new Promise((resolve) => {
-  if (!fs.lstatSync(sockPath, { throwIfNoEntry: false })?.isSocket()) return void resolve(false);
-  const req = http.get({ socketPath: sockPath, path: "/health", headers: { Connection: "close" }, timeout: 1000 }, (res) => { res.resume(); resolve(true); });
-  req.on("timeout", () => { resolve(true); req.destroy(); });
-  req.on("error", (e) => resolve(!["ENOENT", "ECONNREFUSED"].includes(e.code)));
-});
+export const isLive = (sockPath) => healthAt(sockPath).then((h) => h.state === "live");
+
+/** The exact body old servers answer for /health counts as older; a versioned body is older only when its version is readable and below ours. */
+function olderHolder(h, version) {
+  if (!versionParts(version)) return false;
+  if (h.state !== "live" || h.status !== 200 || typeof h.text !== "string") return false;
+  let v;
+  try { v = JSON.parse(h.text); } catch { return false; }
+  if (!v || typeof v !== "object" || Array.isArray(v) || v.ok !== true) return false;
+  const keys = Object.keys(v);
+  if (keys.length === 1) return true;
+  if (keys.length === 2 && keys.includes("version")) {
+    const d = compareParsed(v.version, version);
+    return d !== null && d < 0;
+  }
+  return false;
+}
+
+/** D1: settings.json says local_only: true. */
+function localOnlyIn(dir) {
+  try { return JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")).local_only === true; } catch { return false; }
+}
 
 /** The JSON object body, with 413 for one past the cap (the rest is read and thrown away so the client can read the answer) and 400 for anything else. */
 export function readBody(req) {
@@ -218,18 +283,22 @@ const realClock = {
  * Puts a server on server.sock: { ino }, or { skipped }. A socket file already there is a dead server's (a live window is reused by the launcher and
  * never starts a second one). It is replaced only while this process holds the store lock, so two starts cannot take the path at once. With onlyOne
  * (issue 1834) a live server keeps its socket and this start is skipped; without it the newer window takes over, which is how an update gets the
- * routine's tools.
+ * routine's tools. With takeOver, onlyOne also replaces a live server whose /health says it is an older version, unless settings.json says
+ * local_only: true; the holder's answer is read under the same lock.
  * The server listens on a side path and takes the real path by rename, so Node's own close never unlinks the real path; whoever closes it unlinks it
  * only when it is still the socket this server made (the same inode). A newer server's socket, or any other file, is left alone.
  */
-export async function listenAt({ server, dir, update, onlyOne }) {
+export async function listenAt({ server, dir, update, onlyOne, version = null, takeOver = false }) {
   const sockPath = path.join(dir, "server.sock");
   if (Buffer.byteLength(sockPath) > maxPath()) return { skipped: `the socket path is ${Buffer.byteLength(sockPath)} bytes and this system takes at most ${maxPath()}` };
   const side = path.join(dir, `.s-${process.pid}`);
   let ino = null;
   try {
     const got = await update([], async () => {
-      if (onlyOne && (await isLive(sockPath))) return { result: false };
+      if (onlyOne) {
+        const holder = await healthAt(sockPath);
+        if (holder.state === "live" && !(takeOver && !localOnlyIn(dir) && olderHolder(holder, version))) return { result: false };
+      }
       try { fs.rmSync(side, { force: true }); } catch { /* none */ }
       const prev = process.umask(0o177);
       try {
@@ -258,6 +327,7 @@ export async function startSocket(L) {
   const dir = L.storeDir();
   const sockPath = path.join(dir, "server.sock");
   if (Buffer.byteLength(sockPath) > maxPath()) return { skipped: `the socket path is ${Buffer.byteLength(sockPath)} bytes and this system takes at most ${maxPath()}` };
+  const pluginVersion = versionParts(L.version) ? L.version : null;
 
   const tokens = new Map();
   // Issue 1903: whether a run may be told to read less than 7 days. Off, and with the quick check off, nothing below reads or stores more than it did.
@@ -780,7 +850,7 @@ export async function startSocket(L) {
 
   const server = http.createServer(async (req, res) => {
     try {
-      if (req.method === "GET" && req.url === "/health") { req.resume(); return out(res, 200, '{"ok":true}'); }
+      if (req.method === "GET" && req.url === "/health") { req.resume(); return out(res, 200, JSON.stringify({ ok: true, version: pluginVersion })); }
       const route = req.method === "POST" && typeof req.url === "string" && Object.hasOwn(routes, req.url) ? routes[req.url] : null;
       if (!route) { req.resume(); return out(res, 404, '{"code":"not_found"}'); }
       const got = await readBody(req);
@@ -791,7 +861,7 @@ export async function startSocket(L) {
     }
   });
 
-  const held = await listenAt({ server, dir, update: L.update, onlyOne: L.onlyOne });
+  const held = await listenAt({ server, dir, update: L.update, onlyOne: L.onlyOne, version: pluginVersion });
   if (held.skipped) return held;
   ino = held.ino;
   await recover();

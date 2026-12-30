@@ -1470,6 +1470,12 @@ async function claudeSignedInApi(req, res, ctx, pathname, rawQuery, method) {
 }
 
 // ------------------------------------------------------------------------------------------------------------------ Send to Claude
+/** Why a press didn't open Claude, after the fixed first sentence. */
+const WORK_WHY = {
+  no_socket: " Another Chief of Staff window on this computer has the connection to Claude. Type /buildpartner:cos in Claude Code to open the current window, then press Send to Claude there.",
+  list: " Your list couldn't be read just now. Reload the page, then try again.",
+  not_found: " This card isn't on your list any more. Reload the page.",
+};
 /** Whether this window has cos_send_to_claude on: by this Mac's setting in local mode, else by the account's last list. */
 function workOn(req, ctx) {
   if (ctx.local) return newFeaturesOn(ctx.local).includes(WORK_FLAG);
@@ -1491,7 +1497,7 @@ async function workApi(req, res, ctx, pathname, method, origin) {
     return answer({ status: 200, body: await work.listWork(owner) });
   }
   const body = await readJsonBody(req, 1024);
-  const fail = (status, code) => answer({ status, body: { error: "Claude didn't open.", code } });
+  const fail = (status, code) => answer({ status, body: { error: `Claude didn't open.${WORK_WHY[code] ?? ""}`, code } });
   const id = work.cardId(body?.id), choice = body?.choice ?? null;
   if (!id || Array.isArray(body) || !Object.keys(body).every((k) => ["id", "choice"].includes(k)) || ![null, 0, 1].includes(choice)) return fail(400, "bad_request");
   // The session's tools talk to the socket, so a press on a server without it would open a Claude that finds no ticket.
@@ -2138,7 +2144,7 @@ async function main() {
         startSocket: MANIFEST_ORIGIN ? socketFiles.startSocket : undefined,
         readItems: store.readItems, localItemsResponse: core.localItemsResponse, launchIo: launchFiles,
         readRules: store.readRules, readTeam: store.readTeam, update: store.update, readRuns: store.readRuns, historyLost: store.historyLost, readGoals: store.readGoals, readBriefs: store.readBriefs, cosNewFromSetting: core.cosNewFromSetting, planGoals: core.planGoals, goalsResponse: core.goalsResponse, runsList: core.runsList,
-        sock: { storeDir: store.storeDir, update: store.update, changesOn: () => newFeaturesOn(local).includes("cos_claude_changes"), workOn: () => newFeaturesOn(local).includes(WORK_FLAG), handedOffAt: () => newFeaturesOn(local).includes("cos_handoff_after"), core: { planClaudeCards: core.planClaudeCards, planClaudePeople: core.planClaudePeople, localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON, planWorkStart: core.planWorkStart, planWorkDone: core.planWorkDone, readReport: core.readReport, cardForClaude: core.cardForClaude, cardOf: core.cardOf } },
+        sock: { version: VERSION, storeDir: store.storeDir, update: store.update, changesOn: () => newFeaturesOn(local).includes("cos_claude_changes"), workOn: () => newFeaturesOn(local).includes(WORK_FLAG), handedOffAt: () => newFeaturesOn(local).includes("cos_handoff_after"), core: { planClaudeCards: core.planClaudeCards, planClaudePeople: core.planClaudePeople, localSaveItems: core.localSaveItems, localReadCos: core.localReadCos, planBrief: core.planBrief, parseRunSources: core.parseRunSources, RUN_SOURCES_REJECTED: core.RUN_SOURCES_REJECTED, SHORTER_READS_ON: core.SHORTER_READS_ON, planWorkStart: core.planWorkStart, planWorkDone: core.planWorkDone, readReport: core.readReport, cardForClaude: core.cardForClaude, cardOf: core.cardOf } },
         planItems: core.planItems, planRules: core.planRules, planTeam: core.planTeam, rulesResponse: core.rulesResponse, teamResponse: core.teamResponse,
       };
     } catch {
@@ -2159,7 +2165,7 @@ async function main() {
       savedSignIns = null;
     }
     // Without its file the member's own Claude just can't ask for changes here.
-    claudeAsked = await import("./claude-asks.mjs").then((m) => m.claudeAsks()).catch(() => null);
+    claudeAsked = await import("./claude-asks.mjs").then((m) => m.claudeAsks({ version: VERSION })).catch(() => null);
   }
 
   if (wantedPort !== null) {

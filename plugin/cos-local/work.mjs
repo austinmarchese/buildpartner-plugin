@@ -152,7 +152,11 @@ async function openClaude(id, choice, code) {
   fs.rmSync(file, { force: true });
   return "open_failed";
 }
+const NOT_PICKED = "No Claude session picked up this card. If a Terminal window is waiting for you, close it, then try again.";
+const CANNOT_START = "This computer couldn't start Claude. Open Claude Code yourself once, then try again.";
 const WHY = {
+  open_failed: ` ${CANNOT_START}`,
+  error: ` ${CANNOT_START}`,
   folder: ` The folder ${FOLDER_NAME} in your home folder has settings or instructions for Claude in it that we didn't put there. Move them out, then try again.`,
   no_claude: " Claude Code isn't on this computer, or it is somewhere we don't look.",
 };
@@ -221,7 +225,7 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
     if (w.state === "opening" && !ticketOf(w.id)) {
       // Another window's server on this Mac can hold the ticket.
       const theirs = w.srv !== process.pid && now() - Date.parse(w.at) < TICKET_MS && (await alive({ pid: w.srv, born: null }));
-      if (!theirs) return { ...w, state: "not_opened" };
+      if (!theirs) return { ...w, state: "not_opened", line: NOT_PICKED };
     }
     if (w.state === "working" && !(await alive(w))) return { ...w, state: "stopped" };
     return w;
@@ -231,7 +235,7 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
     for (const w of read().filter((x) => x.owner === owner)) {
       const is = await settled(w);
       // Only what is still as it was read: the session may have reported while its process was looked up.
-      if (is !== w) change((all) => all.map((x) => (x.id === w.id && x.state === w.state && x.at === w.at ? { ...x, state: is.state } : x)));
+      if (is !== w) change((all) => all.map((x) => (x.id === w.id && x.state === w.state && x.at === w.at ? { ...x, state: is.state, ...(is.state === "not_opened" ? { line: is.line } : {}) } : x)));
       out.push(is);
     }
     return out;
@@ -277,7 +281,7 @@ export function workDesk({ open = openClaude, now = Date.now, alive = isThere, b
       return failed(why);
     } catch {
       tickets.delete(id);
-      try { put({ ...rec, state: "not_opened" }); } catch { /* the folder can't be written, and then nothing was opened either */ }
+      try { put({ ...rec, state: "not_opened", line: CANNOT_START }); } catch { /* the folder can't be written, and then nothing was opened either */ }
       return failed("error");
     }
   }

@@ -2837,6 +2837,12 @@ async function runDraftApi(req, res, cors) {
 const placeOffers = new Map();
 /** The people a look couldn't tell apart, for the member to pick from: "<nameKey>\n<user id>" -> { name, until }. */
 const personOffers = new Map();
+/** What the new form remembers for 30 minutes from the read, in memory only: the parsed list, a person sure to be alone by nameKey or a member's pick by name, title and source, topic messages by name and title, history messages by user id. */
+const recallList = new Map();
+const recallPerson = new Map();
+const recallTopic = new Map();
+const recallHistory = new Map();
+const PLACES_KEEP_MS = CHAT_OFFER_MS;
 const PLACES_STEP_MS = Math.min(SEND_STEP_TIMEOUT_MS, 70_000);
 /** All the reads of one look together: the window's server stops waiting after 180 s. */
 const PLACES_ALL_MS = 165_000;
@@ -2845,22 +2851,62 @@ const PLACE_ID_RE = /^[CDG][A-Z0-9]{8,12}$/;
 const THREAD_TS_RE = /^\d{6,12}\.\d{6}$/;
 function dropOldPlaces() {
   const now = Date.now();
-  for (const kept of [placeOffers, personOffers]) for (const [key, v] of kept) if (v.until <= now) kept.delete(key);
+  for (const kept of [placeOffers, personOffers, recallList, recallPerson, recallTopic, recallHistory]) for (const [key, v] of kept) if (v.until <= now) kept.delete(key);
 }
 const keepOffer = (kept, key, v) => {
   kept.set(key, { ...v, until: Date.now() + CHAT_OFFER_MS });
   setTimeout(dropOldPlaces, CHAT_OFFER_MS + 1000).unref();
 };
+const recall = (kept, key, value) => {
+  kept.set(key, { value, until: Date.now() + PLACES_KEEP_MS });
+  setTimeout(dropOldPlaces, PLACES_KEEP_MS + 1000).unref();
+};
+const recalled = (kept, key) => {
+  const v = kept.get(key);
+  if (!v) return null;
+  if (v.until <= Date.now()) {
+    kept.delete(key);
+    return null;
+  }
+  return v.value;
+};
+/** Only the ids and times of a search's messages are remembered, never the text. */
+const messagesKept = (messages) => messages.map(({ channel_id, ts, thread_ts }) => ({ channel_id, ts, thread_ts }));
+const topicKey = (name, title) => JSON.stringify([name, title]);
+/** A member's pick holds only on its own card, which needs a source: another title, another source or none asks again. */
+const personPickKey = (name, title, source) => JSON.stringify([nameKey(name), title, source ? [source.id, source.ts] : null]);
+/** Draft only: every place saves a draft, a place without a Slack id can't hold one, and suggested counts only what is left at the front. */
+function draftPlaces({ offers, suggested }) {
+  const all = offers.map((o) => ({ ...o, kind: "draft" }));
+  return { offers: all.filter((o) => o.id !== null), suggested: all.slice(0, suggested).filter((o) => o.id !== null).length };
+}
+/** The answer's places and the offers stored with them: one id each, kept 30 minutes. */
+const withPlaces = (base, offers) => ({
+  ...base,
+  places: offers.map((offer) => {
+    const place_id = randomUUID();
+    keepOffer(placeOffers, place_id, { offer });
+    return { place_id, ...offer };
+  }),
+});
 
-/** The validated { name, title, source, fromSlack, userId } for POST /v1/places, or null for a 400. */
+/** The validated { name, title, source, fromSlack, userId, isNew, quick, draft, again } for POST /v1/places, or null for a 400. */
 function readPlacesRequest(body) {
   const keys = ["request_id", "name", "title", "source", "from_slack", "user_id"];
-  if (!isObject(body) || Object.keys(body).length !== keys.length || !sameKeys(body, keys)) return null;
+  const newKeys = [...keys, "quick", "draft", "again"];
+  if (!isObject(body)) return null;
+  const n = Object.keys(body).length;
+  const isNew = n === newKeys.length && sameKeys(body, newKeys);
+  if (!isNew && (n !== keys.length || !sameKeys(body, keys))) return null;
   if (typeof body.request_id !== "string" || !UUID.test(body.request_id) || !isPersonName(body.name) || !text(body.title, 1000)) return null;
   if (typeof body.from_slack !== "boolean" || (body.user_id !== null && !(typeof body.user_id === "string" && SEND_USER_ID_RE.test(body.user_id)))) return null;
+  if (isNew && (typeof body.quick !== "boolean" || typeof body.draft !== "boolean" || typeof body.again !== "boolean")) return null;
   const { source } = body;
   if (source !== null && !(isObject(source) && Object.keys(source).length === 2 && PLACE_ID_RE.test(String(source.id)) && THREAD_TS_RE.test(String(source.ts)))) return null;
-  return { name: body.name, title: body.title, source: source && { id: source.id, ts: source.ts }, fromSlack: body.from_slack || source !== null, userId: body.user_id };
+  return {
+    name: body.name, title: body.title, source: source && { id: source.id, ts: source.ts }, fromSlack: body.from_slack || source !== null, userId: body.user_id,
+    isNew, quick: isNew && body.quick, draft: isNew && body.draft, again: isNew && body.again,
+  };
 }
 
 /** One run that makes these reads, each at most once: { found: Map(key -> the tool's own answer), code }. code says why nothing came back. */
@@ -2905,6 +2951,283 @@ function peopleCalled(name, places, usersText) {
   return { people: all.filter((p, i) => all.findIndex((x) => x.user_id === p.user_id) === i), sure: sure && chats.every((c) => users.some((u) => u.user_id === c.user_id)) };
 }
 
+/** The old 6-key form: exactly today's look, nothing remembered and nothing remembered used. */
+async function runOldPlaces(asked, answer, began) {
+  const claude = await guardCheck();
+  if (!claude) return answer({ code: "error" });
+  const reads = [...firstReads(asked), ...(isSearchable(asked.name) ? [personRead(asked.name)] : [])];
+  const one = await readSlack(claude, reads);
+  if (state.stopping) return;
+  if (!one.found.has("list")) return answer({ code: one.code ?? "error" });
+  const list = placesOf(one.found.get("list"));
+  if (!list) return answer({ code: "error" });
+  dropOldPlaces();
+  let person = null;
+  let unsure = false;
+  if (asked.userId !== null) {
+    const kept = personOffers.get(offerKey(asked.name, asked.userId));
+    if (!kept) return answer({ code: "place_not_checked" });
+    person = { user_id: asked.userId, name: kept.name };
+  } else {
+    const { people, sure } = peopleCalled(asked.name, list.places, one.found.get("users"));
+    // Without a full people search "nobody" isn't known. A name that can't be searched for stays nobody.
+    if (people.length === 0) return answer({ code: sure || !isSearchable(asked.name) ? "nobody" : "error" });
+    // A first name picks somebody by itself only when Slack says that nobody else has it. Otherwise the member picks.
+    unsure = !sure;
+    if (people.length > 1 || (unsure && !nameKey(asked.name).includes(" "))) {
+      // All of them: a list cut short could hide that two have one name.
+      for (const p of people) keepOffer(personOffers, offerKey(asked.name, p.user_id), { name: p.name });
+      return answer({ code: "several", people });
+    }
+    person = people[0];
+  }
+  const topic = one.found.has("topic") ? messagesOf(one.found.get("topic")) : null;
+  const rooms = toCheck({ places: list.places, source: asked.source, topic });
+  const more = [historyRead(person.user_id), ...rooms.map(membersRead)];
+  const two = await readSlack(claude, more);
+  if (state.stopping) return;
+  const history = two.found.has("history") ? messagesOf(two.found.get("history")) : null;
+  const members = new Map(rooms.map((id) => [id, two.found.has(`members:${id}`) ? membersOf(two.found.get(`members:${id}`)) : null]));
+  // Where they talk most is known only now. One more look at who is in there, when there is time; without it the window says it couldn't check.
+  const later = isClosed({ places: list.places, source: asked.source, fromSlack: asked.fromSlack }) ? [] : toCheckLater({ places: list.places, history, asked: rooms });
+  const left = Math.min(PLACES_STEP_MS, PLACES_ALL_MS - (Date.now() - began));
+  if (later.length > 0 && left > 5_000) {
+    const three = await readSlack(claude, later.map(membersRead), left);
+    if (state.stopping) return;
+    for (const id of later) if (three.found.has(`members:${id}`)) members.set(id, membersOf(three.found.get(`members:${id}`)));
+  }
+  const { offers, suggested } = rankPlaces({ places: list.places, person, source: asked.source, fromSlack: asked.fromSlack, topic, history, members });
+  const missed = list.more || history === null || unsure || (reads.some((c) => c.key === "topic") && topic === null);
+  return answer(withPlaces({ person, suggested, missed }, offers));
+}
+
+/** The new form: quick look when asked with a source, else the full look, with reads remembered for 30 minutes and never members. */
+async function runNewPlaces(asked, answer, began) {
+  let claude = null;
+  let checked = false;
+  const getClaude = async () => {
+    if (!checked) {
+      checked = true;
+      claude = await guardCheck();
+    }
+    return claude;
+  };
+  const memName = nameKey(asked.name);
+  let list = null;
+  let listKnown = false;
+  let person = null;
+  let personKnown = false;
+  let remembered = false;
+  let unsure = false;
+  // Without a source a pick would be shared by every card with this name and title, so it isn't kept or read.
+  const pickKey = asked.source !== null ? personPickKey(asked.name, asked.title, asked.source) : null;
+  if (asked.again) {
+    recallPerson.delete(memName);
+    if (pickKey !== null) recallPerson.delete(pickKey);
+  }
+  if (asked.userId !== null) {
+    const kept = personOffers.get(offerKey(asked.name, asked.userId));
+    if (!kept) return answer({ code: "place_not_checked" });
+    person = { user_id: asked.userId, name: kept.name };
+    personKnown = true;
+    if (pickKey !== null) recall(recallPerson, pickKey, person);
+  } else if (!asked.again) {
+    const kept = (pickKey !== null ? recalled(recallPerson, pickKey) : null) ?? recalled(recallPerson, memName);
+    if (kept) {
+      person = { user_id: kept.user_id, name: kept.name };
+      personKnown = true;
+      remembered = true;
+    }
+  }
+  // A remembered list doesn't hold a channel the member has joined since, and "again" means look new.
+  const keptList = asked.again ? null : recalled(recallList, "list");
+  if (keptList && (asked.source === null || keptList.places.some((p) => p.id === asked.source.id))) {
+    list = keptList;
+    listKnown = true;
+  }
+  const base = firstReads({ name: asked.name, title: asked.title });
+  const listRead = base[0];
+  const topicRead = base.find((r) => r.key === "topic") ?? null;
+  const searchable = isSearchable(asked.name);
+  let topic = null;
+  let topicDone = !topicRead;
+  let topicAsked = false;
+  if (topicRead) {
+    const kept = recalled(recallTopic, topicKey(asked.name, asked.title));
+    if (kept !== null) {
+      topic = kept;
+      topicDone = true;
+    }
+  }
+  let history = null;
+  let historyDone = false;
+
+  // Quick look: one start, only the list, the people search and the source channel's members. No topic, no history.
+  if (asked.quick && asked.source !== null) {
+    const got = new Map();
+    let startCode = null;
+    const reads = [];
+    if (!listKnown) reads.push(listRead);
+    if (!personKnown && searchable) reads.push(personRead(asked.name));
+    const asksMembers = !asked.source.id.startsWith("D");
+    if (asksMembers) reads.push(membersRead(asked.source.id));
+    if (reads.length > 0) {
+      const c = await getClaude();
+      if (!c) return answer({ code: "error" });
+      const left = Math.min(PLACES_STEP_MS, PLACES_ALL_MS - (Date.now() - began));
+      let r = { found: new Map(), code: "error" };
+      if (left > 0) {
+        r = await readSlack(c, reads, left);
+        if (state.stopping) return;
+        // The list may be remembered, so a start that answered nothing must still say it failed.
+        if (r.found.size === 0 && r.code) return answer({ code: r.code });
+      } else if (state.stopping) return;
+      for (const [k, v] of r.found) got.set(k, v);
+      startCode = r.code;
+    }
+    if (!listKnown) {
+      if (!got.has("list")) return answer({ code: startCode ?? "error" });
+      const parsed = placesOf(got.get("list"));
+      if (!parsed) return answer({ code: "error" });
+      list = parsed;
+      listKnown = true;
+      recall(recallList, "list", parsed);
+    }
+    let usersAsked = false;
+    if (!personKnown) {
+      usersAsked = searchable;
+      const usersText = got.has("users") ? got.get("users") : undefined;
+      const { people, sure } = peopleCalled(asked.name, list.places, usersText);
+      if (people.length === 0) return answer({ code: sure || !searchable ? "nobody" : "error" });
+      unsure = !sure;
+      if (people.length > 1 || (unsure && !nameKey(asked.name).includes(" "))) {
+        for (const p of people) keepOffer(personOffers, offerKey(asked.name, p.user_id), { name: p.name });
+        return answer({ code: "several", people });
+      }
+      person = people[0];
+      personKnown = true;
+      if (sure && people.length === 1) recall(recallPerson, memName, person);
+    }
+    const members = new Map();
+    if (asksMembers) {
+      const key = `members:${asked.source.id}`;
+      members.set(asked.source.id, got.has(key) ? membersOf(got.get(key)) : null);
+    }
+    const ranked = rankPlaces({ places: list.places, person, source: asked.source, fromSlack: asked.fromSlack, topic: null, history: null, members });
+    const out = asked.draft ? draftPlaces(ranked) : ranked;
+    if (out.suggested > 0) {
+      const missed = list.more || (usersAsked && unsure);
+      return answer(withPlaces({ person, suggested: out.suggested, missed, quick: true, remembered }, out.offers));
+    }
+    // Nothing put forward: the full look follows in the same request, and its answer says quick: false.
+  }
+
+  // Full look: remembered reads are skipped, an empty start is skipped, history joins the first start when the person is known then.
+  const got = new Map();
+  const tried = new Set();
+  let usersDone = !searchable;
+  let historyLookedUp = false;
+  let rooms = null;
+  let roomsDone = false;
+  let later = null;
+  let laterDone = false;
+  const members = new Map();
+  const resolvePerson = () => {
+    if (!listKnown || personKnown || (searchable && !usersDone)) return null;
+    const usersText = got.has("users") ? got.get("users") : undefined;
+    const { people, sure } = peopleCalled(asked.name, list.places, usersText);
+    if (people.length === 0) return { code: sure || !searchable ? "nobody" : "error" };
+    unsure = !sure;
+    if (people.length > 1 || (unsure && !nameKey(asked.name).includes(" "))) {
+      for (const p of people) keepOffer(personOffers, offerKey(asked.name, p.user_id), { name: p.name });
+      return { code: "several", people };
+    }
+    person = people[0];
+    personKnown = true;
+    if (sure && people.length === 1) recall(recallPerson, memName, person);
+    return null;
+  };
+  for (;;) {
+    const resolved = resolvePerson();
+    if (resolved) return answer(resolved);
+    if (personKnown && !historyDone && !historyLookedUp) {
+      historyLookedUp = true;
+      const kept = recalled(recallHistory, person.user_id);
+      if (kept !== null) {
+        history = kept;
+        historyDone = true;
+      }
+    }
+    if (listKnown && topicDone && personKnown && !roomsDone) {
+      rooms = toCheck({ places: list.places, source: asked.source, topic });
+      roomsDone = true;
+    }
+    if (roomsDone && historyDone && !laterDone) {
+      later = isClosed({ places: list.places, source: asked.source, fromSlack: asked.fromSlack }) ? [] : toCheckLater({ places: list.places, history, asked: rooms });
+      laterDone = true;
+    }
+    const reads = [];
+    if (!listKnown && !tried.has("list")) reads.push(listRead);
+    if (topicRead && !topicDone && !tried.has("topic")) reads.push(topicRead);
+    if (!personKnown && searchable && !usersDone && !tried.has("users")) reads.push(personRead(asked.name));
+    if (personKnown && !historyDone && !tried.has("history")) reads.push(historyRead(person.user_id));
+    if (roomsDone) for (const id of rooms) if (!tried.has(`members:${id}`)) reads.push(membersRead(id));
+    const beforeLater = reads.length;
+    if (laterDone) {
+      const left = Math.min(PLACES_STEP_MS, PLACES_ALL_MS - (Date.now() - began));
+      if (left > 5_000) for (const id of later) if (!tried.has(`members:${id}`)) reads.push(membersRead(id));
+    }
+    if (reads.length === 0) break;
+    for (const r of reads) tried.add(r.key);
+    const left = Math.min(PLACES_STEP_MS, PLACES_ALL_MS - (Date.now() - began));
+    let r = { found: new Map(), code: "error" };
+    let started = false;
+    if (left > 0) {
+      const c = await getClaude();
+      if (!c) return answer({ code: "error" });
+      r = await readSlack(c, reads, left);
+      started = true;
+      if (state.stopping) return;
+    } else if (state.stopping) return;
+    // The list may be remembered, so a look whose starts have answered nothing must still say it failed; the later rooms stay best effort.
+    if (started && got.size === 0 && r.found.size === 0 && r.code && beforeLater > 0) return answer({ code: r.code });
+    for (const [k, v] of r.found) got.set(k, v);
+    const has = (key) => r.found.has(key);
+    if (reads.some((x) => x.key === "list")) {
+      if (!has("list")) return answer({ code: r.code ?? "error" });
+      const parsed = placesOf(r.found.get("list"));
+      if (!parsed) return answer({ code: "error" });
+      list = parsed;
+      listKnown = true;
+      recall(recallList, "list", parsed);
+    }
+    if (topicRead && reads.some((x) => x.key === "topic")) {
+      topicAsked = true;
+      const ms = has("topic") ? messagesOf(r.found.get("topic")) : null;
+      if (ms !== null) recall(recallTopic, topicKey(asked.name, asked.title), messagesKept(ms));
+      topic = ms;
+      topicDone = true;
+    }
+    if (searchable && reads.some((x) => x.key === "users")) usersDone = true;
+    if (personKnown && reads.some((x) => x.key === "history")) {
+      const ms = has("history") ? messagesOf(r.found.get("history")) : null;
+      if (ms !== null) recall(recallHistory, person.user_id, messagesKept(ms));
+      history = ms;
+      historyDone = true;
+    }
+    for (const x of reads) {
+      if (!x.key.startsWith("members:")) continue;
+      const id = x.key.slice("members:".length);
+      members.set(id, has(x.key) ? membersOf(r.found.get(x.key)) : null);
+    }
+  }
+  const ranked = rankPlaces({ places: list.places, person, source: asked.source, fromSlack: asked.fromSlack, topic, history, members });
+  const out = asked.draft ? draftPlaces(ranked) : ranked;
+  if (out.suggested === 0) return answer({ code: "no_place" });
+  const missed = list.more || history === null || unsure || (topicAsked && topic === null);
+  return answer(withPlaces({ person, suggested: out.suggested, missed, quick: false, remembered }, out.offers));
+}
+
 /** POST /v1/places: where a message to this person could go, the best first. It only reads. */
 async function runPlacesApi(req, res) {
   const got = await readBody(req, MAX_BODY);
@@ -2921,59 +3244,9 @@ async function runPlacesApi(req, res) {
   };
   const began = Date.now();
   try {
-    const claude = await guardCheck();
-    if (!claude) return answer({ code: "error" });
-    const reads = [...firstReads(asked), ...(isSearchable(asked.name) ? [personRead(asked.name)] : [])];
-    const one = await readSlack(claude, reads);
-    if (state.stopping) return;
-    if (!one.found.has("list")) return answer({ code: one.code ?? "error" });
-    const list = placesOf(one.found.get("list"));
-    if (!list) return answer({ code: "error" });
     dropOldPlaces();
-    let person = null;
-    let unsure = false;
-    if (asked.userId !== null) {
-      const kept = personOffers.get(offerKey(asked.name, asked.userId));
-      if (!kept) return answer({ code: "place_not_checked" });
-      person = { user_id: asked.userId, name: kept.name };
-    } else {
-      const { people, sure } = peopleCalled(asked.name, list.places, one.found.get("users"));
-      // Without a full people search "nobody" isn't known. A name that can't be searched for stays nobody.
-      if (people.length === 0) return answer({ code: sure || !isSearchable(asked.name) ? "nobody" : "error" });
-      // A first name picks somebody by itself only when Slack says that nobody else has it. Otherwise the member picks.
-      unsure = !sure;
-      if (people.length > 1 || (unsure && !nameKey(asked.name).includes(" "))) {
-        // All of them: a list cut short could hide that two have one name.
-        for (const p of people) keepOffer(personOffers, offerKey(asked.name, p.user_id), { name: p.name });
-        return answer({ code: "several", people });
-      }
-      person = people[0];
-    }
-    const topic = one.found.has("topic") ? messagesOf(one.found.get("topic")) : null;
-    const rooms = toCheck({ places: list.places, source: asked.source, topic });
-    const more = [historyRead(person.user_id), ...rooms.map(membersRead)];
-    const two = await readSlack(claude, more);
-    if (state.stopping) return;
-    const history = two.found.has("history") ? messagesOf(two.found.get("history")) : null;
-    const members = new Map(rooms.map((id) => [id, two.found.has(`members:${id}`) ? membersOf(two.found.get(`members:${id}`)) : null]));
-    // Where they talk most is known only now. One more look at who is in there, when there is time; without it the window says it couldn't check.
-    const later = isClosed({ places: list.places, source: asked.source, fromSlack: asked.fromSlack }) ? [] : toCheckLater({ places: list.places, history, asked: rooms });
-    const left = Math.min(PLACES_STEP_MS, PLACES_ALL_MS - (Date.now() - began));
-    if (later.length > 0 && left > 5_000) {
-      const three = await readSlack(claude, later.map(membersRead), left);
-      if (state.stopping) return;
-      for (const id of later) if (three.found.has(`members:${id}`)) members.set(id, membersOf(three.found.get(`members:${id}`)));
-    }
-    const { offers, suggested } = rankPlaces({ places: list.places, person, source: asked.source, fromSlack: asked.fromSlack, topic, history, members });
-    const missed = list.more || history === null || unsure || (reads.some((c) => c.key === "topic") && topic === null);
-    return answer({
-      person, suggested, missed,
-      places: offers.map((offer) => {
-        const place_id = randomUUID();
-        keepOffer(placeOffers, place_id, { offer });
-        return { place_id, ...offer };
-      }),
-    });
+    if (asked.isNew) return await runNewPlaces(asked, answer, began);
+    return await runOldPlaces(asked, answer, began);
   } finally {
     state.busy = false;
     removeRunDir();

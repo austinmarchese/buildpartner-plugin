@@ -366,6 +366,47 @@ function effectiveCardType(row, gateOk) {
   return defaultCardType(row.type, row.source);
 }
 
+// lib/cos/looks-done.ts
+var LOOKS_TYPES = ["you_owe", "you_are_owed", "handoff"];
+var LOOKS_SIGNALS = ["done_message", "file_arrived"];
+function looksDone(row) {
+  try {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+    const r = row;
+    if (typeof r.state !== "string" || !AUTO_CLOSE_STATES.includes(r.state)) return null;
+    if (r.state_reason === REOPENED_REASON) return null;
+    if (r.source !== "slack") return null;
+    if (typeof r.type !== "string" || !LOOKS_TYPES.includes(r.type)) return null;
+    const sig = r.signal;
+    if (!sig || typeof sig !== "object" || Array.isArray(sig)) return null;
+    const s = sig;
+    if (typeof s.type !== "string" || !LOOKS_SIGNALS.includes(s.type)) return null;
+    const at2 = s.at;
+    if (typeof at2 !== "string" || !Number.isFinite(Date.parse(at2))) return null;
+    const ref = typeof r.source_ref === "string" ? /^([A-Za-z0-9]{2,40}):(\d{10})\.(\d{6})$/.exec(r.source_ref) : null;
+    if (!ref) return null;
+    const channel = ref[1];
+    if (!channel.startsWith("D")) return null;
+    const kept = checkSourceUrl("slack", s.url);
+    if (!kept.ok || kept.href === null) return null;
+    let u;
+    try {
+      u = new URL(kept.href);
+    } catch {
+      return null;
+    }
+    const parts = u.pathname.split("/").filter((x) => x !== "");
+    if (parts.length !== 3 || parts[0] !== "archives" || parts[1] !== channel) return null;
+    const p = /^p(\d{16})$/.exec(parts[2]);
+    if (!p) return null;
+    if (BigInt(p[1]) <= BigInt(`${ref[2]}${ref[3]}`)) return null;
+    if (u.searchParams.has("thread_ts")) return null;
+    return { url: kept.href, at: at2 };
+  } catch {
+    return null;
+  }
+}
+
 // lib/cos/card-pure.ts
 var str2 = (v) => typeof v === "string" ? v : null;
 var num = (v) => v === null || v === void 0 || v === "" ? null : Number.isFinite(Number(v)) ? Number(v) : null;
@@ -373,11 +414,13 @@ function proofOf(row, sig) {
   if (row.state !== "verified" || row.state_reason !== AUTO_CLOSED_REASON || !sig || typeof sig.url !== "string" || !/^https:\/\//i.test(sig.url)) return null;
   return { type: str2(sig.type) ?? "", url: sig.url, at: str2(sig.at) };
 }
-function cardFields(row, excerpt, scores = true) {
+function cardFields(row, excerpt, scores = true, looks = false) {
   const sig = row.signal && typeof row.signal === "object" && !Array.isArray(row.signal) ? row.signal : null;
   const proof = proofOf(row, sig);
+  const looks_done = looks ? looksDone(row) : null;
   return {
     ...proof ? { proof } : {},
+    ...looks_done ? { looks_done } : {},
     id: String(row.id),
     title: str2(row.title) ?? "",
     excerpt,

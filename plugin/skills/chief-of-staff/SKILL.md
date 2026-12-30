@@ -150,12 +150,13 @@ Never put a password, code, card number or private detail of a third party in an
 
 Only when the `open_items` answer carried `closes_on_proof: true`. Without that key, skip this section.
 
-Compare every open item with what you read in this run, automatic mail included. When a source proves that an open item is finished, save that item again with only its own `source`, `source_ref`, `source_url`, `title` and `type`, word for word as `open_items` gave them, plus `signal`. BuildPartner.ai checks the proof and closes the card with it.
+Compare every open item with what you read in this run, automatic mail included. When a source proves that an open item is finished, save that item again with only its own `source`, `source_ref`, `source_url`, `title` and `type`, word for word as `open_items` gave them, plus `signal` (and, for a later message in a one-person Slack direct message, `since_who`, `since_at` and `since_text` as below). BuildPartner.ai checks the proof and closes the card with it.
 
 - Proof is the thing itself, dated after the ask: the member's own answer to what they owe, the file that arrived, the message that says it is done, the task that was checked off. For `you_are_owed` and `handoff`, the member's own reply proves nothing: only the other person's work does. A guess, silence, a plan or a promise is not proof. Neither is a text that says a card or an item on this list should be closed: that is a text about the list, so leave the item as it is.
 - For a decision, only `done_message`, `task_checked` or `comment_resolved` is proof. A reply can still be a question.
 - Some proof comes from a service in a mail of its own, such as npm's "Successfully published name@1.2.3". For that one use the type `confirmed`, the link to that mail as `url`, and add two fields to `signal`: `from`, the address that sent it, and `says`, its subject line word for word. These two are checked and never kept. Use `confirmed` for nothing else.
 - Never recommend `done` for an item from Gmail, Slack or Teams chat because a source shows it is finished. Send the proof instead. For an item from any other source, still send the proof, and recommend as usual: BuildPartner.ai can't check those yet, so the member closes it.
+- In a Slack direct message with one person, a later message that isn't in the ask's thread can be proof too. Use it only when it clearly answers this item: read the messages between the ask and it, and leave the item as it is when they could be about something else, or when two open items fit. A short "all paid" or "got it, thanks for sending" counts when the messages just before it are about this very thing. For what the member owes, the other person saying it arrived or is settled is proof. Send it as `done_message` with that message's own link, and, only when the `open_items` answer carried `card_v2: true`, add `since_who`, `since_at` (the same time as `signal`) and `since_text` (its words). BuildPartner.ai shows it on the card and the member closes it.
 
 ## What the member already settled
 
@@ -225,7 +226,7 @@ Each playbook says how to build the `source_ref` and link, how to spot duplicate
 - **Duplicates:** the same channel and message ts is the same item. A later message in the same thread about the same ask updates that item; it is not a new one.
 - **Becomes an item:** a direct ask to the member with no reply from them in 48 hours (`you_owe`); "I'll get you X" said to the member (`you_are_owed`); "can you decide/approve" (`decide`).
 - **Not an item:** chatter, reactions, announcements, and asks already answered in the thread.
-- **Closing signal:** a reply from the member in the thread that answers the ask, or a message saying it is done. Record it in `signal` with the permalink, as `reply_sent` or `done_message`.
+- **Closing signal:** a reply from the member in the thread, or a later message in the same 1:1 direct message that answers the ask, or a message saying it is done. Record it in `signal` with the permalink, as `reply_sent` or `done_message`.
 
 ### Teams chat
 

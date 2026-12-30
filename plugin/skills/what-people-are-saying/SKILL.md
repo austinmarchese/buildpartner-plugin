@@ -16,3 +16,4 @@ Use the `social_intel` tool with `action: "search"`. If it is listed by name onl
 3. Read the `comments` on the 2 or 3 posts that matter most: that's where the opinions are.
 4. Summarize the themes, with quotes and links. Say which platforms you covered.
 5. Fall back to WebSearch only when `social_intel` returns an error or a `fallback`.
+6. If the user wants to know what content works in their niche or trade, rather than what people think, use the `social-research` skill instead.

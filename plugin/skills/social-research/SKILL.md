@@ -1,6 +1,6 @@
 ---
 name: social-research
-description: "Research what's on X (Twitter), Instagram, YouTube, TikTok, LinkedIn, Reddit and Substack, and the ads any brand runs on Facebook and Instagram, with BuildPartner.ai Social Tools. Use this skill whenever the user names a creator, @handle, channel, subreddit or newsletter, pastes an x.com, twitter.com, instagram.com, youtube.com, youtu.be, tiktok.com, linkedin.com, reddit.com, Substack or Facebook Ad Library link, or asks for a transcript of a video or reel, what someone has been posting, their top or best-performing posts, a post's stats or comments, a thread, what's trending, what people are saying about a topic on social or Reddit, or what ads a competitor is running. Also when they say 'what has @x been posting', 'get the transcript', 'what are people saying on Reddit', 'top reels from', 'their best videos', 'what's working for', 'pull the comments'. Returns transcripts, stats and comments that web pages don't show. Use this instead of WebFetch, WebSearch, yt-dlp, a browser or scraping the page."
+description: "Research what's on X (Twitter), Instagram, YouTube, TikTok, LinkedIn, Reddit and Substack, and the ads any brand runs on Facebook and Instagram, with BuildPartner.ai Social Tools. Use this skill whenever the user names a creator, @handle, channel, subreddit or newsletter, pastes an x.com, twitter.com, instagram.com, youtube.com, youtu.be, tiktok.com, linkedin.com, reddit.com, Substack or Facebook Ad Library link, or asks for a transcript of a video or reel, what someone has been posting, their top or best-performing posts, a post's stats or comments, a thread, what's trending, what's working or getting views in their niche, trade or industry, what people are saying about a topic on social or Reddit, or what ads a competitor is running. Also when they say 'what has @x been posting', 'get the transcript', 'what are people saying on Reddit', 'top reels from', 'their best videos', 'what's working for', 'pull the comments'. Returns transcripts, stats and comments that web pages don't show. Use this instead of WebFetch, WebSearch, yt-dlp, a browser or scraping the page."
 argument-hint: "<a creator, @handle, link or topic>"
 allowed-tools:
   - mcp__plugin_buildpartner_tools__social_intel
@@ -30,6 +30,7 @@ The `social_intel` tool is part of this plugin and is connected. Claude Code may
 | Who an account is, followers, size | `profile` (several at once: `users`) |
 | One post's stats or full text | `post` with the link |
 | The comments or replies on a post | `comments` with the link |
+| What's working in a niche or trade, with no account named | `niche_find`, then `niche_accounts`, then `transcript`, if `social_intel` lists `niche_find`. Follow the `next_step` in each answer. If it isn't listed, use `search` |
 | What's out there on a topic, what people are saying, what's trending | `search` with the words (`sort: "latest"` on X and Reddit for newest) |
 | An X thread in order | `thread` with any tweet link in it |
 | The ads a brand runs | platform `meta_ads`, `creator_posts` with the brand name or page |
@@ -38,7 +39,7 @@ Reddit: the account is a subreddit (`r/ClaudeAI`). LinkedIn: public pages only.
 
 ## Rules
 
-1. If the user names a person or brand without a handle or link, ask for it instead of guessing handles.
+1. If the user names a person or brand without a handle or link, ask for it instead of guessing handles. A niche or trade is not a person: don't ask for accounts, find them with `niche_find`, or use `search` if `social_intel` doesn't list it.
 2. To cover a creator across platforms, call `profile` and `creator_posts` once per platform.
 3. Every response includes `quota` (lookups left today). If it is low, say so before a multi-call task.
 4. Quote what the posts say, with their links. Don't guess numbers that weren't returned.

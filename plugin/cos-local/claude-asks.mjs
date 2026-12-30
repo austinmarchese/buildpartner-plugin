@@ -13,7 +13,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { CHANGE_KEYS, listenAt, MAX_CHANGES, NEED_YOU, otherMode, out, readBody } from "./socket.mjs";
+import { CHANGE_KEYS, isLive, listenAt, MAX_CHANGES, NEED_YOU, otherMode, out, readBody, versionParts } from "./socket.mjs";
 import { storeDir, update } from "./store.mjs";
 
 const NOTE = "claude-changes-on.json";
@@ -49,7 +49,8 @@ function writeNote(name, on) {
   }
 }
 
-export function claudeAsks({ now = Date.now } = {}) {
+export function claudeAsks({ now = Date.now, version = null } = {}) {
+  const pluginVersion = versionParts(version) ? version : null;
   /** The account of each signed-in window that has the flag. */
   const owners = new Map();
   /** The same for cos_send_to_claude, and how the server reads and changes the list of one of them (memberOf in server.mjs). */
@@ -70,10 +71,29 @@ export function claudeAsks({ now = Date.now } = {}) {
   const has = (owner) => [...owners.values()].includes(owner);
   const here = (owner) => { const p = pages.get(owner); return !!p && (p.open > 0 || now() - p.last <= PAGE_MS); };
 
-  function note(name, on) {
+  /** Whether another live server has the socket now: ours doesn't count. */
+  async function otherHasSocket() {
+    if (socket?.mine()) return false;
+    return isLive(path.join(storeDir(), "server.sock"));
+  }
+
+  async function note(name, on) {
+    // An older server signs out and turns our note off while we still have the socket.
+    if (on && socket?.mine()) {
+      let set = false;
+      try { set = JSON.parse(fs.readFileSync(path.join(storeDir(), name), "utf8")).on === true; } catch { /* missing or unreadable */ }
+      if (!set) {
+        if (writeNote(name, on)) noted[name] = { on, at: now() };
+        return;
+      }
+    }
     if (noted[name].on === on && (!on || now() - noted[name].at < NOTE_EVERY_MS)) return;
     // Where it never was on there is nothing to take back.
     if (!on && !fs.existsSync(path.join(storeDir(), name))) return void (noted[name] = { on, at: now() });
+    // A server that lost the socket leaves the new owner's note alone.
+    if (!on && (await otherHasSocket())) return;
+    // Turned on again while we looked: that list's own note stands.
+    if (!on && (name === NOTE ? owners : workers).size > 0) return;
     if (writeNote(name, on)) noted[name] = { on, at: now() };
   }
 
@@ -151,7 +171,7 @@ export function claudeAsks({ now = Date.now } = {}) {
     const dir = storeDir();
     const server = http.createServer(async (req, res) => {
       try {
-        if (req.method === "GET" && req.url === "/health") { req.resume(); return out(res, 200, '{"ok":true}'); }
+        if (req.method === "GET" && req.url === "/health") { req.resume(); return out(res, 200, JSON.stringify({ ok: true, version: pluginVersion })); }
         const route = req.method !== "POST" ? null : req.url === "/cos_change" && owners.size ? "change" : req.url === "/cos_card" && workers.size ? "card" : req.url === "/cos_card_done" && workers.size ? "done" : null;
         if (!route) { req.resume(); return out(res, 404, '{"code":"not_found"}'); }
         const got = await readBody(req);
@@ -164,13 +184,19 @@ export function claudeAsks({ now = Date.now } = {}) {
         if (!res.headersSent) out(res, 500, '{"code":"error"}');
       }
     });
-    const at = await listenAt({ server, dir, update, onlyOne: true });
+    const at = await listenAt({ server, dir, update, onlyOne: true, version: pluginVersion, takeOver: true });
     if (at.skipped) return;
+    const file = path.join(dir, "server.sock");
+    const mine = () => {
+      try { const st = fs.lstatSync(file); return st.isSocket() && st.ino === at.ino; } catch { return false; }
+    };
     socket = {
+      mine,
+      /** Stop listening; requests under way finish. */
+      stop: () => { try { server.close(); } catch { /* closed */ } },
       close() {
         try { server.close(); server.closeAllConnections?.(); } catch { /* closed */ }
         try {
-          const file = path.join(dir, "server.sock");
           const st = fs.lstatSync(file);
           if (st.isSocket() && st.ino === at.ino) fs.unlinkSync(file);
         } catch { /* gone */ }
@@ -180,6 +206,8 @@ export function claudeAsks({ now = Date.now } = {}) {
   /** One at a time, by what is true when its turn comes. */
   const settle = () => {
     changing = changing.then(async () => {
+      // A newer server took the socket: close our listener, let go, then open again only by the same rules.
+      if (socket && !socket.mine()) { socket.stop(); socket = null; }
       const wanted = owners.size + workers.size > 0;
       if (wanted && !socket) await open();
       else if (!wanted && socket) { socket.close(); socket = null; }
@@ -189,14 +217,13 @@ export function claudeAsks({ now = Date.now } = {}) {
 
   return {
     /** What a list answer said: this window's account when it has the flag, else null. worker: the same for cos_send_to_claude. */
-    list(sess, owner, worker = null) {
+    async list(sess, owner, worker = null) {
       if (owner) owners.set(sess, owner);
       else owners.delete(sess);
       if (worker) workers.set(sess, worker);
       else workers.delete(sess);
       held = held.filter((a) => has(a.owner));
-      note(NOTE, owners.size > 0);
-      note(WORK_NOTE, workers.size > 0);
+      await Promise.all([note(NOTE, owners.size > 0), note(WORK_NOTE, workers.size > 0)]);
       tell();
       return settle();
     },
@@ -211,7 +238,7 @@ export function claudeAsks({ now = Date.now } = {}) {
     /** member(owner): { list(), find(id), post(body), closed(card) }, or null when no window of this account is signed in. find is undefined when the website can't be asked. */
     use(fn) { member = fn; },
     /** Whether this server has the socket a session's tools talk to. */
-    listening: () => socket !== null,
+    listening: () => socket !== null && socket.mine(),
     /** GET: what waits for this window's account, at once when it isn't what the page has. stop: the page went away. */
     async asked(sess, have, stop) {
       const owner = owners.get(sess);
