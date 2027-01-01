@@ -87,7 +87,10 @@ export function placesOf(source) {
       places.push({ id, type, name: who[1], shared, user_id: users[0] });
     } else if (type === "group") {
       if (all("Members").length > 1) continue;
-      const members = all("Members")[0] ?? "";
+      // Only a line above the first field a person can edit is Slack's own: Topic, Purpose or any other text field can hold one too.
+      const fixed = new Set(["ID", "Type", "User ID", "Members", "Archived", "Slack Connect"]);
+      const textAt = fields.findIndex(([k]) => !fixed.has(k));
+      const members = (textAt < 0 ? fields : fields.slice(0, textAt)).find(([k]) => k === "Members")?.[1] ?? "";
       const names = [...members.matchAll(/@([^\s,]+)/g)].map((m) => m[1]);
       places.push({ id, type, name: names.length ? names.join(", ").slice(0, 100) : "a group chat", shared, user_id: null });
     } else {
@@ -198,7 +201,8 @@ const talkedIn = (history) => {
 /** The channels with the most messages with this person whose members weren't asked for yet. They may have left one since. */
 export function toCheckLater({ places, history, asked }) {
   const open = new Map(places.map((p) => [p.id, p]));
-  return [...talkedIn(history)].filter(([id]) => open.has(id) && open.get(id).type !== "dm" && !asked.includes(id)).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([id]) => id);
+  const size = { dm: 0, group: 1, private: 2, public: 3 };
+  return [...talkedIn(history)].filter(([id]) => open.has(id) && open.get(id).type !== "dm" && !asked.includes(id)).sort((a, b) => b[1] - a[1] || size[open.get(a[0]).type] - size[open.get(b[0]).type]).slice(0, 3).map(([id]) => id);
 }
 /** The card came from Slack and not from an open channel, or its place can't be told: nothing more public is put forward. */
 export const isClosed = ({ places, source, fromSlack }) => fromSlack && places.find((p) => p.id === source?.id)?.type !== "public";

@@ -728,7 +728,10 @@ add_source() {
   local rc=0
   run_reported claude plugin marketplace add "$1" >/dev/null 2>&1 || rc=1
   if [ "$rc" = 1 ] && [ "$has_our_marketplace" = true ]; then
-    case "$out" in *extraKnownMarketplaces*) OTHER_SOURCE=true; return 1 ;; esac
+    case "$out" in
+      *extraKnownMarketplaces*) OTHER_SOURCE=true; return 1 ;;
+      *"declared for it in settings"*) OTHER_SOURCE=true; return 1 ;;
+    esac
   fi
   [ -z "$out" ] || printf '%s\n' "$out"
   return "$rc"
@@ -834,7 +837,20 @@ REFUSED_ADD=false
 ADD_OK=false
 if add_marketplace; then
   ADD_OK=true
-elif [ "$OTHER_SOURCE" = true ] && on_stable; then
+fi
+# Some versions answer an add with "already on disk" and keep the stable source.
+STABLE_SWITCH=false
+if on_stable; then
+  if [ "$OTHER_SOURCE" = true ]; then
+    STABLE_SWITCH=true
+    ADD_OK=false
+  elif [ "$ADD_OK" = true ]; then
+    case "$out" in
+      *"already on disk"*) STABLE_SWITCH=true; ADD_OK=false ;;
+    esac
+  fi
+fi
+if [ "$STABLE_SWITCH" = true ]; then
   debug "on stable updates, checking the downloads before the switch"
   if ! can_leave_stable; then
     INSTALL_ERROR="on stable updates, the new plugin could not be downloaded"
@@ -848,7 +864,7 @@ elif [ "$OTHER_SOURCE" = true ]; then
   if run_reported claude plugin marketplace update "$MARKETPLACE_NAME" >/dev/null 2>&1; then
     ADD_OK=true
   fi
-else
+elif [ "$ADD_OK" = false ]; then
   case "$out" in
     *"already installed"*|*"already exists"*) REFUSED_ADD=true ;;
   esac

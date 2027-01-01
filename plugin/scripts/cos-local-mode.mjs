@@ -189,6 +189,8 @@ function hasLocalList() {
 }
 
 function syncFolder(dir) {
+  // Windows can't open a folder, so there the file's own fsync is all there is.
+  if (process.platform === "win32") return;
   const fd = openSync(dir, "r");
   try {
     fsyncSync(fd);
@@ -202,7 +204,7 @@ function writeNew(path, data, made) {
   const fd = openSync(path, fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | (fsConstants.O_NOFOLLOW || 0), 0o600);
   made();
   try {
-    fchmodSync(fd, 0o600);
+    if (process.platform !== "win32") fchmodSync(fd, 0o600);
     writeFileSync(fd, data);
     fsyncSync(fd);
   } finally {

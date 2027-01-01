@@ -249,14 +249,14 @@ export function pastOf(owner, items = null) {
 async function keepPast(owner, body) {
   if (!only(body, ["action", "rows"]) || !Array.isArray(body.rows) || body.rows.length > 100 || !body.rows.every(isPast)) return no(400, "bad_request");
   try {
-    await update([], () => {
+    const { result } = await update([], () => {
       const owners = readAll(PAST, isPast);
-      if (!owners) return { result: null };
+      if (!owners) return { result: no(503, "notes_unreadable") };
       const ids = new Set(body.rows.map((r) => r.id));
       writeAll({ ...owners, [owner]: [...body.rows, ...(owners[owner] ?? []).filter((r) => !ids.has(r.id))].slice(0, PAST_MAX) }, PAST);
-      return { result: null };
+      return { result: { status: 200, body: { ok: true } } };
     });
-    return { status: 200, body: { ok: true } };
+    return result;
   } catch {
     return no(503, "not_saved");
   }

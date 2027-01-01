@@ -502,20 +502,33 @@ const DECISION =
 
 const TYPES: readonly ReflectPatternType[] = ['skill_fix', 'instruction', 'new_skill', 'wiki']
 
-async function settings($: Dollar): Promise<Settings> {
-  const stored = { ...(((await $.store.get('settings')) as Partial<Settings> | undefined) ?? {}) }
+const SETTINGS_V = 2
+
+/** The stored settings, migrating the old frozen defaults (every 5 turns, haiku) once and marking the store. */
+async function storedSettings($: Dollar): Promise<Record<string, unknown>> {
+  const stored = { ...(((await $.store.get('settings')) as Record<string, unknown> | undefined) ?? {}) }
+  if (stored.v === SETTINGS_V) return stored
   // saveSettings used to write the whole merged object, so the old defaults
   // (every 5 turns, haiku) got frozen in for anyone who toggled anything.
-  // Treat those exact values as unset so the current defaults apply.
+  // Treat those exact values as unset once, then mark the store so later choices stick.
   if (stored.every === 5) delete stored.every
   if (stored.model === 'haiku') delete stored.model
+  delete stored.v
+  const next = { ...stored, v: SETTINGS_V }
+  await attempt(() => $.store.set('settings', next), undefined)
+  return next
+}
+
+async function settings($: Dollar): Promise<Settings> {
+  const stored = await storedSettings($)
+  delete stored.v
   return { ...DEFAULTS, ...stored }
 }
 
 async function saveSettings($: Dollar, patch: Partial<Settings>): Promise<Settings> {
   // Store only what the member changed, so a later default change reaches them.
-  const stored = ((await $.store.get('settings')) as Partial<Settings> | undefined) ?? {}
-  await $.store.set('settings', { ...stored, ...patch })
+  const stored = await storedSettings($)
+  await $.store.set('settings', { ...stored, ...patch, v: SETTINGS_V })
   const next = { ...(await settings($)), ...patch }
   await update($, isEnabled, () => next.enabled)
   await update($, isHidden, () => next.hidden)
@@ -1065,7 +1078,7 @@ async function review($: Dollar, why: Why, past?: { sessionId: string; msgs: Msg
           : c === 'medium'
             ? entry.sessions.length >= BAR.mediumSessions || entry.corrections >= BAR.mediumCorrections
             : false
-      const waiting = Object.values(map).filter(x => x.status === 'suggested').length + promoted.length
+      const waiting = Object.values(map).filter(x => x.status === 'suggested').length
       // The mod's own gate: none while it is quiet, and at most MOD_SUGGESTIONS_PER_DAY a day. A held one stays watching and is reconsidered next time.
       if (entry.status === 'watching' && earns && waiting < MAX_WAITING && mayShow(gate, 'suggestion', gateAt.now, gateAt.day)) {
         entry.status = 'suggested'
@@ -1172,7 +1185,8 @@ async function writeSuggestionsFile($: Dollar, list: ReflectPattern[]): Promise<
   if (!h) return null
   const dir = `${h}/.claude/buildpartner-self-improving`
   const path = `${dir}/suggestions.md`
-  await attempt(() => $.process.run(['mkdir', '-p', dir], { timeoutMs: 5_000 }), null)
+  if (await isWindows($)) await attempt(() => $.process.run(['cmd', '/c', 'mkdir', dir.replace(/\//g, '\\')], { timeoutMs: 5_000 }), null)
+  else await attempt(() => $.process.run(['mkdir', '-p', dir], { timeoutMs: 5_000 }), null)
   const ok = await attempt(async () => (await $.fs.write(path, suggestionsMarkdown(list)), true), false)
   return ok ? path : null
 }
@@ -1182,7 +1196,7 @@ async function walkThrough($: Dollar): Promise<void> {
   const list = await attempt(() => read($, pending), [] as ReflectPattern[])
   if (list.length === 0) return
   const file = await writeSuggestionsFile($, list)
-  const attach = file ? `@${file} ` : ''
+  const attach = file ? `@${file} ` : `${suggestionsMarkdown(list)}\n\n`
   await handOver(
     $,
     `${attach}Go through my Self-Improving System suggestions one at a time. For each, ask me with AskUserQuestion: Apply, Not now, or Dismiss. ` +
@@ -1255,16 +1269,20 @@ async function remember($: Dollar, raw: string): Promise<void> {
   const now = await $.clock.now()
   const sessionId = await attempt(() => $.session.id(), 'remember')
   const map = await ledger($)
-  const id = slug(`remember-${rule}`)
-  map[id] = {
-    id,
+  const readable = slug(rule)
+  const id = readable ? `remember-${readable}-${sha256Hex(rule).slice(0, 12)}` : `remember-${sha256Hex(rule).slice(0, 16)}`
+  const legacyId = slug(`remember-${rule}`)
+  const existingId = Object.keys(map).find(k => (k === id || (k === legacyId && map[k]?.change === rule)))
+  const key = existingId ?? id
+  map[key] = {
+    id: key,
     type: 'instruction',
     target: 'CLAUDE.md',
     change: rule,
     evidence: rule,
     sessions: [sessionId],
     corrections: 1,
-    firstSeen: map[id]?.firstSeen ?? now,
+    firstSeen: map[key]?.firstSeen ?? now,
     lastSeen: now,
     status: 'suggested',
   }
@@ -1311,7 +1329,16 @@ async function scanPast($: Dollar): Promise<string> {
   }
 }
 
+/** True while a live review runs, or while its start time is still fresh. */
+async function reviewBusy($: Dollar, at?: number): Promise<boolean> {
+  const since = await read($, busySince)
+  const now = at ?? (await $.clock.now())
+  return inFlight || (since > 0 && now - since < BUSY_STALE_MS)
+}
+
 async function readPast($: Dollar): Promise<string> {
+  if (await reviewBusy($)) return 'A review is already running.'
+  const wasScanned = (await attempt(() => read($, scanned), false)) || (await attempt(async () => (await $.store.get('scanned')) === true, false))
   await update($, scanned, () => true)
   await attempt(() => $.store.set('scanned', true), undefined)
   const h = await home($)
@@ -1331,7 +1358,14 @@ async function readPast($: Dollar): Promise<string> {
     if (transcriptUsedCos(text)) continue
     const msgs = text.split('\n').map(transcriptMsg).filter((m): m is Msg => m !== null)
     if (msgs.length === 0) continue
-    await review($, 'past', { sessionId: f.name.replace(/\.jsonl$/, ''), msgs })
+    const line = await review($, 'past', { sessionId: f.name.replace(/\.jsonl$/, ''), msgs })
+    if (line === 'A review is already running.') {
+      if (!wasScanned) {
+        await update($, scanned, () => false)
+        await attempt(() => $.store.set('scanned', false), undefined)
+      }
+      return line
+    }
     read_ += 1
   }
   const ready = (await attempt(() => read($, pending), [] as ReflectPattern[])).length
@@ -3739,6 +3773,7 @@ export const register: Register = on => {
     // A new session counts its web calls, plans and pasted sites from zero.
     session = null
     usedTools.clear()
+    securitySeen.clear()
     rerunScan = null
     rerunInput = null
     rerunSig = ''
@@ -3756,6 +3791,7 @@ export const register: Register = on => {
       await update($, scanDeclined, () => wasDeclined)
       await update($, appliedNow, () => [])
       await update($, busySince, () => 0)
+      await update($, isScanning, () => false)
       const wasWelcomed = (await $.store.get('welcomed')) === true
       await update($, isWelcomed, () => wasWelcomed)
       // The last rollout answer on this machine; none yet means show.

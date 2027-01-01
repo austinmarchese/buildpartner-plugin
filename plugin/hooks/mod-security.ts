@@ -442,14 +442,45 @@ function isDirLike(p: string): boolean {
   return t.length > 0 && !baseOf(t).includes('.')
 }
 
+/** Splits a shell segment into words, respecting quotes and backslash escapes. One pass. */
+function tokensOf(seg: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  let has = false
+  let q = ''
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i] as string
+    if (q) {
+      if (c === q) q = ''
+      else if (c === '\\' && q === '"' && /[$`"\\]/.test(seg[i + 1] ?? '')) cur += (seg[++i] as string)
+      else if (c === '\\' && q === '"' && seg[i + 1] === '\n') i++
+      else cur += c
+      continue
+    }
+    if (c === '"' || c === "'") { q = c; has = true; continue }
+    // Before a letter, a digit, a dot or a dash the backslash stays: it is a Windows path more often than an escape.
+    if (c === '\\' && /[^\w.-]/.test(seg[i + 1] ?? 'a')) { cur += (seg[++i] as string); has = true; continue }
+    if (/\s/.test(c)) {
+      if (cur.length > 0 || has) { out.push(cur); cur = ''; has = false }
+      continue
+    }
+    cur += c
+    has = true
+  }
+  if (cur.length > 0 || has) out.push(cur)
+  return out
+}
+
 /** The git subcommand of a segment and its arguments, or null when the segment is not a git command. */
 function gitSub(seg: string): { sub: string; args: string[] } | null {
-  const toks = seg.trim().split(/\s+/)
+  const toks = tokensOf(seg)
   let gi = 0
   while (gi < toks.length && /^[A-Za-z_]\w*=/.test(toks[gi] as string)) gi++
   if (toks[gi] !== 'git') return null
   let i = gi + 1
-  while (i < toks.length && ((toks[i] as string).startsWith('-') || toks[i - 1] === '-C' || toks[i - 1] === '-c')) i++
+  while (i < toks.length && (toks[i] as string).startsWith('-')) {
+    i += (toks[i] === '-C' || toks[i] === '-c') && i + 1 < toks.length ? 2 : 1
+  }
   return i < toks.length ? { sub: toks[i] as string, args: toks.slice(i + 1) } : null
 }
 
@@ -474,7 +505,7 @@ function gitAdd(seg: string): BashSignal[] {
   const paths = args.filter((a) => !a.startsWith('-')).map((a) => a.replace(/^['"]|['"]$/g, ''))
   // `-A` with named paths stages only those paths; with none it stages everything. A path that is the tree itself stages everything.
   const flagAll = args.some((a) => a === '--all' || isAllFlag(a))
-  const all = (flagAll && paths.length === 0) || paths.some((p) => p === '.' || p === '*' || p === ':/' || p.endsWith('/.'))
+  const all = (flagAll && paths.length === 0) || paths.some((p) => p === '.' || p === './' || p === '*' || p === ':/' || p.endsWith('/.'))
   // A bulk add covers every path it names: one signal, with no path (S-A22).
   if (all) return [{ kind: 'git_add_env', needs: 'staged-env' }]
   const out: BashSignal[] = []

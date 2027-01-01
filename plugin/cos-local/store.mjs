@@ -591,6 +591,8 @@ function cameBack({ kind, list, before, event, more }) {
  * A process killed between two renames still leaves the first file new and the second old: there is no rename of several files at once.
  */
 function commit(dir, held, writes) {
+  // Only a writer that still holds the lock may sweep: another writer's temp file is there while it saves.
+  if (!holds(held)) throw storeLocked();
   sweep(dir);
   const made = [];
   const swapped = [];

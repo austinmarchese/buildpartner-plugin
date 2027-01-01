@@ -1689,10 +1689,11 @@ function stringsOf(v, out = [], depth = 0) {
 function opensLocalStore(event, toolName, toolInput) {
   try {
     const cwd = cwdOf(event);
-    const store = guardPath(join(home(), ".buildpartner", "cos"), cwd);
+    const strip = (p) => p.replace(/^\/system\/volumes\/data(?=\/|$)/i, "");
+    const store = strip(guardPath(join(home(), ".buildpartner", "cos"), cwd));
     const inside = (p) => {
       if (typeof p !== "string") return false;
-      const r = guardPath(p, cwd);
+      const r = strip(guardPath(p, cwd));
       return r !== "" && (r === store || r.startsWith(store.endsWith("/") ? store : store + "/"));
     };
     const input = toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput) ? toolInput : {};
@@ -1720,6 +1721,1257 @@ function opensLocalStore(event, toolName, toolInput) {
 // script, a variable or a copy of a whole folder is not seen.
 
 /** The places the store has, as lists of folder names: where it is, where a link there leads, and a Mac's second name for both. */
+function storePlaces(cwd) {
+  const own = join(home(), ".buildpartner");
+  const at = [guardPath(join(own, "cos"), cwd), `${guardPath(own, cwd)}/cos`];
+  if (process.platform === "darwin") at.push(...at.map((p) => `/system/volumes/data${p}`));
+  return [...new Set(at)].map((p) => p.split("/").filter(Boolean));
+}
+
+/** A glob of *, ? and [..] against one name, in linear space. */
+function plainGlobFits(p, name) {
+  // A bracket expression this matcher cannot read counts as a match.
+  const classUnreadable = (i) => {
+    let k = i + 1;
+    if (p[k] === "!" || p[k] === "^") k++;
+    if (p[k] === "]") k++;
+    for (; k < p.length; k++) {
+      if (p[k] === "\\") { k++; continue; }
+      if (p[k] === "[" && /[:.=]/.test(p[k + 1] ?? "")) return true;
+      if (p[k] === "]") return false;
+    }
+    return true;
+  };
+  for (let i = 0; i < p.length; i++) if (p[i] === "[" && classUnreadable(i)) return true;
+  const at = (pi, ch) => {
+    if (p[pi] === "\\") return p[pi + 1] === ch ? pi + 2 : -1;
+    if (p[pi] === "?") return pi + 1;
+    if (p[pi] !== "[") return p[pi] === ch ? pi + 1 : -1;
+    let k = pi + 1, neg = false, hit = false;
+    if (p[k] === "!" || p[k] === "^") { neg = true; k++; }
+    for (let first = true; k < p.length; k++, first = false) {
+      if (p[k] === "\\" && k + 1 < p.length) {
+        if (p[k + 1] === ch) hit = true;
+        k++;
+        continue;
+      }
+      if (p[k] === "]" && !first) return hit !== neg ? k + 1 : -1;
+      if (p[k + 1] === "-" && k + 2 < p.length && p[k + 2] !== "]") {
+        if (ch >= p[k] && ch <= p[k + 2]) hit = true;
+        k += 2;
+      } else if (p[k] === ch) hit = true;
+    }
+    return -1;
+  };
+  let pi = 0, ni = 0, star = -1, mark = -1;
+  while (ni < name.length) {
+    if (p[pi] === "*") { star = pi++; mark = ni; continue; }
+    const next = pi < p.length ? at(pi, name[ni]) : -1;
+    if (next >= 0) { pi = next; ni++; }
+    else if (star >= 0) { pi = star + 1; ni = ++mark; }
+    else return false;
+  }
+  while (p[pi] === "*") pi++;
+  return pi === p.length;
+}
+
+/** A long shell wildcard, with nested braces expanded, without a regex that could backtrack. Anything unreadable counts as a match. */
+function globFits(part, name) {
+  const opts = (s, cap) => {
+    for (let open = s.indexOf("\x7b"); open >= 0; open = s.indexOf("\x7b", open + 1)) {
+      let depth = 0, close = -1;
+      for (let k = open; k < s.length; k++) {
+        if (s[k] === "\x7b") depth++;
+        else if (s[k] === "\x7d" && --depth === 0) { close = k; break; }
+      }
+      if (close < 0) return null;
+      const body = s.slice(open + 1, close);
+      const alts = [];
+      let start = open + 1;
+      depth = 0;
+      for (let k = open + 1; k < close; k++) {
+        if (s[k] === "\x7b") depth++;
+        else if (s[k] === "\x7d") depth--;
+        else if (s[k] === "," && depth === 0) { alts.push(s.slice(start, k)); start = k + 1; }
+      }
+      if (alts.length === 0) {
+        if (body.includes("..")) return null;
+        continue;
+      }
+      alts.push(s.slice(start, close));
+      const out = [];
+      for (const alt of alts) {
+        const sub = opts(s.slice(0, open) + alt + s.slice(close + 1), cap);
+        if (sub === null) return null;
+        for (const p of sub) {
+          out.push(p);
+          if (out.length > cap) return null;
+        }
+      }
+      return out;
+    }
+    return [s];
+  };
+  const list = opts(part, 64);
+  if (list === null) return true;
+  return list.some((p) => plainGlobFits(p, name));
+}
+
+/** Whether one folder name of an unquoted shell path can be `name`. A wildcard in front doesn't match a dot, as in sh and zsh. */
+function nameFits(part, name) {
+  if (part === name) return true;
+  if (!/[*?[\x7b]/.test(part) || (name.startsWith(".") && /^[*?[]/.test(part))) return false;
+  if (/\[[^\]]*\[[:.=]/.test(part)) return true;
+  if (part.length > 40) return globFits(part, name);
+  const re = part.replace(/\*+/g, "*").replace(/\[!/g, "[^").replace(/[.+^$|()\\](?![^[]*\])/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".").replace(/\{/g, "(?:").replace(/\}/g, ")").replace(/,/g, "|");
+  try {
+    return new RegExp(`^${re}$`).test(name);
+  } catch {
+    // An open bracket with no end is no wildcard to a shell either.
+    return false;
+  }
+}
+
+/**
+ * Where a path is, seen from the store: { up: 0 } at the store or inside it, { up: n } n folders above it, null anywhere else.
+ * `dotted`: whether a folder that starts with a dot lies between. `at` is the store's own folder the path stands for.
+ */
+function fromStore(p, cwd, places, wild = false, quotedBracket = false) {
+  const r = guardPath(p, cwd);
+  if (r === "") return null;
+  const parts = r.split("/").filter(Boolean);
+  for (const store of places) {
+    if (!parts.slice(0, store.length).every((part, i) => (wild ? quotedBracket || nameFits(part, store[i]) : part === store[i]))) continue;
+    const rest = store.slice(parts.length);
+    return { up: rest.length, dotted: rest.some((n) => n.startsWith(".")), at: `/${store.slice(0, parts.length).join("/")}` };
+  }
+  return null;
+}
+
+/** The folder a Grep or a Glob starts in. A Glob's pattern moves it by its part before the first wildcard, unless it is a "not" pattern. */
+function searchFolder(toolName, input, cwd) {
+  const from = typeof input.path === "string" && input.path.trim() !== "" ? input.path.trim() : cwd;
+  const pattern = toolName === "Glob" && typeof input.pattern === "string" ? input.pattern.trim() : "";
+  const fixed = pattern.startsWith("!") ? "" : pattern.slice(0, /[*?[\x7b\\]|$/.exec(pattern).index).replace(/[^/]*$/, "");
+  return fixed === "" ? from : ABSOLUTE_LOOKING.test(fixed) ? fixed : `${from}/${fixed}`;
+}
+
+/** The text of a here-document is data, not commands (a commit message, a file that is written). An unquoted delimiter still runs its $( ) and backticks. */
+const HEREDOC = /(?<!<)<<-?[ \t]*(["'\\]?)([^\s"'<>|;&()]+)["']?([^\n]*)\n((?:[\s\S]*?\n)?)[ \t]*\2[ \t]*(?=\n|\)|$)/y;
+/** The global reading from master, kept beside stripHeredocs. */
+const HEREDOC_GLOBAL = /(?<!<)<<-?[ \t]*(["'\\]?)([A-Za-z_]\w*)["']?([^\n]*)\n((?:[\s\S]*?\n)?)[ \t]*\2[ \t]*(?=\n|\)|$)/g;
+/** The opener of a here-document, to remember an end word that never comes. */
+const HEREDOC_HEAD = /<<-?[ \t]*["'\\]?([^\s"'<>|;&()]+)/y;
+/** Whether some here-document in the text has its end word as a line, so master's global replace can find a match. */
+function hasHeredocClose(text) {
+  const closes = new Set();
+  const closeRe = /^[ \t]*([A-Za-z_]\w*)[ \t]*(?=\n|\)|$)/gm;
+  for (let m; (m = closeRe.exec(text)); ) closes.add(m[1]);
+  const headRe = /(?<!<)<<-?[ \t]*["'\\]?([A-Za-z_]\w*)/g;
+  for (let m; (m = headRe.exec(text)); ) if (closes.has(m[1])) return true;
+  return false;
+}
+/** Inside backticks, a backslash drops only before \, $ and `, as in the shell. */
+function unescapeBackticks(s) {
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === "\\" && (s[i + 1] === "$" || s[i + 1] === "`" || s[i + 1] === "\\")) out += s[++i];
+    else out += s[i];
+  }
+  return out;
+}
+
+function heredocText(_all, quote, _name, rest, body) {
+  if (quote !== "") return ` ${rest}\n`;
+  const cmds = [];
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "\\") i++;
+    else if (body[i] === "$" && body[i + 1] === "(") {
+      const to = runEnd(body, i);
+      cmds.push(body.slice(i + 2, to < body.length ? to : undefined));
+      i = to;
+    } else if (body[i] === "`") {
+      const to = runEnd(body, i);
+      cmds.push(unescapeBackticks(body.slice(i + 1, to < body.length ? to : undefined)));
+      i = to;
+    }
+  }
+  return ` ${rest}\n${cmds.map((c) => `\n${c}\n`).join("")}`;
+}
+
+/**
+ * Replace every real here-document with its header rest and inner commands, leaving `<<` in comments and
+ * plain quotes alone, and recording each body in `list` so a shell fed by it can be judged.
+ */
+function stripHeredocs(text, list) {
+  if (!text.includes("<<")) return text;
+  const n = text.length;
+  const failedEnds = new Set();
+  const scanRun = (start, stop, arith = false) => {
+    let out = "", i = start, depth = 0;
+    while (i < n) {
+      const c = text[i];
+      if (stop === "`" && c === "`") return { out, at: i + 1, closed: true };
+      if (stop === ")" && c === ")") {
+        if (depth === 0) return { out, at: i + 1, closed: true };
+        depth--;
+        out += c;
+        i++;
+        continue;
+      }
+      if (stop === ")" && c === "(") {
+        depth++;
+        out += c;
+        i++;
+        continue;
+      }
+      if (c === "\\") {
+        out += text.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (c === "$" && text[i + 1] === "'") {
+        let j = i + 2;
+        while (j < n) {
+          if (text[j] === "\\") j += 2;
+          else if (text[j] === "'") { j++; break; }
+          else j++;
+        }
+        const end = j > n ? n : j;
+        out += text.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (c === "'") {
+        const j = text.indexOf("'", i + 1);
+        const end = j < 0 ? n : j + 1;
+        out += text.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (c === '"') {
+        const r = scanDouble(i + 1);
+        out += '"' + r.out + (r.closed ? '"' : "");
+        i = r.at;
+        continue;
+      }
+      if (c === "`") {
+        const r = scanRun(i + 1, "`");
+        out += "`" + r.out + (r.closed ? "`" : "");
+        i = r.at;
+        continue;
+      }
+      if (c === "$" && text[i + 1] === "(") {
+        const r = scanRun(i + 2, ")", text[i + 2] === "(");
+        out += "$(" + r.out + (r.closed ? ")" : "");
+        i = r.at;
+        continue;
+      }
+      if (!arith && c === "#" && (i === 0 || /[\s;|&()<>]/.test(text[i - 1]))) {
+        const j = text.indexOf("\n", i);
+        const end = j < 0 ? n : j;
+        out += text.slice(i, end);
+        i = end;
+        continue;
+      }
+      if (!arith && c === "(" && text[i + 1] === "(") {
+        let j = i - 1;
+        while (j >= 0 && /[ \t]/.test(text[j])) j--;
+        if (j < 0 || /[\n;|&(\x7b]/.test(text[j])) {
+          const r = scanRun(i + 2, ")", true);
+          out += "((" + r.out + (r.closed ? ")" : "");
+          i = r.at;
+          continue;
+        }
+      }
+      if (!arith && c === "<" && text[i + 1] === "<" && text[i + 2] !== "<" && text[i - 1] !== "<") {
+        HEREDOC_HEAD.lastIndex = i;
+        const hm = HEREDOC_HEAD.exec(text);
+        const word = hm ? hm[1] : null;
+        if (word === null || !failedEnds.has(word)) {
+          HEREDOC.lastIndex = i;
+          const m = HEREDOC.exec(text);
+          if (m) {
+            const idx = list.push({ body: m[4] }) - 1;
+            const rep = heredocText(m[0], m[1], m[2], m[3], m[4]);
+            const nl = rep.indexOf("\n");
+            out += nl < 0 ? rep : rep.slice(0, nl) + ` \u0001${idx}\u0001` + rep.slice(nl);
+            i = HEREDOC.lastIndex;
+            continue;
+          }
+          if (word !== null) failedEnds.add(word);
+        }
+      }
+      out += c;
+      i++;
+    }
+    return { out, at: n, closed: false };
+  };
+  const scanDouble = (start) => {
+    let out = "", i = start;
+    while (i < n) {
+      const c = text[i];
+      if (c === "\\") {
+        out += text.slice(i, i + 2);
+        i += 2;
+        continue;
+      }
+      if (c === '"') return { out, at: i + 1, closed: true };
+      if (c === "$" && text[i + 1] === "(") {
+        const r = scanRun(i + 2, ")", text[i + 2] === "(");
+        out += "$(" + r.out + (r.closed ? ")" : "");
+        i = r.at;
+        continue;
+      }
+      if (c === "`") {
+        const r = scanRun(i + 1, "`");
+        out += "`" + r.out + (r.closed ? "`" : "");
+        i = r.at;
+        continue;
+      }
+      out += c;
+      i++;
+    }
+    return { out, at: n, closed: false };
+  };
+  return scanRun(0, "").out;
+}
+
+/** Where one ${...} that opens at `i` ends, or the end of the text when it can't be read to its end. */
+function paramEnd(cmd, i) {
+  for (let k = i + 2; k < cmd.length; k++) {
+    const c = cmd[k];
+    if (c === "\\") { k++; continue; }
+    if (c === "'") {
+      for (k++; k < cmd.length && cmd[k] !== "'"; k++);
+      if (k >= cmd.length) return cmd.length;
+      continue;
+    }
+    if (c === '"') {
+      for (k++; k < cmd.length && cmd[k] !== '"'; k++) {
+        if (cmd[k] === "\\") k++;
+        else if (cmd[k] === "$" && cmd[k + 1] === "(") {
+          const to = runEnd(cmd, k);
+          if (to >= cmd.length) return cmd.length;
+          k = to;
+        } else if (cmd[k] === "$" && cmd[k + 1] === "\x7b") {
+          const to = paramEnd(cmd, k);
+          if (to >= cmd.length) return cmd.length;
+          k = to;
+        } else if (cmd[k] === "`") {
+          const to = runEnd(cmd, k);
+          if (to >= cmd.length) return cmd.length;
+          k = to;
+        }
+      }
+      if (k >= cmd.length) return cmd.length;
+      continue;
+    }
+    if (c === "`") {
+      const to = runEnd(cmd, k);
+      if (to >= cmd.length) return cmd.length;
+      k = to;
+      continue;
+    }
+    if (c === "$" && cmd[k + 1] === "'") {
+      for (k += 2; k < cmd.length; k++) {
+        if (cmd[k] === "\\") k++;
+        else if (cmd[k] === "'") break;
+      }
+      if (k >= cmd.length) return cmd.length;
+      continue;
+    }
+    if (c === "$" && cmd[k + 1] === "(") {
+      const to = runEnd(cmd, k);
+      if (to >= cmd.length) return cmd.length;
+      k = to;
+      continue;
+    }
+    if (c === "$" && cmd[k + 1] === "\x7b") {
+      const to = paramEnd(cmd, k);
+      if (to >= cmd.length) return cmd.length;
+      k = to;
+      continue;
+    }
+    if (c === "\x7d") return k;
+  }
+  return cmd.length;
+}
+
+/** Where the $( ) that opens at `i` ends, or the backticks do: the index of the last character. */
+function runEnd(cmd, i) {
+  if (cmd[i] === "`") {
+    for (let k = i + 1; k < cmd.length; k++) {
+      if (cmd[k] === "\\") k++;
+      else if (cmd[k] === "`") return k;
+    }
+    return cmd.length;
+  }
+  let open = 1, q = "";
+  // Inside $(( )) or (( )), a # is no comment.
+  let arithMin = cmd[i] === "$" && cmd[i + 1] === "(" && cmd[i + 2] === "(" ? 2 : Infinity;
+  const cases = [];
+  let word = "";
+  let cmdStart = true;
+  const endWord = () => {
+    const t = word;
+    word = "";
+    if (t === "") return;
+    const top = cases.length ? cases[cases.length - 1] : "";
+    if (top === "in" && t === "in") { cases[cases.length - 1] = "pattern"; cmdStart = false; return; }
+    if (top === "pattern") {
+      if (t === "esac") { cases.pop(); cmdStart = false; }
+      return;
+    }
+    if (top === "body" && t === "esac" && cmdStart) { cases.pop(); cmdStart = false; return; }
+    if (t === "case" && cmdStart) { cases.push("subject"); cmdStart = false; return; }
+    cmdStart = /^(?:then|do|else|elif|if|while|until|time|!|\x7b)$/.test(t);
+  };
+  const begin = () => {
+    if (cases.length && cases[cases.length - 1] === "subject") cases[cases.length - 1] = "in";
+  };
+  for (let k = i + 2; k < cmd.length; k++) {
+    const c = cmd[k];
+    if (q === "'") {
+      if (c === "'") q = "";
+      continue;
+    }
+    if (q === '"') {
+      if (c === "\\") k++;
+      else if (c === '"') q = "";
+      else if (c === "$" && cmd[k + 1] === "(") {
+        const to = runEnd(cmd, k);
+        if (to >= cmd.length) return cmd.length;
+        k = to;
+      } else if (c === "$" && cmd[k + 1] === "\x7b") {
+        const to = paramEnd(cmd, k);
+        if (to >= cmd.length) return cmd.length;
+        k = to;
+      } else if (c === "`") {
+        const to = runEnd(cmd, k);
+        if (to >= cmd.length) return cmd.length;
+        k = to;
+      }
+      continue;
+    }
+    if (c === "\\") { k++; continue; }
+    if (c === "#" && word === "" && open < arithMin && /[\s;|&()<>]/.test(cmd[k - 1] ?? "(")) {
+      while (k + 1 < cmd.length && cmd[k + 1] !== "\n") k++;
+      continue;
+    }
+    if (c === "$" && cmd[k + 1] === "'") {
+      begin();
+      word += "\u0000";
+      k += 2;
+      while (k < cmd.length) {
+        if (cmd[k] === "\\") k += 2;
+        else if (cmd[k] === "'") break;
+        else k++;
+      }
+      if (k >= cmd.length) return cmd.length;
+      continue;
+    }
+    if (c === "$" && cmd[k + 1] === "(") {
+      begin();
+      word += "\u0000";
+      const to = runEnd(cmd, k);
+      if (to >= cmd.length) return cmd.length;
+      k = to;
+      continue;
+    }
+    if (c === "$" && cmd[k + 1] === "\x7b") {
+      begin();
+      word += "\u0000";
+      const to = paramEnd(cmd, k);
+      if (to >= cmd.length) return cmd.length;
+      k = to;
+      continue;
+    }
+    if (c === "`") {
+      begin();
+      word += "\u0000";
+      const to = runEnd(cmd, k);
+      if (to >= cmd.length) return cmd.length;
+      k = to;
+      continue;
+    }
+    if (c === "'" || c === '"') {
+      begin();
+      word += "\u0000";
+      q = c;
+      continue;
+    }
+    if (c === ";" && cmd[k + 1] === ";") {
+      endWord();
+      if (cases.length && cases[cases.length - 1] === "body") cases[cases.length - 1] = "pattern";
+      cmdStart = false;
+      k++;
+      if (cmd[k + 1] === "&") k++;
+      continue;
+    }
+    if (c === ";" && cmd[k + 1] === "&") {
+      endWord();
+      if (cases.length && cases[cases.length - 1] === "body") cases[cases.length - 1] = "pattern";
+      cmdStart = false;
+      k++;
+      continue;
+    }
+    if (c === ";" || c === "\n") {
+      endWord();
+      cmdStart = true;
+      continue;
+    }
+    if (c === "|") {
+      endWord();
+      if (cmd[k + 1] === "|") k++;
+      cmdStart = true;
+      continue;
+    }
+    if (c === "&") {
+      endWord();
+      if (cmd[k + 1] === "&") k++;
+      cmdStart = true;
+      continue;
+    }
+    if (c === "(") {
+      endWord();
+      if (cases.length && cases[cases.length - 1] === "pattern") continue;
+      if (open < arithMin && cmd[k + 1] === "(") arithMin = open + 1;
+      open++;
+      cmdStart = true;
+      continue;
+    }
+    if (c === ")") {
+      endWord();
+      if (cases.length && cases[cases.length - 1] === "pattern") {
+        cases[cases.length - 1] = "body";
+        cmdStart = true;
+        continue;
+      }
+      open--;
+      if (open === 0) return k;
+      cmdStart = true;
+      continue;
+    }
+    if (/\s/.test(c)) { endWord(); continue; }
+    if (c === "<" || c === ">") { endWord(); continue; }
+    begin();
+    word += c;
+  }
+  return cmd.length;
+}
+
+/**
+ * A shell command as a flat list: words { t, wild, redir, quotedBracket } and operators { op }. Quotes, backslashes, comments and here-documents are
+ * taken off; `wild` is an unquoted wildcard, `redir` a file of < or >, `quotedBracket` a quoted or escaped ] inside an open [..] list. What a $( ) or backticks run comes after the command it is in.
+ */
+function shellParts(text, depth = 0, meta = null, old = false) {
+  const own = depth === 0 && !meta;
+  const ctx = meta ?? [];
+  const plain = depth === 0 ? text.replace(/\u0001/g, " ") : text;
+  const cmd = depth === 0 ? (old ? (plain.includes("<<") && hasHeredocClose(plain) ? plain.replace(HEREDOC_GLOBAL, heredocText) : plain) : stripHeredocs(plain, ctx)) : text;
+  const out = [];
+  let inner = [];
+  let w = null;
+  let redir = false;
+  let here = false;
+  const word = () => {
+    if (!w) {
+      w = { t: "", wild: false, redir, quotedBracket: false };
+      if (here) { w.here = true; here = false; }
+    }
+    return w;
+  };
+  const end = () => {
+    if (w) {
+      out.push(w);
+      redir = false;
+    }
+    w = null;
+  };
+  const op = (o) => {
+    end();
+    redir = false;
+    const run = inner;
+    inner = [];
+    for (const t of run) out.push({ op: "(" }, ...shellParts(t, depth + 1, ctx, old), { op: ")" });
+    out.push({ op: o });
+  };
+  /** Takes the $( ) or backticks at `i` into the word as they are written, and keeps what they run for later. */
+  const runs = (i) => {
+    const to = runEnd(cmd, i);
+    word().t += cmd.slice(i, to + 1);
+    if (depth < 8) inner.push(cmd[i] === "`" ? unescapeBackticks(cmd.slice(i + 1, to)) : cmd.slice(i + 2, to));
+    return to;
+  };
+  const opens = (i) => cmd[i] === "`" || (cmd[i] === "$" && cmd[i + 1] === "(");
+  /** Whether this word has an unclosed [..] bracket list, skipping escaped characters. */
+  let seenW;
+  let seenAt = 0;
+  let seenOpen = false;
+  let seenSkip = false;
+  const inBracket = () => {
+    if (seenW !== w) {
+      seenW = w;
+      seenAt = 0;
+      seenOpen = false;
+      seenSkip = false;
+    }
+    const t = w?.t ?? "";
+    for (; seenAt < t.length; seenAt++) {
+      if (seenSkip) seenSkip = false;
+      else if (t[seenAt] === "\\") seenSkip = true;
+      else if (t[seenAt] === "[") seenOpen = true;
+      else if (t[seenAt] === "]") seenOpen = false;
+    }
+    return seenOpen;
+  };
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i];
+    if (c === "\u0001") {
+      let j = i + 1;
+      while (j < cmd.length && cmd[j] !== "\u0001") j++;
+      const idx = Number(cmd.slice(i + 1, j));
+      const h = ctx[idx];
+      end();
+      redir = false;
+      out.push({ t: "", wild: false, redir: true, quotedBracket: false, ...(h ? { heredoc: h.body } : {}) });
+      i = j;
+      continue;
+    }
+    if (c === "\\") {
+      if (cmd[++i] !== "\n") {
+        if (cmd[i] === "]" && inBracket()) word().quotedBracket = true;
+        word().t += cmd[i] ?? "";
+      }
+    } else if (c === "$" && cmd[i + 1] === "'") {
+      word();
+      let ended = false;
+      const put = (s) => {
+        if (ended || s === "") return;
+        const z = s.indexOf("\u0000");
+        if (z < 0) {
+          if (s.includes("]") && inBracket()) word().quotedBracket = true;
+          word().t += s;
+          return;
+        }
+        if (z > 0) {
+          if (s.slice(0, z).includes("]") && inBracket()) word().quotedBracket = true;
+          word().t += s.slice(0, z);
+        }
+        ended = true;
+      };
+      const start = i + 2;
+      for (i = start; i < cmd.length && cmd[i] !== "'"; i++) {
+        if (cmd[i] !== "\\") {
+          put(cmd[i]);
+          continue;
+        }
+        const e = cmd[++i] ?? "";
+        if (e === "x" && /^[0-9a-fA-F]/.test(cmd[i + 1] ?? "")) {
+          const hex = /^[0-9a-fA-F]{1,2}/.exec(cmd.slice(i + 1))[0];
+          put(String.fromCharCode(parseInt(hex, 16)));
+          i += hex.length;
+        } else if (e === "n") put("\n");
+        else if (e === "t") put("\t");
+        else if (e === "r") put("\r");
+        else if (e === "u" && /^[0-9a-fA-F]/.test(cmd[i + 1] ?? "")) {
+          const hex = /^[0-9a-fA-F]{1,4}/.exec(cmd.slice(i + 1))[0];
+          put(String.fromCodePoint(parseInt(hex, 16)));
+          i += hex.length;
+        } else if (e === "U" && /^[0-9a-fA-F]/.test(cmd[i + 1] ?? "")) {
+          const hex = /^[0-9a-fA-F]{1,8}/.exec(cmd.slice(i + 1))[0];
+          const cp = parseInt(hex, 16);
+          if (cp <= 0x10ffff) {
+            put(String.fromCodePoint(cp));
+            i += hex.length;
+          } else put(e);
+        } else if (/[0-7]/.test(e)) {
+          let oct = e;
+          while (oct.length < 3 && /[0-7]/.test(cmd[i + 1] ?? "")) oct += cmd[++i];
+          put(String.fromCharCode(parseInt(oct, 8) & 0xff));
+        } else put(e);
+      }
+      if (i >= cmd.length && depth < 8) inner.push(cmd.slice(start));
+    } else if (c === "'") {
+      const to = cmd.indexOf("'", i + 1);
+      const body = cmd.slice(i + 1, to < 0 ? undefined : to);
+      word();
+      if (body.includes("]") && inBracket()) word().quotedBracket = true;
+      word().t += body;
+      i = to < 0 ? cmd.length : to;
+    } else if (c === '"') {
+      word();
+      for (i++; i < cmd.length && cmd[i] !== '"'; i++) {
+        if (opens(i)) i = runs(i);
+        else {
+          const ch = cmd[i] === "\\" ? (cmd[++i] ?? "") : cmd[i];
+          if (ch === "]" && inBracket()) word().quotedBracket = true;
+          word().t += ch;
+        }
+      }
+    } else if (opens(i)) {
+      i = runs(i);
+    } else if (c === "#" && !w) {
+      while (i + 1 < cmd.length && cmd[i + 1] !== "\n") i++;
+    } else if (c === "&" && (cmd[i + 1] === ">" || cmd[i - 1] === ">")) {
+      end();
+    } else if ((c === "&" || c === "|") && cmd[i + 1] === c) {
+      op(c + c);
+      i++;
+    } else if (/[\n;|&()]/.test(c)) {
+      op(c === "\n" || c === "&" ? ";" : c);
+    } else if (/\s/.test(c)) {
+      if (w && c === "\t") w.tab = true;
+      end();
+    } else if (c === "<" && cmd[i + 1] === "<" && cmd[i + 2] === "<") {
+      if (w && /^\d$/.test(w.t)) w = null;
+      end();
+      redir = true;
+      here = true;
+      i += 2;
+    } else if (c === "<" || c === ">") {
+      if (w && /^\d$/.test(w.t)) w = null;
+      end();
+      redir = true;
+    } else {
+      if (/[*?[\x7b]/.test(c) && !(c === "\x7b" && word().t.endsWith("$"))) word().wild = true;
+      word().t += c;
+    }
+  }
+  op(";");
+  if (own) out.heredocs = ctx;
+  return out;
+}
+
+const GREPS = new Set(["grep", "egrep", "fgrep", "zgrep", "ggrep"]);
+const FINDS = new Set(["find", "gfind", "bfs"]);
+/** find options whose value is the next word. */
+const FIND_VALUE = new Set(["-name", "-iname", "-path", "-ipath", "-wholename", "-iwholename", "-regex", "-iregex", "-lname", "-ilname", "-type", "-xtype", "-user", "-group", "-uid", "-gid", "-perm", "-size", "-mtime", "-atime", "-ctime", "-mmin", "-amin", "-cmin", "-newer", "-anewer", "-cnewer", "-fstype", "-printf", "-fprintf", "-fprint", "-fprint0", "-fls", "-exec", "-execdir", "-ok", "-okdir", "-regextype", "-context", "-D", "-f", "-mindepth"]);
+/** The searches that take a pattern first, and read a pipe when they get no folder. */
+const PIPED = new Set(["rg", "ag", "ack", "ugrep"]);
+const SEARCHES = new Set([...GREPS, ...FINDS, ...PIPED, "fd", "fdfind", "tree", "ls"]);
+/** What can stand in front of a command. After one, the command is the first search named. */
+const IN_FRONT = new Set(["sudo", "doas", "env", "command", "builtin", "time", "nohup", "nice", "timeout", "exec", "stdbuf", "xargs", "caffeinate", "watch", "setsid", "ionice", "chrt", "taskset", "unbuffer", "gtimeout", "chronic", "setarch", "arch", "trickle", "proxychains", "proxychains4", "flock", "if", "then", "else", "do", "while", "until", "!", "{"]);
+/** Short option letters and long option names whose value is the next word (or follows "="). */
+const SHORT_VALUE = {
+  ls: "I",
+  tree: "LPIoHT",
+  fd: "teEdSjc",
+  rg: "ABCmefgtTdjMEr",
+  ag: "ABCGmpW",
+  ack: "ABCmgt",
+  ugrep: "ABCmefgtOMJ",
+  grep: "ABCmefdD",
+};
+SHORT_VALUE.fdfind = SHORT_VALUE.fd;
+SHORT_VALUE.egrep = SHORT_VALUE.fgrep = SHORT_VALUE.zgrep = SHORT_VALUE.ggrep = SHORT_VALUE.grep;
+const LONG_VALUE = {
+  ls: [],
+  tree: ["filelimit", "timefmt", "charset", "sort", "gitfile", "infofile"],
+  fd: ["type", "extension", "exclude", "max-depth", "min-depth", "exact-depth", "size", "threads", "color", "changed-within", "changed-before", "owner", "ignore-file", "search-path", "base-directory"],
+  rg: ["regexp", "file", "glob", "iglob", "type", "type-not", "type-add", "type-clear", "max-count", "max-depth", "maxdepth", "max-filesize", "max-columns", "context", "after-context", "before-context", "encoding", "engine", "replace", "pre", "pre-glob", "ignore-file", "threads", "sort", "sortr", "color", "colors"],
+  ag: ["after", "before", "context", "depth", "file-search-regex", "ignore", "ignore-dir", "max-count", "path-to-ignore", "pager", "width"],
+  ack: ["type", "type-add", "type-set", "ignore-dir", "ignore-file", "max-count", "pager", "match", "after-context", "before-context", "context"],
+  ugrep: ["regexp", "file", "glob", "iglob", "include", "exclude", "exclude-dir", "max-count", "context", "after-context", "before-context"],
+  grep: ["regexp", "file", "max-count", "context", "after-context", "before-context", "directories", "include", "exclude", "exclude-dir"],
+};
+LONG_VALUE.fdfind = LONG_VALUE.fd;
+LONG_VALUE.egrep = LONG_VALUE.fgrep = LONG_VALUE.zgrep = LONG_VALUE.ggrep = LONG_VALUE.grep;
+/**
+ * How one option word reads: `flags` are its short option letters before any attached value, `letter`
+ * or `name` the one that takes a value, `attached` its value when written in the same word, and `next`
+ * when the value is the following word.
+ */
+function optionRead(cmd, t) {
+  const letters = SHORT_VALUE[cmd] ?? SHORT_VALUE.grep;
+  const longs = LONG_VALUE[cmd] ?? LONG_VALUE.grep;
+  const out = { flags: new Set(), next: false, attached: "", letter: "", name: "" };
+  if (!t.startsWith("-") || t === "-") return out;
+  if (t.startsWith("--")) {
+    if (t === "--") {
+      out.end = true;
+      return out;
+    }
+    const eq = t.indexOf("=");
+    out.name = t.slice(2, eq < 0 ? undefined : eq);
+    if (longs.includes(out.name)) {
+      if (eq >= 0) out.attached = t.slice(eq + 1);
+      else out.next = true;
+    }
+    return out;
+  }
+  for (let k = 1; k < t.length; k++) {
+    const c = t[k];
+    out.flags.add(c);
+    if (letters.includes(c)) {
+      out.letter = c;
+      if (k + 1 < t.length) out.attached = t.slice(k + 1);
+      else out.next = true;
+      break;
+    }
+  }
+  return out;
+}
+/** How one shell option word reads: whether it sets -c, and how many following words it takes as values. */
+function shellOptionRead(t, zsh = false) {
+  const out = { hasC: false, next: 0 };
+  if (t.startsWith("--")) {
+    if (!t.includes("=") && /^--(?:rcfile|init-file)$/.test(t)) out.next = 1;
+    return out;
+  }
+  for (let k = 1; k < t.length; k++) {
+    const ch = t[k];
+    if (ch === "c") out.hasC = true;
+    else if (ch === "o" || ch === "O") {
+      if (zsh && k + 1 < t.length) break;
+      out.next++;
+    }
+  }
+  return out;
+}
+/** What makes a search that skips dot folders look in them. One that skips them never gets to the store from above .buildpartner. */
+const HIDDEN = {
+  rg: (a) => a.some((t) => /^--hidden$|^-[A-Za-z]*\.[A-Za-z]*$|(?:^|[/=])\.[^./]/.test(t)) || a.filter((t) => /^-[a-z]*u|^--unrestricted$/i.test(t)).join("").replace(/--unrestricted/g, "u").replace(/[^u]/g, "").length > 1,
+  ag: (a) => a.some((t) => /^(?:--hidden|--unrestricted|-[A-Za-z]*u[A-Za-z]*)$/.test(t)),
+  fd: (a) => a.some((t) => /^(?:--hidden|--unrestricted|-[A-Za-z0-9]*[Hu][A-Za-z0-9]*)$/.test(t)),
+  tree: (a) => a.some((t) => /^-[A-Za-z]*a[A-Za-z]*$/.test(t)),
+};
+HIDDEN.fdfind = HIDDEN.fd;
+
+/** The words that name the folders one search starts in, or null when it doesn't go down through folders. None named: the folder it runs in. */
+function searchWords(cmd, words, piped) {
+  const texts = words.map((w) => w.t);
+  const here = [{ t: ".", wild: false }];
+  if (FINDS.has(cmd)) {
+    const roots = [];
+    let rest = false;
+    for (let i = 0; i < words.length; i++) {
+      const t = words[i].t;
+      if (rest) {
+        if (/^[-(!]/.test(t)) break;
+        roots.push(words[i]);
+      } else if (t === "--") rest = true;
+      else if (t === "-D") { i++; continue; }
+      else if (/^-D./.test(t)) continue;
+      else if (/^-(?:[HLPEXdsx]+|O\d)$/.test(t)) continue;
+      else if (/^-[HLPEXdsx]*f/.test(t)) {
+        const pathWord = t.slice(t.indexOf("f") + 1);
+        if (pathWord) roots.push({ ...words[i], t: pathWord });
+        else if (i + 1 < words.length) roots.push(words[++i]);
+      }
+      else if (/^[-(!]/.test(t)) break;
+      else roots.push(words[i]);
+    }
+    return roots.length ? roots : here;
+  }
+  if (GREPS.has(cmd)) {
+    const recursive = texts.some((t, i) => {
+      if (!t.startsWith("-") || t === "-") return false;
+      const o = optionRead(cmd, t);
+      if (o.flags.has("r") || o.flags.has("R")) return true;
+      const val = o.attached !== "" ? o.attached.replace(/^=/, "") : o.next ? texts[i + 1] ?? "" : "";
+      return o.name === "recursive" || o.name === "dereference-recursive" || ((o.name === "directories" || o.letter === "d") && /^r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$/.test(val));
+    });
+    if (!recursive) return null;
+  }
+  if (cmd === "ls" && !texts.some((t) => {
+    const o = optionRead(cmd, t);
+    return o.flags.has("R") || o.name === "recursive";
+  })) return null;
+  const named = [];
+  const extra = [];
+  let given = cmd === "ls" || cmd === "tree";
+  let rest = false;
+  for (let i = 0; i < words.length; i++) {
+    const t = texts[i];
+    if (rest || !t.startsWith("-") || t === "-") named.push(words[i]);
+    else if (t === "--") rest = true;
+    else {
+      const opt = optionRead(cmd, t);
+      // What fd runs on each file it finds comes last, and names no folder.
+      if (/^fd/.test(cmd) && (t === "--exec" || t === "--exec-batch" || t.startsWith("--exec=") || t.startsWith("--exec-batch=") || opt.flags.has("x") || opt.flags.has("X"))) break;
+      if (/^fd/.test(cmd) && /^--search-path(?:=|$)/.test(t)) {
+        if (t === "--search-path") {
+          if (i + 1 < words.length) extra.push(words[++i]);
+        } else extra.push({ ...words[i], t: opt.attached });
+        continue;
+      }
+      if (!given && !/^fd/.test(cmd) && (opt.name === "regexp" || opt.name === "file" || opt.name === "files" || opt.letter === "e" || opt.letter === "f")) given = true;
+      if (opt.next) i++;
+    }
+  }
+  if (!given) named.shift();
+  const roots = [...named, ...extra];
+  if (roots.length) return roots;
+  return piped && PIPED.has(cmd) ? null : here;
+}
+
+/** Whether a shell command searches through the store, or gets to it by a wildcard or from a folder it goes to first. */
+function shellReachesStoreReading(command, cwd, places, old) {
+  let from = [cwd];
+  const outer = [];
+  const homeward = (t) => t.replace(/^\$\{HOME\}/, "$HOME").replace(/^(?:\$PWD|\$\{PWD\}|\$\(pwd\)|`pwd`)(?=\/|$)/, ".");
+  const nameOf = (t) => t.replace(/^.*[/\\]/, "").replace(/\.exe$/i, "").toLowerCase();
+  const isSearchWord = (t) => {
+    const eq = /^[A-Za-z_]\w*=(.*)$/.exec(t);
+    const v = eq ? eq[1] : t;
+    return SEARCHES.has(nameOf(v));
+  };
+  const fromStoreMemo = new Map();
+  const placeOf = (p, dir, wild = false, quotedBracket = false) => {
+    const key = `${wild ? 1 : 0}${quotedBracket ? 1 : 0}\0${dir}\0${p}`;
+    if (fromStoreMemo.has(key)) return fromStoreMemo.get(key);
+    const r = fromStore(p, dir, places, wild, quotedBracket);
+    fromStoreMemo.set(key, r);
+    return r;
+  };
+  const uncertainHead = (words) => {
+    let k = 0;
+    while (k < words.length && /^[A-Za-z_]\w*=/.test(words[k].t)) k++;
+    if (k >= words.length) return -1;
+    const head = words[k].t;
+    return /^[$`]/.test(head) ? k : -1;
+  };
+  let uncertainSeen = false;
+  let searchTokenSeen = false;
+  /** A word's brace lists, which may hold slashes, each alternative checked on its own. Null when it can't be read safely. */
+  const bracePaths = (t, cap = 256) => {
+    for (let i = 0; i < t.length; i++) {
+      if (t[i] !== "\x7b") continue;
+      let close = -1, depth = 0;
+      for (let k = i; k < t.length; k++) {
+        if (t[k] === "\x7b") depth++;
+        else if (t[k] === "\x7d" && --depth === 0) { close = k; break; }
+      }
+      if (close < 0) return [t];
+      const body = t.slice(i + 1, close);
+      const alts = [];
+      let start = i + 1;
+      depth = 0;
+      for (let k = i + 1; k < close; k++) {
+        if (t[k] === "\x7b") depth++;
+        else if (t[k] === "\x7d") depth--;
+        else if (t[k] === "," && depth === 0) { alts.push(t.slice(start, k)); start = k + 1; }
+      }
+      if (alts.length === 0) {
+        if (body.includes("..")) return null;
+        i = close;
+        continue;
+      }
+      alts.push(t.slice(start, close));
+      const out = [];
+      for (const alt of alts) {
+        const parts = bracePaths(t.slice(0, i) + alt + t.slice(close + 1), cap);
+        if (parts === null) return null;
+        for (const p of parts) {
+          out.push(p);
+          if (out.length > cap) return null;
+        }
+      }
+      return out;
+    }
+    return [t];
+  };
+  const seen = (w, dirs) => {
+    if (w.wild && w.t.includes("\x7b")) {
+      const parts = bracePaths(w.t);
+      if (parts === null) return [{ up: 0 }];
+      return parts.flatMap((t) => dirs.map((d) => placeOf(homeward(t), d, w.wild, w.quotedBracket)).filter(Boolean));
+    }
+    return dirs.map((d) => placeOf(homeward(w.t), d, w.wild, w.quotedBracket)).filter(Boolean);
+  };
+  /** The places a "cd X && ..." left when X isn't there: they count again where the && chain ends. */
+  let left = [];
+  const both = (a, b) => {
+    const all = [...new Set([...a, ...b])];
+    // At most four, or a long script would double them each time.
+    return all.length > 4 ? [all[0], ...all.slice(-3)] : all;
+  };
+  const certain = (all, piped, next, leaves) => {
+    if (all.length === 0) return false;
+    let dirs = from;
+    // Any word that is the store or lies in it, the value of an --option=value included.
+    if (all.some((w) => seen(w, dirs).some((s) => s.up === 0) || (/^-.*=./.test(w.t) && seen({ ...w, t: w.t.slice(w.t.indexOf("=") + 1) }, dirs).some((s) => s.up === 0)))) return true;
+    const words = all.filter((w) => !w.redir);
+    const base = (w) => nameOf(w.t);
+    const moveDir = (list, target, wild, quotedBracket = false) => {
+      const name = homeward(target).replace(/^\$HOME(?=\/|$)/, "~");
+      if (name === "-" || /[$`]/.test(name)) return list;
+      const there = list.map((d) => (wild && placeOf(name, d, true, quotedBracket)?.at) || guardPath(name, d)).filter(Boolean);
+      // Keep the folder before as well as the new one: an option that fails or is unknown leaves it as it was.
+      return both(list, there);
+    };
+    const consumed = new Set();
+    const wrapperAt = new Set();
+    const parseEnv = (start) => {
+      let j = start;
+      let split = null, splitAt = -1, unknown = false;
+      while (j < words.length) {
+        const t = words[j].t;
+        if (/^[A-Za-z_]\w*=/.test(t)) { consumed.add(j); j++; continue; }
+        if (t === "--") { consumed.add(j); j++; break; }
+        if (t === "-") { consumed.add(j); j++; continue; }
+        if (t.startsWith("--")) {
+          const eq = t.indexOf("=");
+          const name = t.slice(2, eq < 0 ? undefined : eq);
+          const hasVal = eq >= 0;
+          if (name === "split-string") {
+            const val = hasVal ? t.slice(eq + 1) : words[j + 1]?.t;
+            split = val ?? "";
+            splitAt = hasVal ? j + 1 : j + 2;
+            consumed.add(j);
+            if (!hasVal && j + 1 < words.length) consumed.add(j + 1);
+            j = splitAt;
+            break;
+          }
+          if (name === "chdir") {
+            consumed.add(j);
+            if (hasVal) { dirs = moveDir(dirs, t.slice(eq + 1), false); j++; }
+            else {
+              if (j + 1 < words.length) { dirs = moveDir(dirs, words[j + 1].t, words[j + 1].wild, words[j + 1].quotedBracket); consumed.add(j + 1); }
+              j += 2;
+            }
+            continue;
+          }
+          if (name === "unset") {
+            consumed.add(j);
+            if (!hasVal && j + 1 < words.length) consumed.add(j + 1);
+            j += hasVal ? 1 : 2;
+            continue;
+          }
+          if (/^(?:ignore-environment|default-signal|ignore-signal|block-signal|null|debug|list-signal-handling)$/.test(name)) { consumed.add(j); j++; continue; }
+          unknown = true;
+          break;
+        }
+        if (t.startsWith("-")) {
+          const at = j;
+          let done = false, valued = false;
+          for (let k = 1; k < t.length; k++) {
+            const ch = t[k];
+            if ("iv0".includes(ch)) { done = true; continue; }
+            if (!"uCSPLU".includes(ch)) { done = false; break; }
+            valued = true;
+            const attached = k + 1 < t.length;
+            const val = attached ? t.slice(k + 1) : words[j + 1]?.t;
+            consumed.add(j);
+            if (!attached && j + 1 < words.length) consumed.add(j + 1);
+            if (ch === "C") {
+              dirs = moveDir(dirs, val ?? "", attached ? false : words[j + 1]?.wild, attached ? false : words[j + 1]?.quotedBracket);
+              j += attached ? 1 : 2;
+            } else if (ch === "S") {
+              split = val ?? "";
+              splitAt = attached ? j + 1 : j + 2;
+              j = splitAt;
+            } else j += attached ? 1 : 2;
+            done = true;
+            break;
+          }
+          if (!done) { unknown = true; break; }
+          consumed.add(at);
+          if (!valued) j++;
+          if (split !== null) break;
+          continue;
+        }
+        break;
+      }
+      return { j, split, splitAt, unknown };
+    };
+    let i = 0;
+    let wrapper = false;
+    for (;;) {
+      while (i < words.length && /^[A-Za-z_]\w*=/.test(words[i].t)) i++;
+      if (i >= words.length) return false;
+      const b = base(words[i]);
+      if (b === "env") {
+        const r = parseEnv(i + 1);
+        if (r.split !== null) {
+          const tail = words.slice(r.splitAt).map((w) => w.t).filter((t) => t !== "");
+          const text = [r.split, ...tail].join(" ").trim();
+          return text !== "" && dirs.some((d) => shellReachesStore(`env ${text}`, d, places));
+        }
+        i = Math.min(r.j, words.length);
+        if (r.unknown) {
+          while (i < words.length) {
+            const nb = base(words[i]);
+            if (SEARCHES.has(nb) || /^(?:cd|pushd|eval|(?:ba|z|da|k)?sh)$/.test(nb)) break;
+            i++;
+          }
+        }
+        // Like any other word in front, env leaves the command as the first search, cd or shell named after it.
+        wrapper = true;
+        continue;
+      }
+      if (IN_FRONT.has(b)) {
+        wrapperAt.add(i);
+        wrapper = true;
+        i++;
+        continue;
+      }
+      if (wrapper) {
+        if (SEARCHES.has(b) || /^(?:cd|pushd|eval|(?:ba|z|da|k)?sh)$/.test(b)) break;
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (i < 0 || i >= words.length) return false;
+    // "command -v find" only asks where find is, and so does "which find", when it is the command itself.
+    let head = 0;
+    while (head < words.length && (/^[A-Za-z_]\w*=/.test(words[head].t) || /^(?:if|then|else|elif|do|while|until|!|\x7b)$/.test(base(words[head])) || IN_FRONT.has(base(words[head])))) head++;
+    if (words.slice(0, i).some((w, k) => !consumed.has(k) && ((base(w) === "command" && wrapperAt.has(k) && /^-[a-zA-Z]*[vV]/.test(words[k + 1]?.t ?? "")) || (base(w) === "which" && k === head)))) return false;
+    const cmd = base(words[i]);
+    const rest = words.slice(i + 1);
+    if (cmd === "eval" || /^(?:ba|z|da|k)?sh$/.test(cmd)) {
+      if (cmd === "eval") {
+        const text = rest.map((w) => w.t).join(" ");
+        return text !== "" && dirs.some((d) => shellReachesStore(text, d, places));
+      }
+      const commandText = (zsh) => {
+        let hasC = false;
+        let text = "";
+        for (let k = 0; k < rest.length; k++) {
+          const t = rest[k].t;
+          if (t === "--" || t === "-") {
+            if (hasC) text = rest[k + 1]?.t ?? "";
+            break;
+          }
+          if (t.startsWith("-") || t.startsWith("+")) {
+            const o = shellOptionRead(t, zsh);
+            if (o.hasC) hasC = true;
+            if (o.next) k += o.next;
+            continue;
+          }
+          if (hasC) text = t;
+          break;
+        }
+        return text;
+      };
+      const texts = [commandText(false), commandText(true)].filter((t, i, all) => t !== "" && all.indexOf(t) === i);
+      if (texts.some((text) => dirs.some((d) => shellReachesStore(text, d, places)))) return true;
+      // A shell fed by a here-string or a here-document runs that text just as it runs -c.
+      for (const w of all) {
+        if (!w.redir) continue;
+        const script = w.heredoc !== undefined ? w.heredoc : w.here ? w.t : "";
+        if (script !== "" && dirs.some((d) => shellReachesStore(script, d, places))) return true;
+      }
+      // An option this reader doesn't know can hide the -c, so judge the word after the first cluster that could carry it.
+      const c = rest.findIndex((w) => /^-[a-z]*c$/.test(w.t));
+      const other = c >= 0 ? (rest[c + 1]?.t ?? "") : "";
+      return other !== "" && !texts.includes(other) && dirs.some((d) => shellReachesStore(other, d, places));
+    }
+    if (cmd === "cd" || cmd === "pushd") {
+      // A cd in a pipeline runs in a subshell, so it leaves the folder as it was; zsh runs the last stage in the shell, so there both count.
+      if (next === "|") return false;
+      const to = rest.find((w) => !/^-./.test(w.t)) ?? { t: "~", wild: false };
+      const targets = to.wild && to.t.includes("\x7b") ? bracePaths(to.t) ?? [to.t] : [to.t];
+      const names = targets.map((t) => homeward(t).replace(/^\$HOME(?=\/|$)/, "~"));
+      // "cd -", and a folder only the shell knows the name of: the one before still counts.
+      if (names.some((name) => name === "-" || /[$`]/.test(name))) return false;
+      const there = [...new Set(names.flatMap((name) => from.map((d) => (to.wild && placeOf(name, d, true, to.quotedBracket)?.at) || guardPath(name, d)).filter(Boolean)))];
+      // An empty target leaves the folder as it was.
+      if (there.length === 0) return false;
+      // zsh refuses a cd or pushd to a brace list with more than one alternative and stays put, so the folder before counts too.
+      if (targets.length > 1) from = both(from, there);
+      // So it does when this one isn't there and what follows runs all the same.
+      else if (piped) from = both(from, there);
+      else if ((next === "||" && leaves) || there.every((d) => existsSync(d))) from = there;
+      else if (next === "&&") [left, from] = [both(left, from), there];
+      else from = both(from, there);
+      return false;
+    }
+    if (!SEARCHES.has(cmd)) return false;
+    const texts = rest.map((w) => w.t);
+    const roots = searchWords(cmd, rest, piped);
+    if (roots === null) return false;
+    let depth = Infinity;
+    const setDepth = (v) => {
+      if (v === undefined || v === null || v === "") return;
+      const n = Number(v);
+      // A depth below 0 is no limit.
+      if (Number.isFinite(n)) depth = n < 0 ? Infinity : n;
+    };
+    let after = false;
+    for (let k = 0; k < rest.length; k++) {
+      const t = rest[k].t;
+      if (after) continue;
+      if (t === "--") { after = true; continue; }
+      if (FINDS.has(cmd)) {
+        if (t === "-maxdepth") { setDepth(rest[++k]?.t); continue; }
+        const m = /^-maxdepth=(\d+)$/.exec(t);
+        if (m) { setDepth(m[1]); continue; }
+        if (/^-(?:exec|execdir|ok|okdir)$/.test(t)) {
+          while (++k < rest.length && rest[k].t !== ";" && !(rest[k].t === "+" && rest[k - 1]?.t === "{}"));
+          continue;
+        }
+        if (t === "-fprintf") { k += 2; continue; }
+        if (FIND_VALUE.has(t)) { k++; continue; }
+        continue;
+      }
+      const o = optionRead(cmd, t);
+      if (o.end) { after = true; continue; }
+      if (/^fd/.test(cmd)) {
+        if (o.name === "exec" || o.name === "exec-batch" || o.flags.has("x") || o.flags.has("X")) break;
+        if (o.name === "base-directory") {
+          const val = o.next ? rest[k + 1]?.t : o.attached;
+          if (val !== undefined) dirs = moveDir(dirs, val, o.next ? rest[k + 1]?.wild : false, o.next ? rest[k + 1]?.quotedBracket : false);
+        }
+      }
+      let d;
+      if (cmd === "tree") {
+        if (o.letter === "L") d = o.next ? rest[k + 1]?.t : o.attached;
+      } else if (/^fd/.test(cmd)) {
+        if (o.letter === "d" || o.name === "max-depth") d = o.next ? rest[k + 1]?.t : o.attached;
+      } else if (cmd === "rg") {
+        if (o.letter === "d" || o.name === "max-depth" || o.name === "maxdepth") d = o.next ? rest[k + 1]?.t : o.attached;
+      } else if (cmd === "ag") {
+        if (o.name === "depth") d = o.next ? rest[k + 1]?.t : o.attached;
+      }
+      if (d !== undefined) setDepth(d);
+      if (o.next) k++;
+    }
+    const hides = words[i].tab ? undefined : HIDDEN[words[i].t.replace(/^.*[/\\]/, "")];
+    return roots.some((w) => seen(w, dirs).some((s) => !(depth <= s.up) && (!s.dotted || !hides || hides(texts))));
+  };
+  const judge = (all, piped, next, leaves) => {
+    const words = all.filter((w) => !w.redir);
+    const u = uncertainHead(words);
+    if (u >= 0 && words.slice(u + 1).some((w) => from.some((d) => placeOf(homeward(w.t), d, w.wild, w.quotedBracket) !== null))) uncertainSeen = true;
+    for (const w of words) if (isSearchWord(w.t)) searchTokenSeen = true;
+    return certain(all, piped, next, leaves);
+  };
+  let words = [];
+  let piped = false;
+  const parts = shellParts(command, 0, null, old);
+  for (const [i, part] of parts.entries()) {
+    if (part.op === undefined) {
+      words.push(part);
+      continue;
+    }
+    if (judge(words, piped, part.op, /^(?:exit|return)$/.test(parts[i + 1]?.t ?? ""))) return true;
+    // The chain ends at a || or a ;, but not at the line break after a &&. A group has places of its own.
+    const ends = part.op === "||" || (part.op === ";" && !(words.length === 0 && /^(?:&&|\|\|?)$/.test(parts[i - 1]?.op ?? "")));
+    if (ends && left.length) [from, left] = [both(from, left), []];
+    words = [];
+    piped = part.op === "|";
+    if (part.op === "(") {
+      outer.push([from, left]);
+      left = [];
+    }
+    if (part.op === ")" && outer.length) [from, left] = outer.pop();
+  }
+  return uncertainSeen && searchTokenSeen;
+}
+
+/** Either reading of a shell command, master's only when it holds a here-document. */
+function shellReachesStore(command, cwd, places) {
+  if (shellReachesStoreReading(command, cwd, places, false)) return true;
+  return command.includes("<<") && shellReachesStoreReading(command, cwd, places, true);
+}
+
+/** Whether this call is a search that would go through the local store without naming it. Never throws: one that can't be judged is asked. */
+// The check as it was on master, kept byte for byte and not to be edited. The new reading beside it can only add a question.
+const asBefore = (() => {
 function storePlaces(cwd) {
   const own = join(home(), ".buildpartner");
   const at = [guardPath(join(own, "cos"), cwd), `${guardPath(own, cwd)}/cos`];
@@ -1994,16 +3246,19 @@ function shellReachesStore(command, cwd, places) {
   }
   return false;
 }
+return { storePlaces, fromStore, shellReachesStore };
+})();
 
-/** Whether this call is a search that would go through the local store without naming it. Never throws: one that can't be judged is asked. */
 function searchesLocalStore(event, toolName, toolInput) {
   if ((!SEARCH_TOOLS.has(toolName) && toolName !== "Bash") || !there(join(home(), ".buildpartner", "cos"))) return false;
   try {
     const cwd = cwdOf(event);
     const input = toolInput !== null && typeof toolInput === "object" && !Array.isArray(toolInput) ? toolInput : {};
+    const asBeforePlaces = asBefore.storePlaces(cwd);
     const places = storePlaces(cwd);
-    if (toolName === "Bash") return typeof input.command === "string" && shellReachesStore(input.command, cwd, places);
-    return fromStore(searchFolder(toolName, input, cwd), cwd, places) !== null;
+    if (toolName === "Bash") return typeof input.command === "string" && (asBefore.shellReachesStore(input.command, cwd, asBeforePlaces) || shellReachesStore(input.command, cwd, places));
+    const folder = searchFolder(toolName, input, cwd);
+    return asBefore.fromStore(folder, cwd, asBeforePlaces) !== null || fromStore(folder, cwd, places) !== null;
   } catch {
     return true;
   }
@@ -2141,14 +3396,14 @@ const STEERS = [
   [new RegExp(`\\.(?:zshrc|zshenv|zprofile|zlogin|zlogout|bashrc|bash_profile|bash_login|bash_logout|profile|kshrc|cshrc|tcshrc|envrc)${EDGE}|fish[/\\\\]+(?:config\\.fish|conf\\.d)|(?:microsoft\\.)?(?:powershell_)?profile\\.ps1`, "i"), "a file every terminal starts with"],
 ];
 /** Where passwords and keys are kept. A read there is asked too. Our own folder holds the member's sign-in. */
-const SECRETS = new RegExp(`(?:^|[/\\\\])(?:\\.(?:ssh|aws|azure|gnupg|kube|docker|buildpartner|netrc|pgpass|npmrc|pypirc|git-credentials|claude\\.json|env[^/\\\\]*)|keychains|gcloud|gh)(?:[/\\\\]|$)|(?:^|[/\\\\])id_(?:rsa|dsa|ecdsa|ed25519)|\\.(?:pem|p12|pfx|key|env|jks|kdbx|keystore|ppk)(?:~|\\.(?:bak|old|orig))?$|(?:credentials?|secrets?)(?:\\.[a-z.]+)?$|(?:^|[/\\\\])\\.(?:npmrc|netrc|pgpass|pypirc|dev\\.vars)(?:\\.[^/\\\\]*)?$|\\.env\\.[^/\\\\]*$|\\.tfvars(?:\\.json)?$|service-?_?account[^/\\\\]*\\.json$|(?:^|[/\\\\])\\.git[/\\\\]config$|^/proc(?:/|$)`, "i");
+const SECRETS = new RegExp(`(?:^|[/\\\\])(?:\\.(?:ssh|aws|azure|gnupg|kube|docker|buildpartner|netrc|pgpass|npmrc|pypirc|git-credentials|claude\\.json|env[^/\\\\]*)|keychains|gcloud|gh)(?:[/\\\\]|$)|(?:^|[/\\\\])id_(?:rsa|dsa|ecdsa|ed25519)|\\.(?:pem|p12|pfx|key|env|jks|kdbx|keystore|ppk|properties)(?:~|\\.(?:bak|old|orig))?$|(?:credentials?|secrets?)(?:\\.[a-z.]+)?$|(?:^|[/\\\\])\\.(?:npmrc|netrc|pgpass|pypirc|dev\\.vars)(?:\\.[^/\\\\]*)?$|\\.env\\.[^/\\\\]*$|\\.tfvars(?:\\.json)?$|service-?_?account[^/\\\\]*\\.json$|(?:^|[/\\\\])\\.git[/\\\\]config$|^/proc(?:/|$)`, "i");
 /** A path as a Mac compares it, whatever its case. The disk that holds a Mac's home folder has a second name, which is taken off. */
 const lowPath = (p, cwd) => guardPath(p, cwd).toLowerCase().replaceAll("\\", "/").replace(/^\/system\/volumes\/data(?=\/|$)/, "").replace(/\/+$/, "");
 /** Whether a path is in a part of the home folder that programs keep for themselves: anything there that starts with a dot, and Library. Sign-ins, histories and messages are there. */
 function homePrivate(named, cwd) {
   const root = lowPath(named, cwd);
   const h = lowPath(home(), cwd);
-  return /^\/(?:\.|library(?:\/|$))/.test(root.startsWith(`${h}/`) ? root.slice(h.length) : "");
+  return /^\/(?:\.|(?:library|appdata)(?:\/|$))/.test(root.startsWith(`${h}/`) ? root.slice(h.length) : "");
 }
 /** Whether a path begins at the top of the disk with a dot (/.vol, /.nofollow, /.resolve): on a Mac those are other names for every file on it. */
 const otherName = (named, cwd) => /^\/\./.test(lowPath(named, cwd));
@@ -2167,7 +3422,7 @@ const PLAIN_GLOB = /^(?:(?:[\w-]+|\*\*)\/)*[\w*-]*\.(?:(\w+)|\{(\w+(?:,\w+)*)\})
 const SOURCE = new Set("ts tsx mts cts js jsx mjs cjs css scss less html htm vue svelte astro md mdx markdown py go rs rust java kt kotlin swift rb ruby php c h cc cpp hpp cs csharp".split(" "));
 const plainGlob = (g, prints) => {
   const m = PLAIN_GLOB.exec(g);
-  return !!m && (m[1] ?? m[2]).split(",").every((end) => (prints ? SOURCE.has(end) : !SECRETS.test(`x.${end}`)));
+  return !!m && (m[1] ?? m[2]).split(",").every((end) => (prints ? SOURCE.has(end) : !SECRETS.test(`x.${end}`) || end.toLowerCase() === "properties"));
 };
 /** Whether a Grep prints the lines it finds. The other two modes give names and counts. */
 const printsLines = (input) => ![undefined, null, "", "files_with_matches", "count"].includes(input.output_mode);
@@ -2208,7 +3463,7 @@ const anyCase = (glob) => glob.replace(/[a-z]/g, (c) => `[${c}${c.toUpperCase()}
 const KEY_GLOBS = [
   ".\x7bssh,aws,azure,gnupg,kube,docker,buildpartner,git-credentials*,claude.json*,env*,netrc*,pgpass*,npmrc*,pypirc*,dev.vars*,git\x7d", "\x7bkeychains,gcloud,gh\x7d",
   "id_\x7brsa,dsa,ecdsa,ed25519\x7d*", "*.\x7bpem,p12,pfx,key,env,jks,kdbx,keystore,ppk\x7d", "*.\x7bpem,p12,pfx,key,env,jks,kdbx,keystore,ppk\x7d\x7b~,.bak,.old,.orig\x7d",
-  "*\x7bcredential,credentials,secret,secrets\x7d", "*\x7bcredential,credentials,secret,secrets\x7d.*", "*.env.*", "*.tfvars", "*.tfvars.json", "*service*account*.json", "*.properties",
+  "*\x7bcredential,credentials,secret,secrets\x7d", "*\x7bcredential,credentials,secret,secrets\x7d.*", "*.env.*", "*.tfvars", "*.tfvars.json", "*service*account*.json", "*.properties", "*.properties\x7b~,.bak,.old,.orig\x7d",
 ].map((glob) => `!${anyCase(glob)}`).join(" ");
 const LEFT_OUT = "Files that can hold passwords or keys were left out of this search.";
 /** Where a Glob or a Grep starts. A Glob's own pattern can name a folder too: the part before its first wildcard, or all of it when it climbs. */
@@ -2232,8 +3487,8 @@ function cardCall(event, toolName, toolInput) {
   if (CARD_READS.has(toolName)) {
     const given = [input.file_path, input.path, input.glob, toolName === "Glob" ? input.pattern : null].filter((p) => p !== undefined && p !== null && p !== "");
     const odd = given.some((p) => typeof p !== "string");
-    // As it was named and as it is once links are followed.
-    const named = given.filter((p) => typeof p === "string");
+    // As it was named and as it is once links are followed. A Grep leaves .properties files out by itself, so a glob that ends in it isn't asked for that.
+    const named = given.filter((p) => typeof p === "string").map((p) => (toolName === "Grep" && p === input.glob && p !== input.path ? p.replace(/\.properties$/i, "") : p));
     const roots = SEARCH_TOOLS.has(toolName) ? searchRoots(toolName, input, cwd) : [];
     const wide = roots.some((p) => searchesWide(p, cwd) || SECRETS.test(guardPath(p, cwd))) || (toolName === "Glob" && CLIMBS.test(String(input.pattern ?? ""))) || (toolName === "Grep" && ((!!input.glob && !plainGlob(String(input.glob), printsLines(input))) || inGit(roots[0], cwd) || printsKeys(input, roots[0], cwd)));
     const own = toolName === "Read" && (homePrivate(String(input.file_path ?? ""), cwd) || otherName(String(input.file_path ?? ""), cwd));
@@ -2537,7 +3792,7 @@ function cosActivity(o) {
     const tool = mcpParts(n)?.tool;
     const input = b.input !== null && typeof b.input === "object" ? b.input : {};
     // Send to Claude: a card is text other people wrote, so a session forked from one that read it is no new session either.
-    if (tool === "cos_card") return true;
+    if (n === "cos_card" || tool === "cos_card") return true;
     if (n === "cos_read" || n === "cos_save_items" || n === "cos_save_brief" || tool === "cos_read" || tool === "cos_save_items" || tool === "cos_save_brief") return true;
     if ((n === "run_plan" || tool === "run_plan") && input.job === "chief_of_staff") return true;
     if (n === "Read" && typeof input.file_path === "string") {

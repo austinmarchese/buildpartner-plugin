@@ -78,6 +78,13 @@ function putBack(file) {
       return;
     } catch (e) {
       if (e?.code !== "EEXIST") {
+        let mine = "";
+        try {
+          mine = fs.readFileSync(SPOOL_FILE, "utf8");
+        } catch {
+          /* no spool yet */
+        }
+        if (mine !== "" && !mine.endsWith("\n")) fs.appendFileSync(SPOOL_FILE, "\n", "utf8");
         fs.appendFileSync(SPOOL_FILE, withNewline(fs.readFileSync(file, "utf8")), "utf8");
         quietUnlink(file);
         return;
@@ -112,7 +119,7 @@ function putBack(file) {
     }
     const mine = fs.readFileSync(file, "utf8");
     if (mine !== "" && !mine.endsWith("\n")) fs.appendFileSync(file, "\n", "utf8");
-    fs.appendFileSync(file, fs.readFileSync(take, "utf8"), "utf8");
+    fs.appendFileSync(file, withNewline(fs.readFileSync(take, "utf8")), "utf8");
     quietUnlink(take);
   }
   throw new Error("spool kept changing");

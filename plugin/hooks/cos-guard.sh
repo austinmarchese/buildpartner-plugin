@@ -244,10 +244,10 @@ if [ -e "$B/cos" ] || [ -L "$B/cos" ]; then
         print c
       }')
       case $C in
-        ''|*grep*|*find*|*bfs*|*tree*|*[!a-zA-Z]rg*|*[!a-zA-Z]fd*|*[!a-zA-Z]ag\ *|*[!a-zA-Z]ack*|*\\[nt]rg*|*\\[nt]fd*|*\\[nt]ag\ *|*\\[nt]ack*) guard ;;
+        ''|*[gG][rR][eE][pP]*|*[fF][iI][nN][dD]*|*[bB][fF][sS]*|*[tT][rR][eE][eE]*|*[!a-zA-Z][rR][gG]*|*[!a-zA-Z][fF][dD]*|*[!a-zA-Z][aA][gG]\ *|*[!a-zA-Z][aA][gG]\\t*|*[!a-zA-Z][aA][gG].[eE][xX][eE]*|*[!a-zA-Z][aA][cC][kK]*|*\\[nt][rR][gG]*|*\\[nt][fF][dD]*|*\\[nt][aA][gG]*|*\\[nt][aA][cC][kK]*) guard ;;
         *[.][bB][uU][iI][lL][dD][pP][aA][rR][tT][nN][eE][rR]*|*[*?[]*|*'{'*) guard ;;
         # In two steps: with more stars in one pattern, some shells take minutes over a long command.
-        *'ls '*) case $C in *R*|*--rec*) guard ;; esac ;;
+        *[!A-Za-z][lL][sS][!A-Za-z]*|*[!A-Za-z][lL][sS]|*\\[nt][lL][sS][!A-Za-z]*) case $C in *R*|*--[rR][eE][cC]*|*"'"*|*\\*) guard ;; esac ;;
       esac
       ;;
   esac

@@ -12706,6 +12706,7 @@ body {
       font: 600 26px/1.15 var(--disp);
       margin: 4px 0 10px;
       display: flex;
+      flex-wrap: wrap;
       align-items: baseline;
       gap: 6px;
       font-variant-numeric: tabular-nums;
@@ -13336,6 +13337,9 @@ body {
         animation: none !important;
         transition: none !important;
       }
+    }
+    .cx,.recl {
+      overflow-wrap: anywhere;
     }
     .cx {
       background: var(--elevated);
